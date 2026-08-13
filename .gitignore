@@ -1,0 +1,16 @@
+/target/
+
+# Local model files
+/models/*
+!/models/.gitkeep
+
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
