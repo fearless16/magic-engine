@@ -1,3 +1,4 @@
+pub mod language_model;
 pub mod tiny_transformer;
 
 #[derive(Debug)]
