@@ -3,6 +3,7 @@ mod relu;
 
 pub mod add;
 pub mod attention_score;
+pub mod attention_weights;
 pub mod mul;
 pub mod rmsnorm;
 pub mod silu;
