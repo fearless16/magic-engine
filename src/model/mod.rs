@@ -1,4 +1,4 @@
-//! Model representation.
+pub mod tiny_transformer;
 
 #[derive(Debug)]
 pub struct Model {
