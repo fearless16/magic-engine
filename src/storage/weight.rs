@@ -51,6 +51,12 @@ impl Weight {
     }
 }
 
+impl From<Tensor> for Weight {
+    fn from(tensor: Tensor) -> Self {
+        Self::resident(tensor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +90,17 @@ mod tests {
             .expect("resident weight access failed");
 
         assert_eq!(sum, 3.0);
+    }
+
+    #[test]
+    fn tensor_converts_to_resident_weight() {
+        let tensor = Tensor::new(&[2], vec![3.0, 4.0]);
+
+        let weight: Weight = tensor.into();
+
+        assert!(weight.is_resident());
+
+        assert_eq!(weight.shape(), &[2]);
     }
 
     #[test]

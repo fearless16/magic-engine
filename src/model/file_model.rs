@@ -11,34 +11,49 @@ use crate::layers::transformer_block::TransformerBlock;
 use crate::loader::model_index::ModelIndex;
 use crate::model::language_model::TinyLanguageModel;
 use crate::model::tiny_transformer::TinyTransformer;
+use crate::storage::weight::Weight;
 use crate::tensor::Tensor;
 
 pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
     let index = ModelIndex::open(path)?;
 
-    let embedding_weight = load_tensor(&index, "tok_embeddings.weight", &[3, 2])?;
+    /*
+    Keep small, always-used tensors resident.
 
-    let attention_norm = load_tensor(&index, "layers.0.attn.norm.weight", &[2])?;
+    These are loaded once during startup.
+    */
+    let embedding_weight = load_resident_tensor(&index, "tok_embeddings.weight", &[3, 2])?;
 
-    let q_proj = load_tensor(&index, "layers.0.attn.q_proj.weight", &[2, 2])?;
+    let attention_norm = load_resident_tensor(&index, "layers.0.attn.norm.weight", &[2])?;
 
-    let k_proj = load_tensor(&index, "layers.0.attn.k_proj.weight", &[2, 2])?;
+    let ffn_norm = load_resident_tensor(&index, "layers.0.ffn.norm.weight", &[2])?;
 
-    let v_proj = load_tensor(&index, "layers.0.attn.v_proj.weight", &[2, 2])?;
+    let final_norm = load_resident_tensor(&index, "model.norm.weight", &[2])?;
 
-    let o_proj = load_tensor(&index, "layers.0.attn.o_proj.weight", &[2, 2])?;
+    /*
+    Large matrix weights remain on disk.
 
-    let ffn_norm = load_tensor(&index, "layers.0.ffn.norm.weight", &[2])?;
+    Only metadata is stored in the model:
+        path
+        shape
+        offset
+        byte length
+    */
+    let q_proj = disk_weight(path, &index, "layers.0.attn.q_proj.weight", &[2, 2])?;
 
-    let gate_proj = load_tensor(&index, "layers.0.ffn.gate.weight", &[2, 2])?;
+    let k_proj = disk_weight(path, &index, "layers.0.attn.k_proj.weight", &[2, 2])?;
 
-    let up_proj = load_tensor(&index, "layers.0.ffn.up.weight", &[2, 2])?;
+    let v_proj = disk_weight(path, &index, "layers.0.attn.v_proj.weight", &[2, 2])?;
 
-    let down_proj = load_tensor(&index, "layers.0.ffn.down.weight", &[2, 2])?;
+    let o_proj = disk_weight(path, &index, "layers.0.attn.o_proj.weight", &[2, 2])?;
 
-    let final_norm = load_tensor(&index, "model.norm.weight", &[2])?;
+    let gate_proj = disk_weight(path, &index, "layers.0.ffn.gate.weight", &[2, 2])?;
 
-    let lm_head_weight = load_tensor(&index, "lm_head.weight", &[3, 2])?;
+    let up_proj = disk_weight(path, &index, "layers.0.ffn.up.weight", &[2, 2])?;
+
+    let down_proj = disk_weight(path, &index, "layers.0.ffn.down.weight", &[2, 2])?;
+
+    let lm_head_weight = disk_weight(path, &index, "lm_head.weight", &[3, 2])?;
 
     let attention = Attention::new(
         Linear::new("layers.0.attn.q_proj", q_proj, None),
@@ -74,17 +89,46 @@ pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
     ))
 }
 
-fn load_tensor(index: &ModelIndex, name: &str, expected_shape: &[usize]) -> io::Result<Tensor> {
-    let tensor = index.load(name)?;
+fn load_resident_tensor(
+    index: &ModelIndex,
+    name: &str,
+    expected_shape: &[usize],
+) -> io::Result<Tensor> {
+    let entry = checked_entry(index, name, expected_shape)?;
 
-    if tensor.shape.as_slice() != expected_shape {
+    let tensor = index.load(&entry.name)?;
+
+    Ok(tensor)
+}
+
+fn disk_weight(
+    path: &Path,
+    index: &ModelIndex,
+    name: &str,
+    expected_shape: &[usize],
+) -> io::Result<Weight> {
+    let entry = checked_entry(index, name, expected_shape)?;
+
+    Ok(Weight::disk(path.to_path_buf(), entry))
+}
+
+fn checked_entry(
+    index: &ModelIndex,
+    name: &str,
+    expected_shape: &[usize],
+) -> io::Result<crate::loader::model_file::TensorIndexEntry> {
+    let entry = index
+        .get(name)
+        .ok_or_else(|| invalid_data(format!("missing tensor: {name}")))?;
+
+    if entry.shape.as_slice() != expected_shape {
         return Err(invalid_data(format!(
             "tensor shape mismatch for {name}: expected {expected_shape:?}, got {:?}",
-            tensor.shape
+            entry.shape
         )));
     }
 
-    Ok(tensor)
+    Ok(entry.clone())
 }
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
@@ -116,50 +160,62 @@ mod tests {
         vec![
             NamedTensor {
                 name: "tok_embeddings.weight".to_string(),
+
                 tensor: Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.attn.norm.weight".to_string(),
+
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.attn.q_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.k_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.v_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.o_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.norm.weight".to_string(),
+
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.ffn.gate.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.up.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.down.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "model.norm.weight".to_string(),
+
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "lm_head.weight".to_string(),
+
                 tensor: Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
             },
         ]
@@ -177,11 +233,25 @@ mod tests {
 
         let model = load_toy_language_model(&path).expect("failed to load toy model");
 
-        fs::remove_file(&path).expect("failed to remove toy model");
+        /*
+        LM head should remain disk-backed
+        after model construction.
+        */
+        assert!(!model.lm_head.weight.is_resident());
 
         let mut cache = model.new_cache();
 
         let tokens = generate_greedy(&model, 0, 4, &mut cache);
+
+        /*
+        Important:
+
+        Remove the file AFTER generation.
+
+        Disk-backed weights still need the
+        model file while inference runs.
+        */
+        fs::remove_file(&path).expect("failed to remove toy model");
 
         assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
 
