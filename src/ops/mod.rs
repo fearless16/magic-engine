@@ -6,6 +6,7 @@ pub mod attention_score;
 pub mod attention_weights;
 pub mod mul;
 pub mod rmsnorm;
+pub mod rope;
 pub mod silu;
 pub mod single_head_attention;
 pub mod softmax;
