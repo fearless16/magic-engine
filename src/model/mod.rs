@@ -1,5 +1,7 @@
+pub mod file_model;
 pub mod language_model;
 pub mod tiny_transformer;
+pub mod toy_model;
 
 #[derive(Debug)]
 pub struct Model {

@@ -9,73 +9,43 @@ mod storage;
 mod tensor;
 mod trace;
 
+use std::error::Error;
+use std::path::PathBuf;
+
 use inference::generation::generate_greedy;
-use layers::attention::Attention;
-use layers::attention_block::AttentionBlock;
-use layers::embedding::Embedding;
-use layers::ffn::Ffn;
-use layers::ffn_block::FfnBlock;
-use layers::linear::Linear;
-use layers::transformer_block::TransformerBlock;
-use model::language_model::TinyLanguageModel;
-use model::tiny_transformer::TinyTransformer;
-use tensor::Tensor;
+use model::file_model::load_toy_language_model;
+use model::toy_model::write_toy_model;
 
-fn identity_linear(name: &str) -> Linear {
-    Linear::new(name, Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]), None)
-}
-
-fn build_toy_model() -> TinyLanguageModel {
-    let attention = Attention::new(
-        identity_linear("layers.0.attn.q_proj"),
-        identity_linear("layers.0.attn.k_proj"),
-        identity_linear("layers.0.attn.v_proj"),
-        identity_linear("layers.0.attn.o_proj"),
-    );
-
-    let attention_block = AttentionBlock::new(
-        "layers.0.attn",
-        Tensor::new(&[2], vec![1.0, 1.0]),
-        0.0,
-        attention,
-    );
-
-    let ffn = Ffn::new(
-        identity_linear("layers.0.ffn.gate"),
-        identity_linear("layers.0.ffn.up"),
-        identity_linear("layers.0.ffn.down"),
-    );
-
-    let ffn_block = FfnBlock::new("layers.0.ffn", Tensor::new(&[2], vec![1.0, 1.0]), 0.0, ffn);
-
-    let block = TransformerBlock::new(attention_block, ffn_block);
-
-    let transformer = TinyTransformer::new(vec![block]);
-
-    let embedding = Embedding::new(
-        "tok_embeddings",
-        Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0]),
-    );
-
-    let final_norm_weight = Tensor::new(&[2], vec![1.0, 1.0]);
-
-    let lm_head = Linear::new(
-        "lm_head",
-        Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-        None,
-    );
-
-    TinyLanguageModel::new(embedding, transformer, final_norm_weight, 0.0, lm_head)
-}
-
-fn main() {
+fn main() -> Result<(), Box<dyn Error>> {
     println!("magic-engine");
     println!("============");
     println!();
 
-    trace::init();
+    let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("models")
+        .join("toy.mge");
 
-    let model = build_toy_model();
+    /*
+    Transitional fixture:
+
+    Create the toy model once if it does not
+    exist. Inference itself always loads the
+    model from disk.
+    */
+    if !model_path.exists() {
+        write_toy_model(&model_path)?;
+
+        println!("created toy model: {}", model_path.display());
+    }
+
+    loader::inspect(&model_path)?;
+
+    let model = load_toy_language_model(&model_path)?;
+
+    println!("model loaded");
+    println!();
+
+    trace::init();
 
     let mut cache = model.new_cache();
 
@@ -100,4 +70,6 @@ fn main() {
     println!("total bytes touched: {}", trace::total_bytes());
 
     trace::print_summary();
+
+    Ok(())
 }
