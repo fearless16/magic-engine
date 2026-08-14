@@ -1,4 +1,5 @@
 pub mod model_file;
+pub mod model_index;
 
 use std::path::Path;
 
