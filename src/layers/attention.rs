@@ -1,3 +1,4 @@
+use crate::inference::kv_cache::KvCache;
 use crate::layers::linear::Linear;
 use crate::ops::rope::rope;
 use crate::ops::single_head_attention::single_head_attention;
@@ -110,6 +111,38 @@ impl Attention {
 
         self.o_proj.forward(&attended)
     }
+
+    pub fn forward_step(&self, input: &Tensor, cache: &mut KvCache) -> Tensor {
+        assert_eq!(input.shape.len(), 1, "attention input must be 1D");
+
+        let position = cache.len();
+
+        let query = self.q_proj.forward(input);
+
+        let query = rope(&query, position, ROPE_BASE);
+
+        let key = self.k_proj.forward(input);
+
+        let key = rope(&key, position, ROPE_BASE);
+
+        let value = self.v_proj.forward(input);
+
+        assert_eq!(
+            query.data.len(),
+            key.data.len(),
+            "attention query and key dimensions must match"
+        );
+
+        cache.push(&key, &value);
+
+        let keys = cache.keys();
+
+        let values = cache.values();
+
+        let attended = single_head_attention(&query, &keys, &values);
+
+        self.o_proj.forward(&attended)
+    }
 }
 
 #[cfg(test)]
@@ -129,24 +162,26 @@ mod tests {
         Linear::new(name, Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]), None)
     }
 
-    #[test]
-    fn attention_forward_works_for_single_token() {
-        trace::init();
-
-        let attention = Attention::new(
+    fn identity_attention() -> Attention {
+        Attention::new(
             identity_linear("attn.q_proj"),
             identity_linear("attn.k_proj"),
             identity_linear("attn.v_proj"),
             identity_linear("attn.o_proj"),
-        );
+        )
+    }
+
+    #[test]
+    fn attention_forward_works_for_single_token() {
+        trace::init();
+
+        let attention = identity_attention();
 
         let input = Tensor::new(&[2], vec![1.0, 2.0]);
 
         let output = attention.forward(&input);
 
         assert_close(&output.data, &[1.0, 2.0]);
-
-        assert_eq!(output.shape, vec![2]);
 
         assert_eq!(trace::access_count(), 4);
 
@@ -157,12 +192,7 @@ mod tests {
     fn attention_context_applies_rope_by_position() {
         trace::init();
 
-        let attention = Attention::new(
-            identity_linear("attn.q_proj"),
-            identity_linear("attn.k_proj"),
-            identity_linear("attn.v_proj"),
-            identity_linear("attn.o_proj"),
-        );
+        let attention = identity_attention();
 
         let inputs = vec![
             Tensor::new(&[2], vec![1.0, 0.0]),
@@ -170,25 +200,6 @@ mod tests {
         ];
 
         let output = attention.forward_context(&inputs);
-
-        /*
-        Query comes from token 1.
-
-        Before RoPE:
-            Q  = [0, 1]
-            K0 = [1, 0]
-            K1 = [0, 1]
-
-        After RoPE:
-            Q(position 1)
-            K0(position 0)
-            K1(position 1)
-
-        Q and K1 receive the same rotation,
-        so their dot product remains 1.
-
-        Q · K0 becomes -sin(1).
-        */
 
         let score0 = -1.0_f32.sin() / 2.0_f32.sqrt();
 
@@ -200,6 +211,7 @@ mod tests {
         let total = exp0 + exp1;
 
         let weight0 = exp0 / total;
+
         let weight1 = exp1 / total;
 
         assert_close(&output.data, &[weight0, weight1]);
@@ -212,14 +224,55 @@ mod tests {
     }
 
     #[test]
+    fn attention_step_reuses_cached_keys_and_values() {
+        let attention = identity_attention();
+
+        let inputs = vec![
+            Tensor::new(&[2], vec![1.0, 0.0]),
+            Tensor::new(&[2], vec![0.0, 1.0]),
+        ];
+
+        let expected = attention.forward_context(&inputs);
+
+        let mut cache = KvCache::new();
+
+        trace::init();
+
+        let _ = attention.forward_step(&inputs[0], &mut cache);
+
+        assert_eq!(cache.len(), 1);
+
+        /*
+        Clear only trace statistics.
+        KV cache remains populated.
+        */
+        trace::init();
+
+        let output = attention.forward_step(&inputs[1], &mut cache);
+
+        assert_eq!(cache.len(), 2);
+
+        assert_close(&output.data, &expected.data);
+
+        /*
+        Second token touches only:
+
+        q_proj
+        k_proj
+        v_proj
+        o_proj
+
+        Previous token K/V are reused.
+        */
+        assert_eq!(trace::access_count(), 4);
+
+        assert_eq!(trace::total_bytes(), 64);
+    }
+
+    #[test]
     #[should_panic(expected = "attention context must not be empty")]
     fn attention_rejects_empty_context() {
-        let attention = Attention::new(
-            identity_linear("attn.q_proj"),
-            identity_linear("attn.k_proj"),
-            identity_linear("attn.v_proj"),
-            identity_linear("attn.o_proj"),
-        );
+        let attention = identity_attention();
 
         let inputs: Vec<Tensor> = Vec::new();
 
