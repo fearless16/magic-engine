@@ -1,4 +1,5 @@
 pub mod kv_cache;
+pub mod sampler;
 
 #[derive(Debug, Default)]
 pub struct InferenceContext {

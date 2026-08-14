@@ -1,3 +1,4 @@
+use crate::inference::sampler::argmax;
 use crate::layers::embedding::Embedding;
 use crate::layers::linear::Linear;
 use crate::model::tiny_transformer::{TinyTransformer, TinyTransformerCache};
@@ -67,6 +68,12 @@ impl TinyLanguageModel {
         );
 
         self.lm_head.forward(&hidden)
+    }
+
+    pub fn next_token(&self, token_id: usize, cache: &mut TinyTransformerCache) -> usize {
+        let logits = self.forward_step(token_id, cache);
+
+        argmax(&logits)
     }
 }
 
@@ -146,45 +153,11 @@ mod tests {
 
         let logits = model.forward_token(0);
 
-        /*
-        token 0 embedding:
-            [1, 1]
-
-        transformer output:
-            equal positive values
-
-        final RMSNorm:
-            [1, 1]
-
-        lm_head:
-            [1, 0] -> 1
-            [0, 1] -> 1
-            [1, 1] -> 2
-        */
-
         assert_close(&logits.data, &[1.0, 1.0, 2.0]);
 
         assert_eq!(logits.shape, vec![3]);
 
-        /*
-        embedding row      = 1 access
-        transformer block  = 9 accesses
-        final RMSNorm      = 1 access
-        LM head            = 1 access
-
-        total = 12
-        */
-
         assert_eq!(trace::access_count(), 12);
-
-        /*
-        embedding row = 8 bytes
-        transformer   = 128 bytes
-        final norm    = 8 bytes
-        lm head       = 24 bytes
-
-        total = 168
-        */
 
         assert_eq!(trace::total_bytes(), 168);
     }
@@ -208,5 +181,28 @@ mod tests {
         assert_eq!(trace::access_count(), 12);
 
         assert_eq!(trace::total_bytes(), 168);
+    }
+
+    #[test]
+    fn language_model_selects_next_token() {
+        trace::init();
+
+        let model = test_model();
+
+        let mut cache = model.new_cache();
+
+        let next_token = model.next_token(0, &mut cache);
+
+        /*
+        Expected logits:
+
+        [1, 1, 2]
+
+        Highest logit = index 2.
+        */
+
+        assert_eq!(next_token, 2);
+
+        assert_eq!(cache.layer_len(0), 1);
     }
 }
