@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
@@ -9,45 +8,37 @@ use crate::layers::ffn::Ffn;
 use crate::layers::ffn_block::FfnBlock;
 use crate::layers::linear::Linear;
 use crate::layers::transformer_block::TransformerBlock;
-use crate::loader::model_file::read_model;
+use crate::loader::model_index::ModelIndex;
 use crate::model::language_model::TinyLanguageModel;
 use crate::model::tiny_transformer::TinyTransformer;
 use crate::tensor::Tensor;
 
 pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
-    let named_tensors = read_model(path)?;
+    let index = ModelIndex::open(path)?;
 
-    let mut tensors = HashMap::new();
+    let embedding_weight = load_tensor(&index, "tok_embeddings.weight", &[3, 2])?;
 
-    for named in named_tensors {
-        if tensors.insert(named.name.clone(), named.tensor).is_some() {
-            return Err(invalid_data(format!("duplicate tensor: {}", named.name)));
-        }
-    }
+    let attention_norm = load_tensor(&index, "layers.0.attn.norm.weight", &[2])?;
 
-    let embedding_weight = take_tensor(&mut tensors, "tok_embeddings.weight", &[3, 2])?;
+    let q_proj = load_tensor(&index, "layers.0.attn.q_proj.weight", &[2, 2])?;
 
-    let attention_norm = take_tensor(&mut tensors, "layers.0.attn.norm.weight", &[2])?;
+    let k_proj = load_tensor(&index, "layers.0.attn.k_proj.weight", &[2, 2])?;
 
-    let q_proj = take_tensor(&mut tensors, "layers.0.attn.q_proj.weight", &[2, 2])?;
+    let v_proj = load_tensor(&index, "layers.0.attn.v_proj.weight", &[2, 2])?;
 
-    let k_proj = take_tensor(&mut tensors, "layers.0.attn.k_proj.weight", &[2, 2])?;
+    let o_proj = load_tensor(&index, "layers.0.attn.o_proj.weight", &[2, 2])?;
 
-    let v_proj = take_tensor(&mut tensors, "layers.0.attn.v_proj.weight", &[2, 2])?;
+    let ffn_norm = load_tensor(&index, "layers.0.ffn.norm.weight", &[2])?;
 
-    let o_proj = take_tensor(&mut tensors, "layers.0.attn.o_proj.weight", &[2, 2])?;
+    let gate_proj = load_tensor(&index, "layers.0.ffn.gate.weight", &[2, 2])?;
 
-    let ffn_norm = take_tensor(&mut tensors, "layers.0.ffn.norm.weight", &[2])?;
+    let up_proj = load_tensor(&index, "layers.0.ffn.up.weight", &[2, 2])?;
 
-    let gate_proj = take_tensor(&mut tensors, "layers.0.ffn.gate.weight", &[2, 2])?;
+    let down_proj = load_tensor(&index, "layers.0.ffn.down.weight", &[2, 2])?;
 
-    let up_proj = take_tensor(&mut tensors, "layers.0.ffn.up.weight", &[2, 2])?;
+    let final_norm = load_tensor(&index, "model.norm.weight", &[2])?;
 
-    let down_proj = take_tensor(&mut tensors, "layers.0.ffn.down.weight", &[2, 2])?;
-
-    let final_norm = take_tensor(&mut tensors, "model.norm.weight", &[2])?;
-
-    let lm_head_weight = take_tensor(&mut tensors, "lm_head.weight", &[3, 2])?;
+    let lm_head_weight = load_tensor(&index, "lm_head.weight", &[3, 2])?;
 
     let attention = Attention::new(
         Linear::new("layers.0.attn.q_proj", q_proj, None),
@@ -83,14 +74,8 @@ pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
     ))
 }
 
-fn take_tensor(
-    tensors: &mut HashMap<String, Tensor>,
-    name: &str,
-    expected_shape: &[usize],
-) -> io::Result<Tensor> {
-    let tensor = tensors
-        .remove(name)
-        .ok_or_else(|| invalid_data(format!("missing tensor: {name}")))?;
+fn load_tensor(index: &ModelIndex, name: &str, expected_shape: &[usize]) -> io::Result<Tensor> {
+    let tensor = index.load(name)?;
 
     if tensor.shape.as_slice() != expected_shape {
         return Err(invalid_data(format!(
@@ -217,6 +202,7 @@ mod tests {
             Ok(_) => {
                 panic!("incomplete model should fail");
             }
+
             Err(error) => error,
         };
 
@@ -224,6 +210,39 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
-        assert!(error.to_string().contains("missing tensor: lm_head.weight"));
+        assert_eq!(error.to_string(), "missing tensor: lm_head.weight");
+    }
+
+    #[test]
+    fn model_loader_rejects_wrong_tensor_shape() {
+        let path = temp_model_path();
+
+        let mut tensors = toy_model_tensors();
+
+        let lm_head = tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "lm_head.weight")
+            .expect("missing lm head fixture");
+
+        lm_head.tensor = Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]);
+
+        write_model(&path, &tensors).expect("failed to write invalid model");
+
+        let error = match load_toy_language_model(&path) {
+            Ok(_) => {
+                panic!("wrong tensor shape should fail");
+            }
+
+            Err(error) => error,
+        };
+
+        fs::remove_file(&path).expect("failed to remove invalid model");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        assert_eq!(
+            error.to_string(),
+            "tensor shape mismatch for lm_head.weight: expected [3, 2], got [2, 2]"
+        );
     }
 }
