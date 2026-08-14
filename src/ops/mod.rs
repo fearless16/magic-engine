@@ -1,6 +1,8 @@
 mod matvec;
+mod relu;
 
 pub use matvec::matvec;
+pub use relu::relu;
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());

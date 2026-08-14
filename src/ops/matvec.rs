@@ -17,19 +17,18 @@ pub fn matvec(name: &str, weights: &Tensor, input: &Tensor) -> Tensor {
     trace::record(name, weights.bytes());
 
     let mut output = vec![0.0_f32; rows];
-
-    for row in 0..rows {
+    for (row, out) in output.iter_mut().enumerate() {
         let row_start = row * cols;
+        let row_end = row_start + cols;
 
-        let mut sum = 0.0_f32;
+        let weight_row = &weights.data[row_start..row_end];
 
-        for col in 0..cols {
-            sum += weights.data[row_start + col] * input.data[col];
-        }
-
-        output[row] = sum;
+        *out = weight_row
+            .iter()
+            .zip(&input.data)
+            .map(|(weight, input)| weight * input)
+            .sum();
     }
-
     Tensor::new(&[rows], output)
 }
 
