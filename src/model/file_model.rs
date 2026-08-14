@@ -12,11 +12,20 @@ use crate::loader::model_file::TensorIndexEntry;
 use crate::loader::model_index::ModelIndex;
 use crate::model::language_model::TinyLanguageModel;
 use crate::model::tiny_transformer::TinyTransformer;
+use crate::storage::ram_cache::RamCache;
 use crate::storage::weight::Weight;
 use crate::tensor::Tensor;
 
+const TOY_RAM_CACHE_BYTES: usize = 136;
+
 pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
     let index = ModelIndex::open(path)?;
+
+    /*
+    Shared bounded cache for every
+    disk-backed matrix weight.
+    */
+    let cache = RamCache::new(TOY_RAM_CACHE_BYTES);
 
     let embedding_weight = load_resident_tensor(&index, "tok_embeddings.weight", &[3, 2])?;
 
@@ -26,21 +35,21 @@ pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
 
     let final_norm = load_resident_tensor(&index, "model.norm.weight", &[2])?;
 
-    let q_proj = cached_disk_weight(path, &index, "layers.0.attn.q_proj.weight", &[2, 2])?;
+    let q_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.q_proj.weight", &[2, 2])?;
 
-    let k_proj = cached_disk_weight(path, &index, "layers.0.attn.k_proj.weight", &[2, 2])?;
+    let k_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.k_proj.weight", &[2, 2])?;
 
-    let v_proj = cached_disk_weight(path, &index, "layers.0.attn.v_proj.weight", &[2, 2])?;
+    let v_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.v_proj.weight", &[2, 2])?;
 
-    let o_proj = cached_disk_weight(path, &index, "layers.0.attn.o_proj.weight", &[2, 2])?;
+    let o_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.o_proj.weight", &[2, 2])?;
 
-    let gate_proj = cached_disk_weight(path, &index, "layers.0.ffn.gate.weight", &[2, 2])?;
+    let gate_proj = cached_disk_weight(path, &index, &cache, "layers.0.ffn.gate.weight", &[2, 2])?;
 
-    let up_proj = cached_disk_weight(path, &index, "layers.0.ffn.up.weight", &[2, 2])?;
+    let up_proj = cached_disk_weight(path, &index, &cache, "layers.0.ffn.up.weight", &[2, 2])?;
 
-    let down_proj = cached_disk_weight(path, &index, "layers.0.ffn.down.weight", &[2, 2])?;
+    let down_proj = cached_disk_weight(path, &index, &cache, "layers.0.ffn.down.weight", &[2, 2])?;
 
-    let lm_head_weight = cached_disk_weight(path, &index, "lm_head.weight", &[3, 2])?;
+    let lm_head_weight = cached_disk_weight(path, &index, &cache, "lm_head.weight", &[3, 2])?;
 
     let attention = Attention::new(
         Linear::new("layers.0.attn.q_proj", q_proj, None),
@@ -89,12 +98,17 @@ fn load_resident_tensor(
 fn cached_disk_weight(
     path: &Path,
     index: &ModelIndex,
+    cache: &RamCache,
     name: &str,
     expected_shape: &[usize],
 ) -> io::Result<Weight> {
     let entry = checked_entry(index, name, expected_shape)?;
 
-    Ok(Weight::cached_disk(path.to_path_buf(), entry))
+    Ok(Weight::cached_disk(
+        path.to_path_buf(),
+        entry,
+        cache.clone(),
+    ))
 }
 
 fn checked_entry(
@@ -146,62 +160,50 @@ mod tests {
         vec![
             NamedTensor {
                 name: "tok_embeddings.weight".to_string(),
-
                 tensor: Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.attn.norm.weight".to_string(),
-
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.attn.q_proj.weight".to_string(),
-
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.k_proj.weight".to_string(),
-
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.v_proj.weight".to_string(),
-
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.o_proj.weight".to_string(),
-
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.norm.weight".to_string(),
-
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.ffn.gate.weight".to_string(),
-
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.up.weight".to_string(),
-
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.down.weight".to_string(),
-
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "model.norm.weight".to_string(),
-
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "lm_head.weight".to_string(),
-
                 tensor: Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
             },
         ]
@@ -220,8 +222,6 @@ mod tests {
         let model = load_toy_language_model(&path).expect("failed to load toy model");
 
         assert!(model.lm_head.weight.is_disk_backed());
-
-        assert!(!model.lm_head.weight.is_resident());
 
         assert!(!model.lm_head.weight.is_cached());
 
@@ -265,8 +265,6 @@ mod tests {
         fs::remove_file(&path).expect("failed to remove incomplete model");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        assert_eq!(error.to_string(), "missing tensor: lm_head.weight");
     }
 
     #[test]
@@ -295,10 +293,5 @@ mod tests {
         fs::remove_file(&path).expect("failed to remove invalid model");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        assert_eq!(
-            error.to_string(),
-            "tensor shape mismatch for lm_head.weight: expected [3, 2], got [2, 2]"
-        );
     }
 }

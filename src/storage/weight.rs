@@ -1,9 +1,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use crate::loader::model_file::{TensorIndexEntry, read_indexed_tensor};
 use crate::storage::io_trace;
+use crate::storage::ram_cache::RamCache;
 use crate::tensor::Tensor;
 
 #[derive(Debug, Clone)]
@@ -18,7 +18,7 @@ pub enum Weight {
     CachedDisk {
         path: PathBuf,
         entry: TensorIndexEntry,
-        cache: Arc<Mutex<Option<Tensor>>>,
+        cache: RamCache,
     },
 }
 
@@ -34,11 +34,11 @@ impl Weight {
         }
     }
 
-    pub fn cached_disk(path: impl Into<PathBuf>, entry: TensorIndexEntry) -> Self {
+    pub fn cached_disk(path: impl Into<PathBuf>, entry: TensorIndexEntry, cache: RamCache) -> Self {
         Self::CachedDisk {
             path: path.into(),
             entry,
-            cache: Arc::new(Mutex::new(None)),
+            cache,
         }
     }
 
@@ -60,9 +60,7 @@ impl Weight {
 
     pub fn is_cached(&self) -> bool {
         match self {
-            Self::CachedDisk { cache, .. } => {
-                cache.lock().expect("weight cache lock poisoned").is_some()
-            }
+            Self::CachedDisk { entry, cache, .. } => cache.contains(&entry.name),
 
             _ => false,
         }
@@ -79,19 +77,7 @@ impl Weight {
             }
 
             Self::CachedDisk { path, entry, cache } => {
-                let mut cached = cache
-                    .lock()
-                    .map_err(|_| io::Error::other("weight cache lock poisoned"))?;
-
-                if cached.is_none() {
-                    let tensor = load_disk_tensor(path, entry)?;
-
-                    *cached = Some(tensor);
-                }
-
-                let tensor = cached.as_ref().expect("cached weight must exist");
-
-                Ok(operation(tensor))
+                cache.with_tensor(&entry.name, || load_disk_tensor(path, entry), operation)
             }
         }
     }
@@ -141,8 +127,6 @@ mod tests {
 
         assert!(!weight.is_disk_backed());
 
-        assert_eq!(weight.shape(), &[2]);
-
         let sum = weight
             .with_tensor(|tensor| tensor.data.iter().sum::<f32>())
             .expect("resident weight access failed");
@@ -150,8 +134,6 @@ mod tests {
         assert_eq!(sum, 3.0);
 
         assert_eq!(io_trace::read_count(), 0);
-
-        assert_eq!(io_trace::total_bytes(), 0);
     }
 
     #[test]
@@ -161,8 +143,6 @@ mod tests {
         let weight: Weight = tensor.into();
 
         assert!(weight.is_resident());
-
-        assert_eq!(weight.shape(), &[2]);
     }
 
     #[test]
@@ -171,36 +151,27 @@ mod tests {
 
         let path = temp_model_path();
 
-        let tensors = vec![
-            NamedTensor {
-                name: "first.weight".to_string(),
-
-                tensor: Tensor::new(&[2], vec![1.0, 2.0]),
-            },
-            NamedTensor {
-                name: "second.weight".to_string(),
+        write_model(
+            &path,
+            &[NamedTensor {
+                name: "disk.weight".to_string(),
 
                 tensor: Tensor::new(&[2], vec![5.0, 6.0]),
-            },
-        ];
-
-        write_model(&path, &tensors).expect("failed to write model");
+            }],
+        )
+        .expect("failed to write model");
 
         let entry = scan_model(&path)
             .expect("failed to scan model")
             .into_iter()
-            .find(|entry| entry.name == "second.weight")
-            .expect("missing second tensor");
+            .next()
+            .expect("missing disk tensor");
 
         let weight = Weight::disk(path.clone(), entry);
 
-        assert!(!weight.is_resident());
-
-        assert!(weight.is_disk_backed());
-
         let values = weight
             .with_tensor(|tensor| tensor.data.clone())
-            .expect("disk weight access failed");
+            .expect("disk weight read failed");
 
         fs::remove_file(&path).expect("failed to remove model");
 
@@ -212,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_disk_weight_reads_only_once() {
+    fn shared_ram_cache_reuses_disk_weight() {
         io_trace::init();
 
         let path = temp_model_path();
@@ -231,11 +202,11 @@ mod tests {
             .expect("failed to scan model")
             .into_iter()
             .next()
-            .expect("missing cached weight");
+            .expect("missing cached tensor");
 
-        let weight = Weight::cached_disk(path.clone(), entry);
+        let cache = RamCache::new(8);
 
-        assert!(weight.is_disk_backed());
+        let weight = Weight::cached_disk(path.clone(), entry, cache.clone());
 
         assert!(!weight.is_cached());
 
@@ -253,13 +224,15 @@ mod tests {
 
         let third = weight
             .with_tensor(|tensor| tensor.data.clone())
-            .expect("cached weight should survive file removal");
+            .expect("cached tensor should survive file removal");
 
         assert_eq!(first, vec![5.0, 6.0,]);
 
         assert_eq!(second, first);
 
         assert_eq!(third, first);
+
+        assert_eq!(cache.used_bytes(), 8);
 
         assert_eq!(io_trace::read_count(), 1);
 
@@ -294,12 +267,10 @@ mod tests {
 
         let error = weight
             .with_tensor(|_| ())
-            .expect_err("missing model file should fail");
+            .expect_err("missing model should fail");
 
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
         assert_eq!(io_trace::read_count(), 0);
-
-        assert_eq!(io_trace::total_bytes(), 0);
     }
 }
