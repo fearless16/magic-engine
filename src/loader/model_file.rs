@@ -76,13 +76,6 @@ pub fn scan_model(path: &Path) -> io::Result<Vec<TensorIndexEntry>> {
     for _ in 0..tensor_count {
         let metadata = read_tensor_metadata(&mut reader)?;
 
-        /*
-        At this exact position the tensor's
-        raw f32 data begins.
-
-        We record the position instead of
-        reading the weight bytes.
-        */
         let data_offset = reader.stream_position()?;
 
         let element_count = u64::try_from(metadata.element_count)
@@ -108,14 +101,56 @@ pub fn scan_model(path: &Path) -> io::Result<Vec<TensorIndexEntry>> {
         });
 
         /*
-        Skip over the raw weight bytes.
+        Skip the raw tensor bytes.
 
-        No f32 values are decoded here.
+        scan_model() learns where the
+        tensor lives without decoding
+        any f32 weight values.
         */
         reader.seek(SeekFrom::Start(data_end))?;
     }
 
     Ok(entries)
+}
+
+pub fn read_indexed_tensor(path: &Path, entry: &TensorIndexEntry) -> io::Result<Tensor> {
+    let element_count = shape_element_count(&entry.shape)?;
+
+    let element_count_u64 = u64::try_from(element_count)
+        .map_err(|_| invalid_data("tensor element count does not fit u64"))?;
+
+    let expected_byte_len = element_count_u64
+        .checked_mul(F32_BYTES)
+        .ok_or_else(|| invalid_data("tensor byte length overflow"))?;
+
+    if entry.byte_len != expected_byte_len {
+        return Err(invalid_data("tensor index byte length mismatch"));
+    }
+
+    let file = File::open(path)?;
+
+    let file_len = file.metadata()?.len();
+
+    let data_end = entry
+        .data_offset
+        .checked_add(entry.byte_len)
+        .ok_or_else(|| invalid_data("tensor data offset overflow"))?;
+
+    if data_end > file_len {
+        return Err(invalid_data("tensor data extends past end of file"));
+    }
+
+    let mut reader = BufReader::new(file);
+
+    reader.seek(SeekFrom::Start(entry.data_offset))?;
+
+    let mut data = Vec::with_capacity(element_count);
+
+    for _ in 0..element_count {
+        data.push(read_f32(&mut reader)?);
+    }
+
+    Ok(Tensor::new(&entry.shape, data))
 }
 
 fn read_header<R: Read>(reader: &mut R) -> io::Result<usize> {
@@ -218,10 +253,7 @@ fn read_tensor_metadata<R: Read>(reader: &mut R) -> io::Result<TensorMetadata> {
     let element_count = usize::try_from(read_u64(reader)?)
         .map_err(|_| invalid_data("tensor element count does not fit usize"))?;
 
-    let expected_count = shape
-        .iter()
-        .try_fold(1_usize, |total, &dim| total.checked_mul(dim))
-        .ok_or_else(|| invalid_data("tensor shape overflow"))?;
+    let expected_count = shape_element_count(&shape)?;
 
     if expected_count != element_count {
         return Err(invalid_data("tensor shape and element count mismatch"));
@@ -232,6 +264,13 @@ fn read_tensor_metadata<R: Read>(reader: &mut R) -> io::Result<TensorMetadata> {
         shape,
         element_count,
     })
+}
+
+fn shape_element_count(shape: &[usize]) -> io::Result<usize> {
+    shape
+        .iter()
+        .try_fold(1_usize, |total, &dim| total.checked_mul(dim))
+        .ok_or_else(|| invalid_data("tensor shape overflow"))
 }
 
 fn write_u32<W: Write>(writer: &mut W, value: u32) -> io::Result<()> {
@@ -391,5 +430,48 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
         assert_eq!(error.to_string(), "tensor data extends past end of file");
+    }
+
+    #[test]
+    fn indexed_tensor_reads_only_selected_tensor() {
+        let path = temp_model_path();
+
+        write_model(&path, &test_tensors()).expect("failed to write model");
+
+        let entries = scan_model(&path).expect("failed to scan model");
+
+        let norm_entry = entries
+            .iter()
+            .find(|entry| entry.name == "norm.weight")
+            .expect("missing norm tensor");
+
+        let tensor = read_indexed_tensor(&path, norm_entry).expect("failed to read indexed tensor");
+
+        fs::remove_file(&path).expect("failed to remove test model");
+
+        assert_eq!(tensor.shape, vec![2]);
+
+        assert_eq!(tensor.data, vec![5.0, 6.0]);
+    }
+
+    #[test]
+    fn indexed_tensor_rejects_invalid_byte_length() {
+        let path = temp_model_path();
+
+        write_model(&path, &test_tensors()).expect("failed to write model");
+
+        let entries = scan_model(&path).expect("failed to scan model");
+
+        let mut entry = entries[0].clone();
+
+        entry.byte_len += F32_BYTES;
+
+        let error = read_indexed_tensor(&path, &entry).expect_err("invalid index should fail");
+
+        fs::remove_file(&path).expect("failed to remove test model");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        assert_eq!(error.to_string(), "tensor index byte length mismatch");
     }
 }
