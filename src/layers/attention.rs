@@ -1,6 +1,9 @@
 use crate::layers::linear::Linear;
+use crate::ops::rope::rope;
 use crate::ops::single_head_attention::single_head_attention;
 use crate::tensor::Tensor;
+
+const ROPE_BASE: f32 = 10_000.0;
 
 pub struct Attention {
     pub q_proj: Linear,
@@ -26,20 +29,24 @@ impl Attention {
     pub fn forward_context(&self, inputs: &[Tensor]) -> Tensor {
         assert!(!inputs.is_empty(), "attention context must not be empty");
 
-        let first_shape = &inputs[0].shape;
+        let input_shape = &inputs[0].shape;
 
-        assert_eq!(first_shape.len(), 1, "attention inputs must be 1D");
+        assert_eq!(input_shape.len(), 1, "attention inputs must be 1D");
 
         for input in inputs {
             assert_eq!(
-                input.shape, *first_shape,
+                input.shape, *input_shape,
                 "attention inputs must have identical shapes"
             );
         }
 
         let query_input = inputs.last().expect("attention context must not be empty");
 
+        let query_position = inputs.len() - 1;
+
         let query = self.q_proj.forward(query_input);
+
+        let query = rope(&query, query_position, ROPE_BASE);
 
         let mut keys_data = Vec::new();
         let mut values_data = Vec::new();
@@ -47,8 +54,10 @@ impl Attention {
         let mut key_dim = None;
         let mut value_dim = None;
 
-        for input in inputs {
+        for (position, input) in inputs.iter().enumerate() {
             let key = self.k_proj.forward(input);
+
+            let key = rope(&key, position, ROPE_BASE);
 
             let value = self.v_proj.forward(input);
 
@@ -137,13 +146,15 @@ mod tests {
 
         assert_close(&output.data, &[1.0, 2.0]);
 
+        assert_eq!(output.shape, vec![2]);
+
         assert_eq!(trace::access_count(), 4);
 
         assert_eq!(trace::total_bytes(), 64);
     }
 
     #[test]
-    fn attention_forward_context_uses_multiple_tokens() {
+    fn attention_context_applies_rope_by_position() {
         trace::init();
 
         let attention = Attention::new(
@@ -160,21 +171,38 @@ mod tests {
 
         let output = attention.forward_context(&inputs);
 
-        let matching_score = 1.0_f32 / 2.0_f32.sqrt();
+        /*
+        Query comes from token 1.
 
-        let other_score = 0.0_f32;
+        Before RoPE:
+            Q  = [0, 1]
+            K0 = [1, 0]
+            K1 = [0, 1]
 
-        let matching_exp = matching_score.exp();
+        After RoPE:
+            Q(position 1)
+            K0(position 0)
+            K1(position 1)
 
-        let other_exp = other_score.exp();
+        Q and K1 receive the same rotation,
+        so their dot product remains 1.
 
-        let total = matching_exp + other_exp;
+        Q · K0 becomes -sin(1).
+        */
 
-        let other_weight = other_exp / total;
+        let score0 = -1.0_f32.sin() / 2.0_f32.sqrt();
 
-        let matching_weight = matching_exp / total;
+        let score1 = 1.0_f32 / 2.0_f32.sqrt();
 
-        assert_close(&output.data, &[other_weight, matching_weight]);
+        let exp0 = score0.exp();
+        let exp1 = score1.exp();
+
+        let total = exp0 + exp1;
+
+        let weight0 = exp0 / total;
+        let weight1 = exp1 / total;
+
+        assert_close(&output.data, &[weight0, weight1]);
 
         assert!(output.data[1] > output.data[0]);
 
