@@ -2,6 +2,7 @@ mod matvec;
 mod relu;
 
 pub mod add;
+pub mod attention_score;
 pub mod mul;
 pub mod rmsnorm;
 pub mod silu;
@@ -23,6 +24,7 @@ mod tests {
     #[test]
     fn dot_product_works() {
         let a = [1.0, 2.0, 3.0];
+
         let b = [4.0, 5.0, 6.0];
 
         assert_eq!(dot(&a, &b), 32.0);
