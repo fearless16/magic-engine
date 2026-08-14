@@ -1,6 +1,7 @@
 mod matvec;
 mod relu;
 
+pub mod add;
 pub mod mul;
 pub mod rmsnorm;
 pub mod silu;

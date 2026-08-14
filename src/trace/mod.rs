@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 struct TraceEntry {
@@ -7,76 +6,125 @@ struct TraceEntry {
     bytes_per_call: usize,
 }
 
-static TRACE: OnceLock<Mutex<HashMap<String, TraceEntry>>> = OnceLock::new();
+#[cfg(not(test))]
+mod state {
+    use super::{HashMap, TraceEntry};
+    use std::sync::{Mutex, OnceLock};
 
-fn trace_map() -> &'static Mutex<HashMap<String, TraceEntry>> {
-    TRACE.get_or_init(|| Mutex::new(HashMap::new()))
+    static TRACE: OnceLock<Mutex<HashMap<String, TraceEntry>>> = OnceLock::new();
+
+    fn trace_map() -> &'static Mutex<HashMap<String, TraceEntry>> {
+        TRACE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn clear() {
+        trace_map().lock().expect("trace lock poisoned").clear();
+    }
+
+    pub fn write<R>(f: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
+        let mut map = trace_map().lock().expect("trace lock poisoned");
+
+        f(&mut map)
+    }
+
+    pub fn read<R>(f: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
+        let map = trace_map().lock().expect("trace lock poisoned");
+
+        f(&map)
+    }
+}
+
+#[cfg(test)]
+mod state {
+    use super::{HashMap, TraceEntry};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACE: RefCell<HashMap<String, TraceEntry>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub fn clear() {
+        TRACE.with(|trace| {
+            trace.borrow_mut().clear();
+        });
+    }
+
+    pub fn write<R>(f: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
+        TRACE.with(|trace| {
+            let mut map = trace.borrow_mut();
+            f(&mut map)
+        })
+    }
+
+    pub fn read<R>(f: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
+        TRACE.with(|trace| {
+            let map = trace.borrow();
+            f(&map)
+        })
+    }
 }
 
 pub fn init() {
-    let mut map = trace_map().lock().expect("trace lock poisoned");
-
-    map.clear();
+    state::clear();
 }
 
 pub fn record(name: &str, bytes: usize) {
-    let mut map = trace_map().lock().expect("trace lock poisoned");
+    state::write(|map| {
+        let entry = map.entry(name.to_string()).or_insert(TraceEntry {
+            calls: 0,
+            bytes_per_call: bytes,
+        });
 
-    let entry = map.entry(name.to_string()).or_insert(TraceEntry {
-        calls: 0,
-        bytes_per_call: bytes,
+        entry.calls += 1;
+        entry.bytes_per_call = bytes;
     });
-
-    entry.calls += 1;
-    entry.bytes_per_call = bytes;
 
     println!("[trace] tensor={name} bytes={bytes}");
 }
 
 pub fn access_count() -> u64 {
-    let map = trace_map().lock().expect("trace lock poisoned");
-
-    map.values().map(|entry| entry.calls).sum()
+    state::read(|map| map.values().map(|entry| entry.calls).sum())
 }
 
 pub fn total_bytes() -> usize {
-    let map = trace_map().lock().expect("trace lock poisoned");
-
-    map.values()
-        .map(|entry| entry.calls as usize * entry.bytes_per_call)
-        .sum()
+    state::read(|map| {
+        map.values()
+            .map(|entry| entry.calls as usize * entry.bytes_per_call)
+            .sum()
+    })
 }
 
 pub fn print_summary() {
-    let map = trace_map().lock().expect("trace lock poisoned");
+    state::read(|map| {
+        let mut entries: Vec<_> = map.iter().collect();
 
-    let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
 
-    entries.sort_by(|a, b| a.0.cmp(b.0));
+        let total_accesses: u64 = map.values().map(|entry| entry.calls).sum();
 
-    let total_accesses: u64 = map.values().map(|entry| entry.calls).sum();
+        let total_bytes_touched: usize = map
+            .values()
+            .map(|entry| entry.calls as usize * entry.bytes_per_call)
+            .sum();
 
-    let total_bytes_touched: usize = map
-        .values()
-        .map(|entry| entry.calls as usize * entry.bytes_per_call)
-        .sum();
+        println!();
+        println!("trace summary");
+        println!("=============");
 
-    println!();
-    println!("trace summary");
-    println!("=============");
+        for (name, entry) in entries {
+            let entry_total_bytes = entry.calls as usize * entry.bytes_per_call;
 
-    for (name, entry) in entries {
-        let entry_total_bytes = entry.calls as usize * entry.bytes_per_call;
+            println!(
+                "{name}: calls={} bytes_per_call={} total_bytes={}",
+                entry.calls, entry.bytes_per_call, entry_total_bytes
+            );
+        }
 
-        println!(
-            "{name}: calls={} bytes_per_call={} total_bytes={}",
-            entry.calls, entry.bytes_per_call, entry_total_bytes
-        );
-    }
-
-    println!();
-    println!("total accesses: {total_accesses}");
-    println!("total bytes touched: {total_bytes_touched}");
+        println!();
+        println!("total accesses: {total_accesses}");
+        println!("total bytes touched: {total_bytes_touched}");
+    });
 }
 
 #[cfg(test)]
