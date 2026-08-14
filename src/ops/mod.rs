@@ -8,6 +8,7 @@ pub mod mul;
 pub mod rmsnorm;
 pub mod silu;
 pub mod softmax;
+pub mod weighted_sum;
 
 pub use matvec::matvec;
 pub use relu::relu;
