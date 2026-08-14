@@ -5,6 +5,7 @@ pub mod add;
 pub mod mul;
 pub mod rmsnorm;
 pub mod silu;
+pub mod softmax;
 
 pub use matvec::matvec;
 pub use relu::relu;
