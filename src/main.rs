@@ -9,42 +9,91 @@ mod storage;
 mod tensor;
 mod trace;
 
+use inference::generation::generate_greedy;
+use layers::attention::Attention;
+use layers::attention_block::AttentionBlock;
+use layers::embedding::Embedding;
+use layers::ffn::Ffn;
+use layers::ffn_block::FfnBlock;
 use layers::linear::Linear;
+use layers::transformer_block::TransformerBlock;
+use model::language_model::TinyLanguageModel;
+use model::tiny_transformer::TinyTransformer;
 use tensor::Tensor;
+
+fn identity_linear(name: &str) -> Linear {
+    Linear::new(name, Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]), None)
+}
+
+fn build_toy_model() -> TinyLanguageModel {
+    let attention = Attention::new(
+        identity_linear("layers.0.attn.q_proj"),
+        identity_linear("layers.0.attn.k_proj"),
+        identity_linear("layers.0.attn.v_proj"),
+        identity_linear("layers.0.attn.o_proj"),
+    );
+
+    let attention_block = AttentionBlock::new(
+        "layers.0.attn",
+        Tensor::new(&[2], vec![1.0, 1.0]),
+        0.0,
+        attention,
+    );
+
+    let ffn = Ffn::new(
+        identity_linear("layers.0.ffn.gate"),
+        identity_linear("layers.0.ffn.up"),
+        identity_linear("layers.0.ffn.down"),
+    );
+
+    let ffn_block = FfnBlock::new("layers.0.ffn", Tensor::new(&[2], vec![1.0, 1.0]), 0.0, ffn);
+
+    let block = TransformerBlock::new(attention_block, ffn_block);
+
+    let transformer = TinyTransformer::new(vec![block]);
+
+    let embedding = Embedding::new(
+        "tok_embeddings",
+        Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0]),
+    );
+
+    let final_norm_weight = Tensor::new(&[2], vec![1.0, 1.0]);
+
+    let lm_head = Linear::new(
+        "lm_head",
+        Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        None,
+    );
+
+    TinyLanguageModel::new(embedding, transformer, final_norm_weight, 0.0, lm_head)
+}
 
 fn main() {
     println!("magic-engine");
     println!("============");
+    println!();
 
     trace::init();
 
-    let input = Tensor::new(&[2], vec![1.0, -2.0]);
+    let model = build_toy_model();
 
-    let layer0 = Linear::new(
-        "layer0",
-        Tensor::new(&[2, 2], vec![1.0, 1.0, 2.0, -1.0]),
-        Some(Tensor::new(&[2], vec![0.0, 0.0])),
-    );
+    let mut cache = model.new_cache();
 
-    let layer1 = Linear::new(
-        "layer1",
-        Tensor::new(&[2, 2], vec![1.0, 0.5, -1.0, 2.0]),
-        Some(Tensor::new(&[2], vec![0.0, 1.0])),
-    );
+    let start_token = 0;
+    let max_new_tokens = 4;
 
-    println!("input: {:?}", input.data);
+    println!("start token: {start_token}");
 
-    let hidden = layer0.forward(&input);
+    println!("max new tokens: {max_new_tokens}");
 
-    println!("after layer0: {:?}", hidden.data);
+    println!();
 
-    let activated = ops::relu(&hidden);
+    let tokens = generate_greedy(&model, start_token, max_new_tokens, &mut cache);
 
-    println!("after relu: {:?}", activated.data);
+    println!();
+    println!("generated tokens: {tokens:?}");
 
-    let output = layer1.forward(&activated);
-
-    println!("output: {:?}", output.data);
+    println!("layer 0 cache entries: {}", cache.layer_len(0));
 
     println!("tensor accesses: {}", trace::access_count());
 

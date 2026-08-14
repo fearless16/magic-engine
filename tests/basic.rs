@@ -14,27 +14,32 @@ fn binary_runs() {
 
     assert!(stdout.contains("magic-engine"), "missing engine header");
 
-    assert!(stdout.contains("input:"), "missing input output");
-
-    assert!(stdout.contains("after layer0:"), "missing layer0 output");
-
-    assert!(stdout.contains("after relu:"), "missing relu output");
-
-    assert!(stdout.contains("output:"), "missing final output");
+    assert!(stdout.contains("start token: 0"), "missing start token");
 
     assert!(
-        stdout.contains("tensor accesses: 2"),
-        "wrong tensor access count"
+        stdout.contains("max new tokens: 4"),
+        "missing generation length"
     );
 
     assert!(
-        stdout.contains("total bytes touched: 32"),
-        "wrong total bytes touched"
+        stdout.contains("generated tokens:"),
+        "missing generated tokens"
+    );
+
+    assert!(
+        stdout.contains("layer 0 cache entries: 4"),
+        "wrong kv cache length"
+    );
+
+    assert!(
+        stdout.contains("tensor accesses:"),
+        "missing trace access count"
+    );
+
+    assert!(
+        stdout.contains("total bytes touched:"),
+        "missing trace byte count"
     );
 
     assert!(stdout.contains("trace summary"), "missing trace summary");
-
-    assert!(stdout.contains("layer0.weight"), "missing layer0 trace");
-
-    assert!(stdout.contains("layer1.weight"), "missing layer1 trace");
 }
