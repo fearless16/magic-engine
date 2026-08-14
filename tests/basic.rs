@@ -25,12 +25,12 @@ fn binary_loads_model_and_generates() {
     assert!(stdout.contains("total bytes touched: 672"));
 
     assert!(
-        stdout.contains("disk reads: 32"),
+        stdout.contains("disk reads: 8"),
         "unexpected disk read count:\n{stdout}"
     );
 
     assert!(
-        stdout.contains("disk bytes read: 544"),
+        stdout.contains("disk bytes read: 136"),
         "unexpected disk bytes:\n{stdout}"
     );
 

@@ -8,6 +8,7 @@ use crate::layers::ffn::Ffn;
 use crate::layers::ffn_block::FfnBlock;
 use crate::layers::linear::Linear;
 use crate::layers::transformer_block::TransformerBlock;
+use crate::loader::model_file::TensorIndexEntry;
 use crate::loader::model_index::ModelIndex;
 use crate::model::language_model::TinyLanguageModel;
 use crate::model::tiny_transformer::TinyTransformer;
@@ -17,11 +18,6 @@ use crate::tensor::Tensor;
 pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
     let index = ModelIndex::open(path)?;
 
-    /*
-    Keep small, always-used tensors resident.
-
-    These are loaded once during startup.
-    */
     let embedding_weight = load_resident_tensor(&index, "tok_embeddings.weight", &[3, 2])?;
 
     let attention_norm = load_resident_tensor(&index, "layers.0.attn.norm.weight", &[2])?;
@@ -30,30 +26,21 @@ pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
 
     let final_norm = load_resident_tensor(&index, "model.norm.weight", &[2])?;
 
-    /*
-    Large matrix weights remain on disk.
+    let q_proj = cached_disk_weight(path, &index, "layers.0.attn.q_proj.weight", &[2, 2])?;
 
-    Only metadata is stored in the model:
-        path
-        shape
-        offset
-        byte length
-    */
-    let q_proj = disk_weight(path, &index, "layers.0.attn.q_proj.weight", &[2, 2])?;
+    let k_proj = cached_disk_weight(path, &index, "layers.0.attn.k_proj.weight", &[2, 2])?;
 
-    let k_proj = disk_weight(path, &index, "layers.0.attn.k_proj.weight", &[2, 2])?;
+    let v_proj = cached_disk_weight(path, &index, "layers.0.attn.v_proj.weight", &[2, 2])?;
 
-    let v_proj = disk_weight(path, &index, "layers.0.attn.v_proj.weight", &[2, 2])?;
+    let o_proj = cached_disk_weight(path, &index, "layers.0.attn.o_proj.weight", &[2, 2])?;
 
-    let o_proj = disk_weight(path, &index, "layers.0.attn.o_proj.weight", &[2, 2])?;
+    let gate_proj = cached_disk_weight(path, &index, "layers.0.ffn.gate.weight", &[2, 2])?;
 
-    let gate_proj = disk_weight(path, &index, "layers.0.ffn.gate.weight", &[2, 2])?;
+    let up_proj = cached_disk_weight(path, &index, "layers.0.ffn.up.weight", &[2, 2])?;
 
-    let up_proj = disk_weight(path, &index, "layers.0.ffn.up.weight", &[2, 2])?;
+    let down_proj = cached_disk_weight(path, &index, "layers.0.ffn.down.weight", &[2, 2])?;
 
-    let down_proj = disk_weight(path, &index, "layers.0.ffn.down.weight", &[2, 2])?;
-
-    let lm_head_weight = disk_weight(path, &index, "lm_head.weight", &[3, 2])?;
+    let lm_head_weight = cached_disk_weight(path, &index, "lm_head.weight", &[3, 2])?;
 
     let attention = Attention::new(
         Linear::new("layers.0.attn.q_proj", q_proj, None),
@@ -96,12 +83,10 @@ fn load_resident_tensor(
 ) -> io::Result<Tensor> {
     let entry = checked_entry(index, name, expected_shape)?;
 
-    let tensor = index.load(&entry.name)?;
-
-    Ok(tensor)
+    index.load(&entry.name)
 }
 
-fn disk_weight(
+fn cached_disk_weight(
     path: &Path,
     index: &ModelIndex,
     name: &str,
@@ -109,14 +94,14 @@ fn disk_weight(
 ) -> io::Result<Weight> {
     let entry = checked_entry(index, name, expected_shape)?;
 
-    Ok(Weight::disk(path.to_path_buf(), entry))
+    Ok(Weight::cached_disk(path.to_path_buf(), entry))
 }
 
 fn checked_entry(
     index: &ModelIndex,
     name: &str,
     expected_shape: &[usize],
-) -> io::Result<crate::loader::model_file::TensorIndexEntry> {
+) -> io::Result<TensorIndexEntry> {
     let entry = index
         .get(name)
         .ok_or_else(|| invalid_data(format!("missing tensor: {name}")))?;
@@ -144,6 +129,7 @@ mod tests {
 
     use crate::inference::generation::generate_greedy;
     use crate::loader::model_file::{NamedTensor, write_model};
+    use crate::storage::io_trace;
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -233,24 +219,24 @@ mod tests {
 
         let model = load_toy_language_model(&path).expect("failed to load toy model");
 
-        /*
-        LM head should remain disk-backed
-        after model construction.
-        */
+        assert!(model.lm_head.weight.is_disk_backed());
+
         assert!(!model.lm_head.weight.is_resident());
+
+        assert!(!model.lm_head.weight.is_cached());
+
+        io_trace::init();
 
         let mut cache = model.new_cache();
 
         let tokens = generate_greedy(&model, 0, 4, &mut cache);
 
-        /*
-        Important:
+        assert!(model.lm_head.weight.is_cached());
 
-        Remove the file AFTER generation.
+        assert_eq!(io_trace::read_count(), 8);
 
-        Disk-backed weights still need the
-        model file while inference runs.
-        */
+        assert_eq!(io_trace::total_bytes(), 136);
+
         fs::remove_file(&path).expect("failed to remove toy model");
 
         assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
