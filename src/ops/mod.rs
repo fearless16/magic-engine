@@ -1,6 +1,6 @@
 mod matvec;
 mod relu;
-mod rmsnorm;
+pub mod rmsnorm;
 
 pub use matvec::matvec;
 pub use relu::relu;
