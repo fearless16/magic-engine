@@ -25,13 +25,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         .join("models")
         .join("toy.mge");
 
-    /*
-    Transitional fixture:
-
-    Create the toy model once if it does not
-    exist. Inference itself always loads the
-    model from disk.
-    */
     if !model_path.exists() {
         write_toy_model(&model_path)?;
 
@@ -45,7 +38,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("model loaded");
     println!();
 
+    /*
+    Only profile inference below this
+    point.
+
+    Startup/model-loading reads are not
+    included in inference disk traffic.
+    */
     trace::init();
+    storage::io_trace::init();
 
     let mut cache = model.new_cache();
 
@@ -61,6 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tokens = generate_greedy(&model, start_token, max_new_tokens, &mut cache);
 
     println!();
+
     println!("generated tokens: {tokens:?}");
 
     println!("layer 0 cache entries: {}", cache.layer_len(0));
@@ -69,7 +71,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("total bytes touched: {}", trace::total_bytes());
 
+    println!("disk reads: {}", storage::io_trace::read_count());
+
+    println!("disk bytes read: {}", storage::io_trace::total_bytes());
+
     trace::print_summary();
+
+    storage::io_trace::print_summary();
 
     Ok(())
 }

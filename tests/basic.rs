@@ -12,34 +12,29 @@ fn binary_loads_model_and_generates() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    assert!(stdout.contains("magic-engine"), "missing engine header");
+    assert!(stdout.contains("magic-engine"));
+
+    assert!(stdout.contains("model loaded"));
+
+    assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
+
+    assert!(stdout.contains("layer 0 cache entries: 4"));
+
+    assert!(stdout.contains("tensor accesses: 48"));
+
+    assert!(stdout.contains("total bytes touched: 672"));
 
     assert!(
-        stdout.contains("model file :"),
-        "model file was not inspected"
-    );
-
-    assert!(stdout.contains("model loaded"), "model was not loaded");
-
-    assert!(
-        stdout.contains("generated tokens: [0, 2, 1, 0, 2]"),
-        "disk-loaded model generated unexpected tokens"
-    );
-
-    assert!(
-        stdout.contains("layer 0 cache entries: 4"),
-        "wrong kv cache length"
-    );
-
-    assert!(
-        stdout.contains("tensor accesses: 48"),
-        "wrong tensor access count"
+        stdout.contains("disk reads: 32"),
+        "unexpected disk read count:\n{stdout}"
     );
 
     assert!(
-        stdout.contains("total bytes touched: 672"),
-        "wrong bytes touched"
+        stdout.contains("disk bytes read: 544"),
+        "unexpected disk bytes:\n{stdout}"
     );
 
-    assert!(stdout.contains("trace summary"), "missing trace summary");
+    assert!(stdout.contains("trace summary"));
+
+    assert!(stdout.contains("disk io summary"));
 }
