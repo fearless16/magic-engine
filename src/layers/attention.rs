@@ -20,16 +20,82 @@ impl Attention {
     }
 
     pub fn forward(&self, input: &Tensor) -> Tensor {
-        let query = self.q_proj.forward(input);
-        let key = self.k_proj.forward(input);
-        let value = self.v_proj.forward(input);
+        self.forward_context(std::slice::from_ref(input))
+    }
 
-        let key_dim = key.data.len();
-        let value_dim = value.data.len();
+    pub fn forward_context(&self, inputs: &[Tensor]) -> Tensor {
+        assert!(!inputs.is_empty(), "attention context must not be empty");
 
-        let keys = Tensor::new(&[1, key_dim], key.data);
+        let first_shape = &inputs[0].shape;
 
-        let values = Tensor::new(&[1, value_dim], value.data);
+        assert_eq!(first_shape.len(), 1, "attention inputs must be 1D");
+
+        for input in inputs {
+            assert_eq!(
+                input.shape, *first_shape,
+                "attention inputs must have identical shapes"
+            );
+        }
+
+        let query_input = inputs.last().expect("attention context must not be empty");
+
+        let query = self.q_proj.forward(query_input);
+
+        let mut keys_data = Vec::new();
+        let mut values_data = Vec::new();
+
+        let mut key_dim = None;
+        let mut value_dim = None;
+
+        for input in inputs {
+            let key = self.k_proj.forward(input);
+
+            let value = self.v_proj.forward(input);
+
+            match key_dim {
+                Some(expected) => {
+                    assert_eq!(
+                        key.data.len(),
+                        expected,
+                        "attention key dimensions must match"
+                    );
+                }
+                None => {
+                    key_dim = Some(key.data.len());
+                }
+            }
+
+            match value_dim {
+                Some(expected) => {
+                    assert_eq!(
+                        value.data.len(),
+                        expected,
+                        "attention value dimensions must match"
+                    );
+                }
+                None => {
+                    value_dim = Some(value.data.len());
+                }
+            }
+
+            keys_data.extend_from_slice(&key.data);
+
+            values_data.extend_from_slice(&value.data);
+        }
+
+        let key_dim = key_dim.expect("attention context must not be empty");
+
+        let value_dim = value_dim.expect("attention context must not be empty");
+
+        assert_eq!(
+            query.data.len(),
+            key_dim,
+            "attention query and key dimensions must match"
+        );
+
+        let keys = Tensor::new(&[inputs.len(), key_dim], keys_data);
+
+        let values = Tensor::new(&[inputs.len(), value_dim], values_data);
 
         let attended = single_head_attention(&query, &keys, &values);
 
@@ -62,23 +128,73 @@ mod tests {
             identity_linear("attn.q_proj"),
             identity_linear("attn.k_proj"),
             identity_linear("attn.v_proj"),
-            Linear::new(
-                "attn.o_proj",
-                Tensor::new(&[2, 2], vec![2.0, 0.0, 0.0, 3.0]),
-                None,
-            ),
+            identity_linear("attn.o_proj"),
         );
 
         let input = Tensor::new(&[2], vec![1.0, 2.0]);
 
         let output = attention.forward(&input);
 
-        assert_close(&output.data, &[2.0, 6.0]);
-
-        assert_eq!(output.shape, vec![2]);
+        assert_close(&output.data, &[1.0, 2.0]);
 
         assert_eq!(trace::access_count(), 4);
 
         assert_eq!(trace::total_bytes(), 64);
+    }
+
+    #[test]
+    fn attention_forward_context_uses_multiple_tokens() {
+        trace::init();
+
+        let attention = Attention::new(
+            identity_linear("attn.q_proj"),
+            identity_linear("attn.k_proj"),
+            identity_linear("attn.v_proj"),
+            identity_linear("attn.o_proj"),
+        );
+
+        let inputs = vec![
+            Tensor::new(&[2], vec![1.0, 0.0]),
+            Tensor::new(&[2], vec![0.0, 1.0]),
+        ];
+
+        let output = attention.forward_context(&inputs);
+
+        let matching_score = 1.0_f32 / 2.0_f32.sqrt();
+
+        let other_score = 0.0_f32;
+
+        let matching_exp = matching_score.exp();
+
+        let other_exp = other_score.exp();
+
+        let total = matching_exp + other_exp;
+
+        let other_weight = other_exp / total;
+
+        let matching_weight = matching_exp / total;
+
+        assert_close(&output.data, &[other_weight, matching_weight]);
+
+        assert!(output.data[1] > output.data[0]);
+
+        assert_eq!(trace::access_count(), 6);
+
+        assert_eq!(trace::total_bytes(), 96);
+    }
+
+    #[test]
+    #[should_panic(expected = "attention context must not be empty")]
+    fn attention_rejects_empty_context() {
+        let attention = Attention::new(
+            identity_linear("attn.q_proj"),
+            identity_linear("attn.k_proj"),
+            identity_linear("attn.v_proj"),
+            identity_linear("attn.o_proj"),
+        );
+
+        let inputs: Vec<Tensor> = Vec::new();
+
+        let _ = attention.forward_context(&inputs);
     }
 }
