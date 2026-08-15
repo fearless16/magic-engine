@@ -463,13 +463,29 @@ fn plan_pinned_attention(
 
             let entry = checked_entry(index, &name, &matrix_shape)?;
 
-            let bytes = usize::try_from(entry.byte_len).map_err(|_| {
-                invalid_data(format!("tensor byte length does not fit usize: {name}"))
+            /*
+            Pinning consumes decoded RAM bytes,
+            not encoded SSD bytes.
+
+            F32 [2,2]:
+            storage  = 16
+            resident = 16
+
+            Q8 [2,2]:
+            storage  = 8
+            resident = 16
+            */
+            let resident_bytes = entry.resident_byte_len()?;
+
+            let bytes = usize::try_from(resident_bytes).map_err(|_| {
+                invalid_data(format!(
+                    "resident tensor byte length does not fit usize: {name}"
+                ))
             })?;
 
             let next_used = used_bytes
                 .checked_add(bytes)
-                .ok_or_else(|| invalid_data("pinned weight byte count overflow"))?;
+                .ok_or_else(|| invalid_data("pinned weight resident byte count overflow"))?;
 
             if next_used > ram_budget_bytes {
                 continue;
@@ -483,7 +499,6 @@ fn plan_pinned_attention(
 
     Ok((pinned, used_bytes))
 }
-
 fn load_resident_tensor(
     index: &ModelIndex,
     name: &str,

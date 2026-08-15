@@ -2,8 +2,21 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::loader::model_file::{ModelMetadata, NamedTensor, write_model_v3_with_metadata};
+use crate::loader::model_file::{
+    ModelMetadata, NamedTensor, write_model_v3_quantized_with_metadata,
+};
 use crate::tensor::Tensor;
+
+const Q8_TENSOR_NAMES: [&str; 8] = [
+    "layers.0.attn.q_proj.weight",
+    "layers.0.attn.k_proj.weight",
+    "layers.0.attn.v_proj.weight",
+    "layers.0.attn.o_proj.weight",
+    "layers.0.ffn.gate.weight",
+    "layers.0.ffn.up.weight",
+    "layers.0.ffn.down.weight",
+    "lm_head.weight",
+];
 
 pub fn write_toy_model(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -17,7 +30,7 @@ pub fn write_toy_model(path: &Path) -> io::Result<()> {
         rope_theta: 10000.0,
     };
 
-    write_model_v3_with_metadata(path, metadata, &toy_tensors())
+    write_model_v3_quantized_with_metadata(path, metadata, &toy_tensors(), &Q8_TENSOR_NAMES)
 }
 
 fn toy_tensors() -> Vec<NamedTensor> {
@@ -115,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn toy_model_contains_v3_metadata_and_dtype() {
+    fn toy_model_contains_v3_metadata_and_q8_weights() {
         let path = temp_path();
 
         write_toy_model(&path).expect("failed to write toy model");
@@ -138,9 +151,46 @@ mod tests {
             .get("layers.0.attn.q_proj.weight")
             .expect("missing q projection");
 
-        assert_eq!(q_proj.dtype, TensorDType::F32);
+        assert_eq!(q_proj.dtype, TensorDType::Q8);
 
-        assert_eq!(q_proj.byte_len, 16);
+        assert_eq!(q_proj.storage_byte_len(), 8);
+
+        assert_eq!(
+            q_proj
+                .resident_byte_len()
+                .expect("failed to calculate q projection resident bytes",),
+            16
+        );
+
+        let lm_head = index.get("lm_head.weight").expect("missing lm head");
+
+        assert_eq!(lm_head.dtype, TensorDType::Q8);
+
+        /*
+        Six i8 values + one F32 scale.
+        */
+        assert_eq!(lm_head.storage_byte_len(), 10);
+
+        assert_eq!(
+            lm_head
+                .resident_byte_len()
+                .expect("failed to calculate lm head resident bytes",),
+            24
+        );
+
+        let norm = index
+            .get("layers.0.attn.norm.weight")
+            .expect("missing attention norm");
+
+        assert_eq!(norm.dtype, TensorDType::F32);
+
+        assert_eq!(norm.storage_byte_len(), 8);
+
+        assert_eq!(
+            norm.resident_byte_len()
+                .expect("failed to calculate norm resident bytes",),
+            8
+        );
 
         fs::remove_file(&path).expect("failed to remove toy model");
     }

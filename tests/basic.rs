@@ -17,15 +17,6 @@ fn temp_model_path() -> PathBuf {
 fn run_engine(ram_cache_bytes: Option<&str>, placement: Option<&str>) -> Output {
     let exe = env!("CARGO_BIN_EXE_magic-engine");
 
-    /*
-    Every integration test gets its own
-    model file.
-
-    Rust executes tests in parallel, so
-    sharing models/toy.mge between child
-    processes can race while the file is
-    being created.
-    */
     let model_path = temp_model_path();
 
     let mut command = Command::new(exe);
@@ -54,11 +45,6 @@ fn run_engine(ram_cache_bytes: Option<&str>, placement: Option<&str>) -> Output 
 
     let output = command.output().expect("failed to execute magic-engine");
 
-    /*
-    Cleanup is intentionally performed
-    before assertions so a failing test
-    does not leave temporary model files.
-    */
     if model_path.exists() {
         fs::remove_file(&model_path).expect("failed to remove temporary model");
     }
@@ -87,9 +73,25 @@ fn binary_loads_model_and_generates() {
 
     assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
 
+    /*
+    Resident working set is still 136 B,
+    so the full cache reads every encoded
+    tensor once.
+
+    Seven 2x2 Q8 matrices:
+    7 * 8 = 56 B
+
+    Q8 lm_head:
+    10 B
+
+    total = 66 B
+    */
     assert!(stdout.contains("disk reads: 8"));
 
-    assert!(stdout.contains("disk bytes read: 136"));
+    assert!(
+        stdout.contains("disk bytes read: 66"),
+        "unexpected disk traffic:\n{stdout}"
+    );
 
     assert!(stdout.contains("cache hits: 24"));
 
@@ -108,19 +110,36 @@ fn pinned_placement_beats_lru_thrashing() {
 
     assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
 
+    /*
+    Four attention matrices are pinned.
+
+    Their RAM cost:
+    4 * 16 = 64 B
+
+    Remaining disk-backed weights per token:
+
+    gate = 8
+    up   = 8
+    down = 8
+    head = 10
+
+    = 34 B/token
+
+    4 tokens = 136 B.
+    */
     assert!(
         stdout.contains("disk reads: 16"),
         "unexpected disk reads:\n{stdout}"
     );
 
     assert!(
-        stdout.contains("disk bytes read: 288"),
+        stdout.contains("disk bytes read: 136"),
         "unexpected disk bytes:\n{stdout}"
     );
 }
 
 #[test]
-fn automatic_placement_uses_simulated_total_storage_cost() {
+fn automatic_placement_uses_quantized_storage_cost() {
     let output = run_engine(Some("64"), Some("auto"));
 
     assert_success(&output);
@@ -129,10 +148,29 @@ fn automatic_placement_uses_simulated_total_storage_cost() {
 
     assert!(stdout.contains("placement policy: auto"));
 
+    /*
+    Zero-cache calibration:
+
+    one token =
+    7 * 8 B matrices
+    +
+    10 B lm_head
+    =
+    66 B
+
+    4 tokens = 264 B.
+    */
     assert!(stdout.contains("calibration disk reads: 32"));
 
-    assert!(stdout.contains("calibration disk bytes read: 544"));
+    assert!(
+        stdout.contains("calibration disk bytes read: 264"),
+        "unexpected calibration traffic:\n{stdout}"
+    );
 
+    /*
+    Logical decoded RAM working set remains
+    unchanged by storage quantization.
+    */
     assert!(stdout.contains("observed lru bytes required: 136"));
 
     assert!(stdout.contains("placement budget: 64 bytes"));
@@ -141,25 +179,33 @@ fn automatic_placement_uses_simulated_total_storage_cost() {
 
     assert!(stdout.contains("placement pinned tensors: 4"));
 
-    assert!(stdout.contains("baseline total disk bytes: 544"));
+    assert!(stdout.contains("baseline total disk bytes: 264"));
 
-    assert!(stdout.contains("predicted preload disk bytes: 64"));
+    /*
+    Four pinned Q8 attention matrices:
 
-    assert!(stdout.contains("predicted inference disk bytes: 288"));
+    4 * 8 B encoded preload = 32 B.
+    */
+    assert!(stdout.contains("predicted preload disk bytes: 32"));
 
-    assert!(stdout.contains("predicted total disk bytes: 352"));
+    /*
+    Remaining 34 encoded bytes per token:
+
+    34 * 4 = 136 B.
+    */
+    assert!(stdout.contains("predicted inference disk bytes: 136"));
+
+    assert!(stdout.contains("predicted total disk bytes: 168"));
 
     assert!(stdout.contains("predicted total disk reads: 20"));
 
-    assert!(stdout.contains("predicted saved disk bytes: 192"));
+    assert!(stdout.contains("predicted saved disk bytes: 96"));
 
     assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
 
     /*
-    Runtime counters measure inference only.
-
-    Simulator output above separately includes
-    the pinned-weight preload cost.
+    Runtime counters exclude pinned preload,
+    exactly as before.
     */
     assert!(
         stdout.contains("disk reads: 16"),
@@ -167,7 +213,7 @@ fn automatic_placement_uses_simulated_total_storage_cost() {
     );
 
     assert!(
-        stdout.contains("disk bytes read: 288"),
+        stdout.contains("disk bytes read: 136"),
         "unexpected final disk bytes:\n{stdout}"
     );
 
