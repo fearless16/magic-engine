@@ -8,68 +8,84 @@ pub struct TensorAccess {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceEvent {
+    pub name: String,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 struct TraceEntry {
     calls: u64,
     bytes_per_call: u64,
 }
 
+#[derive(Debug, Default)]
+struct TraceState {
+    entries: HashMap<String, TraceEntry>,
+    events: Vec<TraceEvent>,
+}
+
 #[cfg(not(test))]
 mod state {
-    use super::{HashMap, TraceEntry};
+    use super::TraceState;
 
     use std::sync::{Mutex, OnceLock};
 
-    static TRACE: OnceLock<Mutex<HashMap<String, TraceEntry>>> = OnceLock::new();
+    static TRACE: OnceLock<Mutex<TraceState>> = OnceLock::new();
 
-    fn trace_map() -> &'static Mutex<HashMap<String, TraceEntry>> {
-        TRACE.get_or_init(|| Mutex::new(HashMap::new()))
+    fn trace_state() -> &'static Mutex<TraceState> {
+        TRACE.get_or_init(|| Mutex::new(TraceState::default()))
     }
 
     pub fn clear() {
-        trace_map().lock().expect("trace lock poisoned").clear();
+        let mut state = trace_state().lock().expect("trace lock poisoned");
+
+        state.entries.clear();
+        state.events.clear();
     }
 
-    pub fn write<R>(operation: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
-        let mut entries = trace_map().lock().expect("trace lock poisoned");
+    pub fn write<R>(operation: impl FnOnce(&mut TraceState) -> R) -> R {
+        let mut state = trace_state().lock().expect("trace lock poisoned");
 
-        operation(&mut entries)
+        operation(&mut state)
     }
 
-    pub fn read<R>(operation: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
-        let entries = trace_map().lock().expect("trace lock poisoned");
+    pub fn read<R>(operation: impl FnOnce(&TraceState) -> R) -> R {
+        let state = trace_state().lock().expect("trace lock poisoned");
 
-        operation(&entries)
+        operation(&state)
     }
 }
 
 #[cfg(test)]
 mod state {
-    use super::{HashMap, TraceEntry};
+    use super::TraceState;
 
     use std::cell::RefCell;
 
     thread_local! {
         static TRACE:
-            RefCell<
-                HashMap<String, TraceEntry>,
-            > =
+            RefCell<TraceState> =
             RefCell::new(
-                HashMap::new(),
+                TraceState::default(),
             );
     }
 
     pub fn clear() {
         TRACE.with(|trace| {
-            trace.borrow_mut().clear();
+            let mut state = trace.borrow_mut();
+
+            state.entries.clear();
+            state.events.clear();
         });
     }
 
-    pub fn write<R>(operation: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
+    pub fn write<R>(operation: impl FnOnce(&mut TraceState) -> R) -> R {
         TRACE.with(|trace| operation(&mut trace.borrow_mut()))
     }
 
-    pub fn read<R>(operation: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
+    pub fn read<R>(operation: impl FnOnce(&TraceState) -> R) -> R {
         TRACE.with(|trace| operation(&trace.borrow()))
     }
 }
@@ -83,36 +99,48 @@ pub fn record(name: &str, bytes: usize) {
 
     println!("[trace] tensor={name} bytes={bytes}");
 
-    state::write(|entries| {
-        let entry = entries.entry(name.to_string()).or_insert(TraceEntry {
-            calls: 0,
-            bytes_per_call: bytes,
+    state::write(|state| {
+        {
+            let entry = state.entries.entry(name.to_string()).or_insert(TraceEntry {
+                calls: 0,
+                bytes_per_call: bytes,
+            });
+
+            assert_eq!(
+                entry.bytes_per_call, bytes,
+                "tensor byte size changed between accesses: {name}"
+            );
+
+            entry.calls += 1;
+        }
+
+        state.events.push(TraceEvent {
+            name: name.to_string(),
+            bytes,
         });
-
-        assert_eq!(
-            entry.bytes_per_call, bytes,
-            "tensor byte size changed between accesses: {name}"
-        );
-
-        entry.calls += 1;
     });
 }
 
 pub fn snapshot() -> Vec<TensorAccess> {
-    state::read(|entries| {
-        let mut accesses = entries
+    state::read(|state| {
+        let mut accesses = state
+            .entries
             .iter()
-            .map(|(name, entry)| TensorAccess {
-                name: name.clone(),
-
-                calls: entry.calls,
-
-                bytes_per_call: entry.bytes_per_call,
-
-                total_bytes: entry
+            .map(|(name, entry)| {
+                let total_bytes = entry
                     .calls
                     .checked_mul(entry.bytes_per_call)
-                    .expect("trace byte count overflow"),
+                    .expect("trace byte count overflow");
+
+                TensorAccess {
+                    name: name.clone(),
+
+                    calls: entry.calls,
+
+                    bytes_per_call: entry.bytes_per_call,
+
+                    total_bytes,
+                }
             })
             .collect::<Vec<_>>();
 
@@ -122,13 +150,18 @@ pub fn snapshot() -> Vec<TensorAccess> {
     })
 }
 
+pub fn events() -> Vec<TraceEvent> {
+    state::read(|state| state.events.clone())
+}
+
 pub fn access_count() -> u64 {
-    state::read(|entries| entries.values().map(|entry| entry.calls).sum())
+    state::read(|state| state.entries.values().map(|entry| entry.calls).sum())
 }
 
 pub fn total_bytes() -> u64 {
-    state::read(|entries| {
-        entries
+    state::read(|state| {
+        state
+            .entries
             .values()
             .map(|entry| {
                 entry
@@ -141,17 +174,17 @@ pub fn total_bytes() -> u64 {
 }
 
 pub fn print_summary() {
-    state::read(|entries| {
+    state::read(|state| {
         println!();
         println!("trace summary");
         println!("=============");
 
-        let mut names = entries.keys().collect::<Vec<_>>();
+        let mut names = state.entries.keys().collect::<Vec<_>>();
 
         names.sort();
 
         for name in names {
-            let entry = &entries[name];
+            let entry = &state.entries[name];
 
             let total_bytes = entry
                 .calls
@@ -164,9 +197,10 @@ pub fn print_summary() {
             );
         }
 
-        let total_accesses = entries.values().map(|entry| entry.calls).sum::<u64>();
+        let total_accesses = state.entries.values().map(|entry| entry.calls).sum::<u64>();
 
-        let total_bytes = entries
+        let total_bytes = state
+            .entries
             .values()
             .map(|entry| {
                 entry
@@ -232,5 +266,55 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn trace_events_preserve_access_order() {
+        init();
+
+        record("q.weight", 16);
+
+        record("k.weight", 16);
+
+        record("v.weight", 16);
+
+        record("q.weight", 16);
+
+        assert_eq!(
+            events(),
+            vec![
+                TraceEvent {
+                    name: "q.weight".to_string(),
+                    bytes: 16,
+                },
+                TraceEvent {
+                    name: "k.weight".to_string(),
+                    bytes: 16,
+                },
+                TraceEvent {
+                    name: "v.weight".to_string(),
+                    bytes: 16,
+                },
+                TraceEvent {
+                    name: "q.weight".to_string(),
+                    bytes: 16,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_init_clears_access_order() {
+        init();
+
+        record("a.weight", 8);
+
+        assert_eq!(events().len(), 1);
+
+        init();
+
+        assert!(events().is_empty());
+
+        assert_eq!(access_count(), 0);
     }
 }
