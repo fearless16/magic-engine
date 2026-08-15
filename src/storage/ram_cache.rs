@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use crate::storage::cache_trace;
 use crate::tensor::Tensor;
 
 #[derive(Debug, Clone)]
@@ -80,21 +81,23 @@ impl RamCache {
             let mut state = self.lock()?;
 
             state.clock += 1;
+
             let now = state.clock;
 
             if let Some(entry) = state.entries.get_mut(name) {
                 entry.last_used = now;
 
+                cache_trace::record_hit(name);
+
                 return Ok(operation(&entry.tensor));
             }
         }
 
-        /*
-        Cache miss.
+        cache_trace::record_miss(name);
 
-        Load outside the cache lock so
-        disk I/O does not block unrelated
-        cached reads.
+        /*
+        Disk I/O happens without holding
+        the shared cache lock.
         */
         let loaded = loader()?;
 
@@ -103,11 +106,17 @@ impl RamCache {
         let mut state = self.lock()?;
 
         state.clock += 1;
+
         let now = state.clock;
 
         /*
-        Another thread may have inserted
-        this tensor while we were loading.
+        A concurrent caller may have
+        inserted the same tensor while
+        this caller was loading it.
+
+        The original lookup was still a
+        miss, so we do not record another
+        hit here.
         */
         if let Some(entry) = state.entries.get_mut(name) {
             entry.last_used = now;
@@ -115,21 +124,18 @@ impl RamCache {
             return Ok(operation(&entry.tensor));
         }
 
-        /*
-        Tensor larger than the entire
-        budget cannot be cached.
-
-        It can still be used for this
-        operation.
-        */
         if loaded_bytes > state.capacity_bytes {
+            cache_trace::record_bypass(name);
+
             drop(state);
 
             return Ok(operation(&loaded));
         }
 
         while !fits(state.used_bytes, loaded_bytes, state.capacity_bytes) {
-            evict_lru(&mut state)?;
+            let victim = evict_lru(&mut state)?;
+
+            cache_trace::record_eviction(&victim);
         }
 
         state.used_bytes += loaded_bytes;
@@ -142,6 +148,8 @@ impl RamCache {
                 last_used: now,
             },
         );
+
+        cache_trace::record_insert(name);
 
         let entry = state
             .entries
@@ -164,7 +172,7 @@ fn fits(used_bytes: usize, incoming_bytes: usize, capacity_bytes: usize) -> bool
         .is_some_and(|total| total <= capacity_bytes)
 }
 
-fn evict_lru(state: &mut CacheState) -> io::Result<()> {
+fn evict_lru(state: &mut CacheState) -> io::Result<String> {
     let victim = state
         .entries
         .iter()
@@ -179,7 +187,7 @@ fn evict_lru(state: &mut CacheState) -> io::Result<()> {
 
     state.used_bytes -= removed.bytes;
 
-    Ok(())
+    Ok(victim)
 }
 
 #[cfg(test)]
@@ -192,6 +200,8 @@ mod tests {
 
     #[test]
     fn ram_cache_reuses_cached_tensor() {
+        cache_trace::init();
+
         let cache = RamCache::new(16);
 
         let mut loads = 0;
@@ -229,10 +239,20 @@ mod tests {
         assert_eq!(cache.len(), 1);
 
         assert_eq!(cache.used_bytes(), 8);
+
+        assert_eq!(cache_trace::miss_count(), 1);
+
+        assert_eq!(cache_trace::hit_count(), 1);
+
+        assert_eq!(cache_trace::insert_count(), 1);
+
+        assert_eq!(cache_trace::eviction_count(), 0);
     }
 
     #[test]
     fn ram_cache_evicts_least_recently_used_tensor() {
+        cache_trace::init();
+
         let cache = RamCache::new(16);
 
         cache
@@ -243,12 +263,6 @@ mod tests {
             .with_tensor("b", || Ok(tensor(2.0)), |_| ())
             .expect("failed to cache b");
 
-        /*
-        Touch a again.
-
-        b is now the least recently used
-        entry.
-        */
         cache
             .with_tensor(
                 "a",
@@ -272,10 +286,20 @@ mod tests {
         assert_eq!(cache.len(), 2);
 
         assert_eq!(cache.used_bytes(), 16);
+
+        assert_eq!(cache_trace::hit_count(), 1);
+
+        assert_eq!(cache_trace::miss_count(), 3);
+
+        assert_eq!(cache_trace::insert_count(), 3);
+
+        assert_eq!(cache_trace::eviction_count(), 1);
     }
 
     #[test]
     fn oversized_tensor_is_not_cached() {
+        cache_trace::init();
+
         let cache = RamCache::new(4);
 
         cache
@@ -287,5 +311,43 @@ mod tests {
         assert_eq!(cache.used_bytes(), 0);
 
         assert_eq!(cache.capacity_bytes(), 4);
+
+        assert_eq!(cache_trace::miss_count(), 1);
+
+        assert_eq!(cache_trace::insert_count(), 0);
+
+        assert_eq!(cache_trace::bypass_count(), 1);
+    }
+
+    #[test]
+    fn cyclic_access_can_thrash_lru_cache() {
+        cache_trace::init();
+
+        let cache = RamCache::new(16);
+
+        for _ in 0..2 {
+            for name in ["a", "b", "c"] {
+                cache
+                    .with_tensor(name, || Ok(tensor(1.0)), |_| ())
+                    .expect("cyclic cache access failed");
+            }
+        }
+
+        /*
+        Each tensor is 8 bytes.
+
+        Budget holds two tensors but the
+        working set contains three.
+
+        Sequential cyclic traversal means
+        every access misses.
+        */
+        assert_eq!(cache_trace::hit_count(), 0);
+
+        assert_eq!(cache_trace::miss_count(), 6);
+
+        assert_eq!(cache_trace::insert_count(), 6);
+
+        assert_eq!(cache_trace::eviction_count(), 4);
     }
 }

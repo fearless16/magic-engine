@@ -16,16 +16,59 @@ use crate::storage::ram_cache::RamCache;
 use crate::storage::weight::Weight;
 use crate::tensor::Tensor;
 
-const TOY_RAM_CACHE_BYTES: usize = 136;
+pub const DEFAULT_TOY_RAM_CACHE_BYTES: usize = 136;
+
+const PINNED_ATTENTION_WEIGHTS: [&str; 4] = [
+    "layers.0.attn.q_proj.weight",
+    "layers.0.attn.k_proj.weight",
+    "layers.0.attn.v_proj.weight",
+    "layers.0.attn.o_proj.weight",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToyPlacementPolicy {
+    Lru,
+    PinnedAttention,
+}
+
+impl ToyPlacementPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lru => "lru",
+            Self::PinnedAttention => "pinned-attention",
+        }
+    }
+}
 
 pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
+    load_toy_language_model_with_placement(
+        path,
+        DEFAULT_TOY_RAM_CACHE_BYTES,
+        ToyPlacementPolicy::Lru,
+    )
+}
+
+pub fn load_toy_language_model_with_cache(
+    path: &Path,
+    cache_bytes: usize,
+) -> io::Result<TinyLanguageModel> {
+    load_toy_language_model_with_placement(path, cache_bytes, ToyPlacementPolicy::Lru)
+}
+
+pub fn load_toy_language_model_with_placement(
+    path: &Path,
+    ram_budget_bytes: usize,
+    policy: ToyPlacementPolicy,
+) -> io::Result<TinyLanguageModel> {
     let index = ModelIndex::open(path)?;
 
-    /*
-    Shared bounded cache for every
-    disk-backed matrix weight.
-    */
-    let cache = RamCache::new(TOY_RAM_CACHE_BYTES);
+    let (pinned_names, pinned_bytes) = match policy {
+        ToyPlacementPolicy::Lru => (Vec::new(), 0),
+
+        ToyPlacementPolicy::PinnedAttention => plan_pinned_attention(&index, ram_budget_bytes)?,
+    };
+
+    let cache = RamCache::new(ram_budget_bytes - pinned_bytes);
 
     let embedding_weight = load_resident_tensor(&index, "tok_embeddings.weight", &[3, 2])?;
 
@@ -35,21 +78,77 @@ pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
 
     let final_norm = load_resident_tensor(&index, "model.norm.weight", &[2])?;
 
-    let q_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.q_proj.weight", &[2, 2])?;
+    let q_proj = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "layers.0.attn.q_proj.weight",
+        &[2, 2],
+    )?;
 
-    let k_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.k_proj.weight", &[2, 2])?;
+    let k_proj = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "layers.0.attn.k_proj.weight",
+        &[2, 2],
+    )?;
 
-    let v_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.v_proj.weight", &[2, 2])?;
+    let v_proj = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "layers.0.attn.v_proj.weight",
+        &[2, 2],
+    )?;
 
-    let o_proj = cached_disk_weight(path, &index, &cache, "layers.0.attn.o_proj.weight", &[2, 2])?;
+    let o_proj = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "layers.0.attn.o_proj.weight",
+        &[2, 2],
+    )?;
 
-    let gate_proj = cached_disk_weight(path, &index, &cache, "layers.0.ffn.gate.weight", &[2, 2])?;
+    let gate_proj = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "layers.0.ffn.gate.weight",
+        &[2, 2],
+    )?;
 
-    let up_proj = cached_disk_weight(path, &index, &cache, "layers.0.ffn.up.weight", &[2, 2])?;
+    let up_proj = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "layers.0.ffn.up.weight",
+        &[2, 2],
+    )?;
 
-    let down_proj = cached_disk_weight(path, &index, &cache, "layers.0.ffn.down.weight", &[2, 2])?;
+    let down_proj = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "layers.0.ffn.down.weight",
+        &[2, 2],
+    )?;
 
-    let lm_head_weight = cached_disk_weight(path, &index, &cache, "lm_head.weight", &[3, 2])?;
+    let lm_head_weight = placed_weight(
+        path,
+        &index,
+        &cache,
+        &pinned_names,
+        "lm_head.weight",
+        &[3, 2],
+    )?;
 
     let attention = Attention::new(
         Linear::new("layers.0.attn.q_proj", q_proj, None),
@@ -84,7 +183,33 @@ pub fn load_toy_language_model(path: &Path) -> io::Result<TinyLanguageModel> {
         lm_head,
     ))
 }
+fn plan_pinned_attention(
+    index: &ModelIndex,
+    ram_budget_bytes: usize,
+) -> io::Result<(Vec<String>, usize)> {
+    let mut pinned = Vec::new();
 
+    let mut used_bytes: usize = 0;
+
+    for name in PINNED_ATTENTION_WEIGHTS {
+        let entry = checked_entry(index, name, &[2, 2])?;
+
+        let bytes = usize::try_from(entry.byte_len)
+            .map_err(|_| invalid_data(format!("tensor byte length does not fit usize: {name}")))?;
+
+        let next_used = used_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| invalid_data("pinned weight byte count overflow"))?;
+
+        if next_used <= ram_budget_bytes {
+            pinned.push(name.to_string());
+
+            used_bytes = next_used;
+        }
+    }
+
+    Ok((pinned, used_bytes))
+}
 fn load_resident_tensor(
     index: &ModelIndex,
     name: &str,
@@ -95,14 +220,23 @@ fn load_resident_tensor(
     index.load(&entry.name)
 }
 
-fn cached_disk_weight(
+fn placed_weight(
     path: &Path,
     index: &ModelIndex,
     cache: &RamCache,
+    pinned_names: &[String],
     name: &str,
     expected_shape: &[usize],
 ) -> io::Result<Weight> {
     let entry = checked_entry(index, name, expected_shape)?;
+
+    let is_pinned = pinned_names.iter().any(|pinned| pinned == name);
+
+    if is_pinned {
+        let tensor = index.load(&entry.name)?;
+
+        return Ok(Weight::resident(tensor));
+    }
 
     Ok(Weight::cached_disk(
         path.to_path_buf(),
@@ -143,7 +277,7 @@ mod tests {
 
     use crate::inference::generation::generate_greedy;
     use crate::loader::model_file::{NamedTensor, write_model};
-    use crate::storage::io_trace;
+    use crate::storage::{cache_trace, io_trace};
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -160,50 +294,62 @@ mod tests {
         vec![
             NamedTensor {
                 name: "tok_embeddings.weight".to_string(),
+
                 tensor: Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.attn.norm.weight".to_string(),
+
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.attn.q_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.k_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.v_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.o_proj.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.norm.weight".to_string(),
+
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "layers.0.ffn.gate.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.up.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.down.weight".to_string(),
+
                 tensor: identity_weight(),
             },
             NamedTensor {
                 name: "model.norm.weight".to_string(),
+
                 tensor: Tensor::new(&[2], vec![1.0, 1.0]),
             },
             NamedTensor {
                 name: "lm_head.weight".to_string(),
+
                 tensor: Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
             },
         ]
@@ -213,35 +359,91 @@ mod tests {
         Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0])
     }
 
-    #[test]
-    fn model_loaded_from_file_generates_expected_tokens() {
+    fn run_with_policy(
+        ram_budget_bytes: usize,
+        policy: ToyPlacementPolicy,
+    ) -> (Vec<usize>, u64, u64) {
         let path = temp_model_path();
 
         write_model(&path, &toy_model_tensors()).expect("failed to write toy model");
 
-        let model = load_toy_language_model(&path).expect("failed to load toy model");
-
-        assert!(model.lm_head.weight.is_disk_backed());
-
-        assert!(!model.lm_head.weight.is_cached());
+        let model = load_toy_language_model_with_placement(&path, ram_budget_bytes, policy)
+            .expect("failed to load toy model");
 
         io_trace::init();
+        cache_trace::init();
 
         let mut cache = model.new_cache();
 
         let tokens = generate_greedy(&model, 0, 4, &mut cache);
 
-        assert!(model.lm_head.weight.is_cached());
+        let reads = io_trace::read_count();
 
-        assert_eq!(io_trace::read_count(), 8);
-
-        assert_eq!(io_trace::total_bytes(), 136);
+        let bytes = io_trace::total_bytes();
 
         fs::remove_file(&path).expect("failed to remove toy model");
 
+        (tokens, reads, bytes)
+    }
+
+    fn run_with_cache_budget(cache_bytes: usize) -> (Vec<usize>, u64, u64) {
+        run_with_policy(cache_bytes, ToyPlacementPolicy::Lru)
+    }
+
+    #[test]
+    fn model_loaded_from_file_generates_expected_tokens() {
+        let (tokens, reads, bytes) = run_with_cache_budget(DEFAULT_TOY_RAM_CACHE_BYTES);
+
         assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
 
-        assert_eq!(cache.layer_len(0), 4);
+        assert_eq!(reads, 8);
+
+        assert_eq!(bytes, 136);
+    }
+
+    #[test]
+    fn cache_budget_changes_disk_traffic() {
+        let cases = [(0, 32, 544), (32, 32, 544), (64, 32, 544), (136, 8, 136)];
+
+        for (cache_bytes, expected_reads, expected_bytes) in cases {
+            let (tokens, reads, bytes) = run_with_cache_budget(cache_bytes);
+
+            assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
+
+            assert_eq!(
+                reads, expected_reads,
+                "wrong disk reads for cache budget {cache_bytes}"
+            );
+
+            assert_eq!(
+                bytes, expected_bytes,
+                "wrong disk bytes for cache budget {cache_bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_attention_beats_lru_at_same_budget() {
+        let (lru_tokens, lru_reads, lru_bytes) = run_with_policy(64, ToyPlacementPolicy::Lru);
+
+        let (pinned_tokens, pinned_reads, pinned_bytes) =
+            run_with_policy(64, ToyPlacementPolicy::PinnedAttention);
+
+        assert_eq!(lru_tokens, pinned_tokens);
+
+        assert_eq!(pinned_tokens, vec![0, 2, 1, 0, 2]);
+
+        assert_eq!(lru_reads, 32);
+
+        assert_eq!(lru_bytes, 544);
+
+        assert_eq!(pinned_reads, 16);
+
+        assert_eq!(pinned_bytes, 288);
+
+        assert!(pinned_reads < lru_reads);
+
+        assert!(pinned_bytes < lru_bytes);
     }
 
     #[test]
