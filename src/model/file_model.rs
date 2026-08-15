@@ -12,11 +12,12 @@ use crate::loader::model_file::TensorIndexEntry;
 use crate::loader::model_index::ModelIndex;
 use crate::model::language_model::TinyLanguageModel;
 use crate::model::tiny_transformer::TinyTransformer;
-use crate::storage::placement::{PlacementPlan, plan_from_trace};
+use crate::storage::placement::{PlacementPlan, plan_from_profile};
 use crate::storage::ram_cache::RamCache;
+use crate::storage::reuse::analyze_reuse;
 use crate::storage::weight::Weight;
 use crate::tensor::Tensor;
-use crate::trace::TensorAccess;
+use crate::trace::{TensorAccess, TraceEvent};
 
 pub const DEFAULT_TOY_RAM_CACHE_BYTES: usize = 136;
 
@@ -48,7 +49,6 @@ impl ToyPlacementPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Lru => "lru",
-
             Self::PinnedAttention => "pinned-attention",
         }
     }
@@ -88,13 +88,17 @@ pub fn load_toy_language_model_with_placement(
 pub fn build_toy_placement_plan(
     path: &Path,
     accesses: &[TensorAccess],
+    events: &[TraceEvent],
     ram_budget_bytes: usize,
 ) -> io::Result<PlacementPlan> {
     let index = ModelIndex::open(path)?;
 
-    plan_from_trace(
+    let reuse_stats = analyze_reuse(events, &TOY_PLACEMENT_CANDIDATES)?;
+
+    plan_from_profile(
         &index,
         accesses,
+        &reuse_stats,
         &TOY_PLACEMENT_CANDIDATES,
         ram_budget_bytes,
     )
@@ -241,7 +245,6 @@ fn plan_pinned_attention(
     ram_budget_bytes: usize,
 ) -> io::Result<(Vec<String>, usize)> {
     let mut pinned = Vec::new();
-
     let mut used_bytes: usize = 0;
 
     for name in PINNED_ATTENTION_WEIGHTS {
@@ -512,8 +515,12 @@ mod tests {
 
         let accesses = trace::snapshot();
 
-        let plan = build_toy_placement_plan(&path, &accesses, 64)
+        let events = trace::events();
+
+        let plan = build_toy_placement_plan(&path, &accesses, &events, 64)
             .expect("failed to build automatic placement plan");
+
+        assert_eq!(plan.observed_lru_bytes(), Some(136));
 
         assert_eq!(plan.budget_bytes(), 64);
 
@@ -530,6 +537,23 @@ mod tests {
         assert!(plan.pins("layers.0.attn.v_proj.weight"));
 
         assert!(plan.pins("layers.0.attn.o_proj.weight"));
+
+        /*
+        Same observed workload with the
+        entire 136-byte working set
+        available to LRU should need no
+        deliberate pinning.
+        */
+        let full_lru_plan = build_toy_placement_plan(&path, &accesses, &events, 136)
+            .expect("failed to build full-budget placement plan");
+
+        assert_eq!(full_lru_plan.observed_lru_bytes(), Some(136));
+
+        assert!(full_lru_plan.is_empty());
+
+        assert_eq!(full_lru_plan.used_bytes(), 0);
+
+        assert_eq!(full_lru_plan.remaining_bytes(), 136);
 
         let model =
             load_toy_language_model_with_plan(&path, &plan).expect("failed to load planned model");

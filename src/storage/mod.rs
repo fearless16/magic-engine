@@ -1,3 +1,4 @@
+pub mod cache_sim;
 pub mod cache_trace;
 pub mod io_trace;
 pub mod placement;

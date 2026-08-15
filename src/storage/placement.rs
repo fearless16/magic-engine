@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 
 use crate::loader::model_index::ModelIndex;
+use crate::storage::reuse::ReuseStat;
 use crate::trace::TensorAccess;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +10,7 @@ pub struct PlacementPlan {
     budget_bytes: usize,
     used_bytes: usize,
     estimated_saved_bytes: u64,
+    observed_lru_bytes: Option<u64>,
     pinned_names: Vec<String>,
 }
 
@@ -18,6 +20,7 @@ impl PlacementPlan {
             budget_bytes,
             used_bytes: 0,
             estimated_saved_bytes: 0,
+            observed_lru_bytes: None,
             pinned_names: Vec::new(),
         }
     }
@@ -36,6 +39,10 @@ impl PlacementPlan {
 
     pub fn estimated_saved_bytes(&self) -> u64 {
         self.estimated_saved_bytes
+    }
+
+    pub fn observed_lru_bytes(&self) -> Option<u64> {
+        self.observed_lru_bytes
     }
 
     pub fn pinned_names(&self) -> &[String] {
@@ -60,12 +67,14 @@ struct Candidate {
     name: String,
     bytes: usize,
     calls: u64,
+    required_lru_bytes: u64,
     estimated_saved_bytes: u64,
 }
 
-pub fn plan_from_trace(
+pub fn plan_from_profile(
     index: &ModelIndex,
     accesses: &[TensorAccess],
+    reuse_stats: &[ReuseStat],
     candidate_names: &[&str],
     budget_bytes: usize,
 ) -> io::Result<PlacementPlan> {
@@ -74,12 +83,19 @@ pub fn plan_from_trace(
         .map(|access| (access.name.as_str(), access.calls))
         .collect::<HashMap<_, _>>();
 
-    let mut seen = HashSet::new();
+    let reuse_by_name = reuse_stats
+        .iter()
+        .map(|stat| (stat.name.as_str(), stat))
+        .collect::<HashMap<_, _>>();
 
+    let budget_u64 =
+        u64::try_from(budget_bytes).map_err(|_| invalid_data("ram budget does not fit u64"))?;
+
+    let mut seen = HashSet::new();
     let mut candidates = Vec::new();
 
-    for name in candidate_names {
-        if !seen.insert(*name) {
+    for &name in candidate_names {
+        if !seen.insert(name) {
             continue;
         }
 
@@ -92,44 +108,90 @@ pub fn plan_from_trace(
 
         let calls = calls_by_name.get(name).copied().unwrap_or(0);
 
+        if calls == 0 {
+            continue;
+        }
+
+        let Some(reuse_stat) = reuse_by_name.get(name).copied() else {
+            continue;
+        };
+
+        if reuse_stat.tensor_bytes != entry.byte_len {
+            return Err(invalid_data(format!("reuse tensor size mismatch: {name}")));
+        }
+
+        if reuse_stat.accesses != calls {
+            return Err(invalid_data(format!("reuse access count mismatch: {name}")));
+        }
+
+        /*
+        A weight touched only once has no reuse.
+        Pinning it cannot save a later disk read.
+        */
+        if reuse_stat.reuses == 0 {
+            continue;
+        }
+
+        let Some(required_lru_bytes) = reuse_stat.required_lru_bytes else {
+            continue;
+        };
+
         let estimated_saved_bytes = calls
             .checked_mul(entry.byte_len)
             .ok_or_else(|| invalid_data(format!("placement savings overflow: {name}")))?;
 
         candidates.push(Candidate {
-            name: (*name).to_string(),
+            name: name.to_string(),
             bytes,
             calls,
+            required_lru_bytes,
             estimated_saved_bytes,
         });
     }
 
+    let observed_lru_bytes = candidates
+        .iter()
+        .map(|candidate| candidate.required_lru_bytes)
+        .max();
+
+    let mut plan = PlacementPlan::empty(budget_bytes);
+
+    plan.observed_lru_bytes = observed_lru_bytes;
+
     /*
-    V0 hotness heuristic.
+    If the measured reuse working set already fits in
+    the supplied RAM budget, normal LRU is sufficient.
 
-    More accesses = more valuable RAM.
+    Do not consume the budget with pinned tensors.
+    Leave all of it available to the normal cache.
+    */
+    if observed_lru_bytes.is_some_and(|required| required <= budget_u64) {
+        return Ok(plan);
+    }
 
-    If access counts tie, prefer smaller
-    tensors so the fixed byte budget can
-    pack more repeatedly-used weights.
+    /*
+    The measured working set does not fit in LRU.
+
+    V1 deliberate-placement ranking:
+
+    1. more calls first
+    2. larger LRU requirement first
+    3. smaller tensor first
+    4. deterministic name order
     */
     candidates.sort_by(|a, b| {
         b.calls
             .cmp(&a.calls)
+            .then_with(|| b.required_lru_bytes.cmp(&a.required_lru_bytes))
             .then_with(|| a.bytes.cmp(&b.bytes))
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let mut plan = PlacementPlan::empty(budget_bytes);
-
     for candidate in candidates {
-        if candidate.calls == 0 {
-            continue;
-        }
-
-        let Some(next_used) = plan.used_bytes.checked_add(candidate.bytes) else {
-            return Err(invalid_data("placement byte count overflow"));
-        };
+        let next_used = plan
+            .used_bytes
+            .checked_add(candidate.bytes)
+            .ok_or_else(|| invalid_data("placement byte count overflow"))?;
 
         if next_used > budget_bytes {
             continue;
@@ -157,7 +219,7 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::loader::model_file::{NamedTensor, write_model};
@@ -183,153 +245,175 @@ mod tests {
         }
     }
 
-    #[test]
-    fn planner_prefers_more_frequently_used_weights() {
-        let path = temp_model_path();
+    fn reuse(
+        name: &str,
+        accesses: u64,
+        reuses: u64,
+        bytes: u64,
+        required_lru_bytes: Option<u64>,
+    ) -> ReuseStat {
+        ReuseStat {
+            name: name.to_string(),
+            accesses,
+            reuses,
+            tensor_bytes: bytes,
 
+            min_reuse_distance_bytes: required_lru_bytes.map(|required| required - bytes),
+
+            max_reuse_distance_bytes: required_lru_bytes.map(|required| required - bytes),
+
+            required_lru_bytes,
+        }
+    }
+
+    fn write_three_weights(path: &Path) {
         write_model(
-            &path,
+            path,
             &[
                 NamedTensor {
-                    name: "hot.weight".to_string(),
-
+                    name: "a.weight".to_string(),
                     tensor: Tensor::new(&[2], vec![1.0, 2.0]),
                 },
                 NamedTensor {
-                    name: "warm.weight".to_string(),
-
+                    name: "b.weight".to_string(),
                     tensor: Tensor::new(&[2], vec![3.0, 4.0]),
                 },
                 NamedTensor {
-                    name: "cold.weight".to_string(),
-
+                    name: "c.weight".to_string(),
                     tensor: Tensor::new(&[2], vec![5.0, 6.0]),
                 },
             ],
         )
         .expect("failed to write placement model");
+    }
+
+    #[test]
+    fn planner_pins_when_observed_lru_working_set_exceeds_budget() {
+        let path = temp_model_path();
+
+        write_three_weights(&path);
 
         let index = ModelIndex::open(&path).expect("failed to index placement model");
 
         let accesses = [
-            access("hot.weight", 10, 8),
-            access("warm.weight", 5, 8),
-            access("cold.weight", 1, 8),
+            access("a.weight", 4, 8),
+            access("b.weight", 4, 8),
+            access("c.weight", 4, 8),
         ];
 
-        let plan = plan_from_trace(
+        let reuse_stats = [
+            reuse("a.weight", 4, 3, 8, Some(24)),
+            reuse("b.weight", 4, 3, 8, Some(24)),
+            reuse("c.weight", 4, 3, 8, Some(24)),
+        ];
+
+        let plan = plan_from_profile(
             &index,
             &accesses,
-            &["hot.weight", "warm.weight", "cold.weight"],
+            &reuse_stats,
+            &["a.weight", "b.weight", "c.weight"],
             16,
         )
-        .expect("failed to create placement plan");
+        .expect("failed to build placement plan");
 
         fs::remove_file(&path).expect("failed to remove placement model");
 
+        assert_eq!(plan.observed_lru_bytes(), Some(24));
         assert_eq!(plan.used_bytes(), 16);
-
-        assert_eq!(plan.remaining_bytes(), 0);
 
         assert_eq!(
             plan.pinned_names(),
-            &["hot.weight".to_string(), "warm.weight".to_string(),]
+            &["a.weight".to_string(), "b.weight".to_string()]
         );
 
-        assert!(plan.pins("hot.weight"));
-
-        assert!(!plan.pins("cold.weight"));
-
-        assert_eq!(plan.estimated_saved_bytes(), 120);
+        assert_eq!(plan.estimated_saved_bytes(), 64);
     }
 
     #[test]
-    fn planner_uses_smaller_weights_to_fill_equal_hotness_budget() {
+    fn planner_keeps_lru_when_observed_working_set_fits() {
         let path = temp_model_path();
 
-        write_model(
-            &path,
-            &[
-                NamedTensor {
-                    name: "small-a.weight".to_string(),
-
-                    tensor: Tensor::new(&[2], vec![1.0, 2.0]),
-                },
-                NamedTensor {
-                    name: "small-b.weight".to_string(),
-
-                    tensor: Tensor::new(&[2], vec![3.0, 4.0]),
-                },
-                NamedTensor {
-                    name: "large.weight".to_string(),
-
-                    tensor: Tensor::new(&[4], vec![5.0, 6.0, 7.0, 8.0]),
-                },
-            ],
-        )
-        .expect("failed to write placement model");
+        write_three_weights(&path);
 
         let index = ModelIndex::open(&path).expect("failed to index placement model");
 
         let accesses = [
-            access("small-a.weight", 4, 8),
-            access("small-b.weight", 4, 8),
-            access("large.weight", 4, 16),
+            access("a.weight", 2, 8),
+            access("b.weight", 2, 8),
+            access("c.weight", 2, 8),
         ];
 
-        let plan = plan_from_trace(
+        let reuse_stats = [
+            reuse("a.weight", 2, 1, 8, Some(24)),
+            reuse("b.weight", 2, 1, 8, Some(24)),
+            reuse("c.weight", 2, 1, 8, Some(24)),
+        ];
+
+        let plan = plan_from_profile(
             &index,
             &accesses,
-            &["small-a.weight", "small-b.weight", "large.weight"],
-            16,
+            &reuse_stats,
+            &["a.weight", "b.weight", "c.weight"],
+            24,
         )
-        .expect("failed to create placement plan");
+        .expect("failed to build placement plan");
 
         fs::remove_file(&path).expect("failed to remove placement model");
 
-        assert_eq!(plan.used_bytes(), 16);
-
-        assert_eq!(plan.len(), 2);
-
-        assert!(plan.pins("small-a.weight"));
-
-        assert!(plan.pins("small-b.weight"));
-
-        assert!(!plan.pins("large.weight"));
+        assert_eq!(plan.observed_lru_bytes(), Some(24));
+        assert!(plan.is_empty());
+        assert_eq!(plan.used_bytes(), 0);
+        assert_eq!(plan.remaining_bytes(), 24);
     }
 
     #[test]
-    fn planner_ignores_weights_not_seen_during_calibration() {
+    fn planner_prefers_hotter_weight_when_pinning() {
         let path = temp_model_path();
 
-        write_model(
-            &path,
-            &[
-                NamedTensor {
-                    name: "used.weight".to_string(),
-
-                    tensor: Tensor::new(&[2], vec![1.0, 2.0]),
-                },
-                NamedTensor {
-                    name: "unused.weight".to_string(),
-
-                    tensor: Tensor::new(&[2], vec![3.0, 4.0]),
-                },
-            ],
-        )
-        .expect("failed to write placement model");
+        write_three_weights(&path);
 
         let index = ModelIndex::open(&path).expect("failed to index placement model");
 
-        let accesses = [access("used.weight", 4, 8)];
+        let accesses = [access("a.weight", 10, 8), access("b.weight", 4, 8)];
 
-        let plan = plan_from_trace(&index, &accesses, &["used.weight", "unused.weight"], 16)
-            .expect("failed to create placement plan");
+        let reuse_stats = [
+            reuse("a.weight", 10, 9, 8, Some(16)),
+            reuse("b.weight", 4, 3, 8, Some(16)),
+        ];
+
+        let plan = plan_from_profile(
+            &index,
+            &accesses,
+            &reuse_stats,
+            &["a.weight", "b.weight"],
+            8,
+        )
+        .expect("failed to build placement plan");
 
         fs::remove_file(&path).expect("failed to remove placement model");
 
-        assert_eq!(plan.pinned_names(), &["used.weight".to_string(),]);
+        assert_eq!(plan.pinned_names(), &["a.weight".to_string()]);
+        assert_eq!(plan.estimated_saved_bytes(), 80);
+    }
 
-        assert_eq!(plan.used_bytes(), 8);
+    #[test]
+    fn planner_does_not_pin_single_use_weight() {
+        let path = temp_model_path();
+
+        write_three_weights(&path);
+
+        let index = ModelIndex::open(&path).expect("failed to index placement model");
+
+        let accesses = [access("a.weight", 1, 8)];
+
+        let reuse_stats = [reuse("a.weight", 1, 0, 8, None)];
+
+        let plan = plan_from_profile(&index, &accesses, &reuse_stats, &["a.weight"], 8)
+            .expect("failed to build placement plan");
+
+        fs::remove_file(&path).expect("failed to remove placement model");
+
+        assert!(plan.is_empty());
+        assert_eq!(plan.observed_lru_bytes(), None);
     }
 }

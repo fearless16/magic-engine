@@ -31,9 +31,7 @@ impl PlacementMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Lru => "lru",
-
             Self::PinnedAttention => "pinned-attention",
-
             Self::Auto => "auto",
         }
     }
@@ -85,6 +83,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("calibration pass");
             println!("================");
 
+            /*
+            Calibration deliberately uses
+            zero RAM cache.
+
+            Every disk-backed weight access
+            reaches storage, giving us the
+            full logical access sequence.
+            */
             let calibration_model =
                 load_toy_language_model_with_placement(&model_path, 0, ToyPlacementPolicy::Lru)?;
 
@@ -107,6 +113,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             let accesses = trace::snapshot();
 
+            let events = trace::events();
+
             println!();
 
             println!("calibration tokens: {calibration_tokens:?}");
@@ -115,13 +123,21 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             println!("calibration disk bytes read: {calibration_bytes}");
 
-            let plan = build_toy_placement_plan(&model_path, &accesses, ram_cache_bytes)?;
+            let plan = build_toy_placement_plan(&model_path, &accesses, &events, ram_cache_bytes)?;
 
             println!();
-
             println!("automatic placement plan");
-
             println!("========================");
+
+            match plan.observed_lru_bytes() {
+                Some(bytes) => {
+                    println!("observed lru bytes required: {bytes}");
+                }
+
+                None => {
+                    println!("observed lru bytes required: n/a");
+                }
+            }
 
             println!("placement budget: {} bytes", plan.budget_bytes());
 
@@ -146,8 +162,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!();
 
     /*
-    Calibration statistics must not leak
-    into the real inference measurement.
+    Calibration statistics must never leak
+    into the final inference measurement.
     */
     trace::init();
     storage::io_trace::init();
