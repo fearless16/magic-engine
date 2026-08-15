@@ -31,6 +31,10 @@ struct ModelSpec {
     hidden_size: usize,
     intermediate_size: usize,
     layer_count: usize,
+
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +47,6 @@ impl ToyPlacementPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Lru => "lru",
-
             Self::PinnedAttention => "pinned-attention",
         }
     }
@@ -133,6 +136,23 @@ fn build_model(
 
     let spec = infer_model_spec(index)?;
 
+    /*
+    These invariants were already validated while
+    building ModelSpec.
+
+    Keeping them visible here also makes the runtime
+    architecture relationship explicit:
+
+        hidden = heads * head_dim
+
+    GQA is deliberately rejected for now, therefore:
+
+        attention_heads == kv_heads
+    */
+    debug_assert_eq!(spec.num_attention_heads * spec.head_dim, spec.hidden_size);
+
+    debug_assert_eq!(spec.num_key_value_heads, spec.num_attention_heads);
+
     let cache = RamCache::new(ram_budget_bytes - pinned_bytes);
 
     let embedding_shape = [spec.vocab_size, spec.hidden_size];
@@ -152,8 +172,7 @@ fn build_model(
             &cache,
             pinned_names,
             layer_index,
-            spec.hidden_size,
-            spec.intermediate_size,
+            &spec,
         )?);
     }
 
@@ -189,16 +208,26 @@ fn build_transformer_block(
     cache: &RamCache,
     pinned_names: &[String],
     layer_index: usize,
-    hidden_size: usize,
-    intermediate_size: usize,
+    spec: &ModelSpec,
 ) -> io::Result<TransformerBlock> {
     let attention_prefix = format!("layers.{layer_index}.attn");
 
     let ffn_prefix = format!("layers.{layer_index}.ffn");
 
-    let norm_shape = [hidden_size];
+    let norm_shape = [spec.hidden_size];
 
-    let attention_matrix_shape = [hidden_size, hidden_size];
+    /*
+    Normal multi-head attention still has full-width
+    Q/K/V/O matrices:
+
+        Q: [hidden, hidden]
+        K: [hidden, hidden]
+        V: [hidden, hidden]
+        O: [hidden, hidden]
+
+    GQA changes K/V output width later.
+    */
+    let attention_matrix_shape = [spec.hidden_size, spec.hidden_size];
 
     let attention_norm_name = format!("{attention_prefix}.norm.weight");
 
@@ -248,11 +277,18 @@ fn build_transformer_block(
         &attention_matrix_shape,
     )?;
 
-    let attention = Attention::new(
+    /*
+    Important change:
+
+    Attention head count now comes from model metadata
+    instead of the runtime silently assuming one head.
+    */
+    let attention = Attention::with_heads(
         Linear::new(format!("{attention_prefix}.q_proj"), q_proj, None),
         Linear::new(format!("{attention_prefix}.k_proj"), k_proj, None),
         Linear::new(format!("{attention_prefix}.v_proj"), v_proj, None),
         Linear::new(format!("{attention_prefix}.o_proj"), o_proj, None),
+        spec.num_attention_heads,
     );
 
     let attention_block = AttentionBlock::new(attention_prefix, attention_norm, 0.0, attention);
@@ -262,20 +298,23 @@ fn build_transformer_block(
     let ffn_norm = load_resident_tensor(index, &ffn_norm_name, &norm_shape)?;
 
     /*
-    Real gated FFN shapes:
+    Gated FFN:
 
-    gate:
-        [intermediate, hidden]
+        input:
+            hidden
 
-    up:
-        [intermediate, hidden]
+        gate:
+            [intermediate, hidden]
 
-    down:
-        [hidden, intermediate]
+        up:
+            [intermediate, hidden]
+
+        down:
+            [hidden, intermediate]
     */
-    let gate_up_shape = [intermediate_size, hidden_size];
+    let gate_up_shape = [spec.intermediate_size, spec.hidden_size];
 
-    let down_shape = [hidden_size, intermediate_size];
+    let down_shape = [spec.hidden_size, spec.intermediate_size];
 
     let gate_name = format!("{ffn_prefix}.gate.weight");
 
@@ -388,11 +427,87 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
 
     let intermediate_size = infer_intermediate_size(index, hidden_size)?;
 
+    /*
+    V4 files explicitly describe attention heads.
+
+    Legacy V1/V2/V3 files did not, therefore their
+    historical behavior remains:
+
+        attention heads = 1
+        kv heads        = 1
+    */
+    let (num_attention_heads, num_key_value_heads) = match index.attention_metadata() {
+        Some(attention) => (attention.num_attention_heads, attention.num_key_value_heads),
+
+        None => (1, 1),
+    };
+
+    if num_attention_heads == 0 {
+        return Err(invalid_data(
+            "attention head count must be greater than zero",
+        ));
+    }
+
+    if num_key_value_heads == 0 {
+        return Err(invalid_data(
+            "key/value head count must be greater than zero",
+        ));
+    }
+
+    if !hidden_size.is_multiple_of(num_attention_heads) {
+        return Err(invalid_data(format!(
+            "hidden size {hidden_size} is not divisible by attention head count {num_attention_heads}"
+        )));
+    }
+
+    let head_dim = hidden_size / num_attention_heads;
+
+    /*
+    Current RoPE rotates pairs inside each head.
+
+    hidden=6 itself is even, but:
+
+        heads=2
+        head_dim=3
+
+    is still invalid.
+    */
+    if !head_dim.is_multiple_of(2) {
+        return Err(invalid_data(format!(
+            "attention head dimension must be even for current RoPE implementation, got {head_dim}"
+        )));
+    }
+
+    if !num_attention_heads.is_multiple_of(num_key_value_heads) {
+        return Err(invalid_data(format!(
+            "attention head count {num_attention_heads} must be divisible by key/value head count {num_key_value_heads}"
+        )));
+    }
+
+    /*
+    V4 can describe GQA already.
+
+    Runtime cannot execute it yet because GQA changes
+    K/V projection widths and KV-cache layout.
+
+    Reject explicitly instead of silently producing
+    mathematically wrong inference.
+    */
+    if num_key_value_heads != num_attention_heads {
+        return Err(invalid_data(format!(
+            "grouped-query attention is not implemented yet: attention heads={num_attention_heads}, key/value heads={num_key_value_heads}"
+        )));
+    }
+
     let spec = ModelSpec {
         vocab_size,
         hidden_size,
         intermediate_size,
         layer_count,
+
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
     };
 
     validate_model_spec(index, spec)?;
@@ -446,6 +561,12 @@ fn validate_model_spec(index: &ModelIndex, spec: ModelSpec) -> io::Result<()> {
 
     checked_entry(index, "lm_head.weight", &lm_head_shape)?;
 
+    /*
+    Plain MHA.
+
+    GQA will change K/V shapes in the next
+    architecture milestone.
+    */
     let attention_shape = [spec.hidden_size, spec.hidden_size];
 
     let gate_up_shape = [spec.intermediate_size, spec.hidden_size];
@@ -549,6 +670,13 @@ fn plan_pinned_attention(
 
             let entry = checked_entry(index, &name, &matrix_shape)?;
 
+            /*
+            Pinning consumes decoded RAM bytes.
+
+            Q8 may be smaller on SSD, but current runtime
+            decodes it into an F32 Tensor before keeping it
+            resident.
+            */
             let resident_bytes = entry.resident_byte_len()?;
 
             let bytes = usize::try_from(resident_bytes).map_err(|_| {
@@ -639,7 +767,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::inference::generation::generate_greedy;
-    use crate::loader::model_file::{NamedTensor, write_model};
+    use crate::loader::model_file::{
+        AttentionMetadata, ModelMetadata, NamedTensor, write_model,
+        write_model_v4_quantized_with_metadata,
+    };
     use crate::storage::{cache_trace, io_trace};
     use crate::trace;
 
@@ -661,48 +792,49 @@ mod tests {
     fn two_layer_model_tensors() -> Vec<NamedTensor> {
         generic_model_tensors(2, 3, 2, 2)
     }
+
     fn generic_model_tensors(
         layer_count: usize,
         vocab_size: usize,
         hidden_size: usize,
         intermediate_size: usize,
     ) -> Vec<NamedTensor> {
-        /*
-        Keep token 0 non-zero.
+        let embedding = if vocab_size == 3 && hidden_size == 2 {
+            Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0])
+        } else {
+            /*
+            Generic fixtures must not use an all-zero
+            embedding.
 
-        Runtime blocks currently use RMSNorm with
-        epsilon = 0.0. A completely zero embedding
-        would therefore produce:
+            Current model RMSNorm epsilon is still 0.0.
+            Normalizing an all-zero vector would produce
+            NaNs:
 
-            rms = 0
-            x / rms = 0 / 0
+                mean_square = 0
+                scale       = 1 / sqrt(0)
+                0 * inf     = NaN
 
-        and poison the forward pass with NaNs.
+            A deterministic non-zero embedding lets these
+            tests exercise model dimensions / MHA / FFN
+            without introducing unrelated numerical NaNs.
+            */
+            let mut data = Vec::with_capacity(vocab_size * hidden_size);
 
-        Other token rows can stay zero because the
-        rectangular-FFN runtime test uses token 0.
-        */
-        let mut embedding_data = vec![0.0; vocab_size * hidden_size];
+            for token in 0..vocab_size {
+                for dimension in 0..hidden_size {
+                    let value = (token + dimension + 1) as f32;
 
-        if vocab_size > 0 {
-            for value in &mut embedding_data[0..hidden_size] {
-                *value = 1.0;
+                    data.push(value);
+                }
             }
-        }
 
-        /*
-        Preserve the original toy fixture exactly,
-        because several existing inference tests
-        depend on its deterministic token sequence.
-        */
-        if vocab_size == 3 && hidden_size == 2 {
-            embedding_data = vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0];
-        }
+            Tensor::new(&[vocab_size, hidden_size], data)
+        };
 
         let mut tensors = vec![NamedTensor {
             name: "tok_embeddings.weight".to_string(),
 
-            tensor: Tensor::new(&[vocab_size, hidden_size], embedding_data),
+            tensor: embedding,
         }];
 
         for layer_index in 0..layer_count {
@@ -719,15 +851,18 @@ mod tests {
             Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
         } else {
             /*
-            Deterministic non-zero head.
-
-            This is not meant to model a useful
-            language model. It simply keeps the
-            complete forward path finite while
-            architecture tests exercise arbitrary
-            dimensions.
+            Non-zero head as well, so a complete generic
+            forward pass produces ordinary finite logits.
             */
-            matrix_weight(vocab_size, hidden_size)
+            let mut data = vec![0.0; vocab_size * hidden_size];
+
+            for row in 0..vocab_size {
+                let column = row % hidden_size;
+
+                data[row * hidden_size + column] = 1.0;
+            }
+
+            Tensor::new(&[vocab_size, hidden_size], data)
         };
 
         tensors.push(NamedTensor {
@@ -847,6 +982,10 @@ mod tests {
 
         fs::remove_file(&path).expect("failed to remove generic model");
 
+        /*
+        V1 has no head metadata, therefore old
+        single-head behavior remains.
+        */
         assert_eq!(
             spec,
             ModelSpec {
@@ -854,7 +993,184 @@ mod tests {
                 hidden_size: 4,
                 intermediate_size: 6,
                 layer_count: 3,
+
+                num_attention_heads: 1,
+                num_key_value_heads: 1,
+                head_dim: 4,
             }
+        );
+    }
+
+    #[test]
+    fn v4_model_spec_reads_attention_heads() {
+        let path = temp_model_path();
+
+        let tensors = generic_model_tensors(1, 5, 4, 6);
+
+        write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 4,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("failed to write multi-head model");
+
+        let index = ModelIndex::open(&path).expect("failed to index multi-head model");
+
+        let spec = infer_model_spec(&index).expect("failed to infer multi-head model spec");
+
+        fs::remove_file(&path).expect("failed to remove multi-head model");
+
+        assert_eq!(
+            spec,
+            ModelSpec {
+                vocab_size: 5,
+                hidden_size: 4,
+                intermediate_size: 6,
+                layer_count: 1,
+
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+                head_dim: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn multi_head_model_runs_complete_transformer_step() {
+        let path = temp_model_path();
+
+        let tensors = generic_model_tensors(1, 5, 4, 6);
+
+        write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 4,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("failed to write two-head model");
+
+        let model =
+            load_toy_language_model_with_cache(&path, 0).expect("failed to load two-head model");
+
+        let mut cache = model.new_cache();
+
+        let logits = model.forward_step(0, &mut cache);
+        fs::remove_file(&path).expect("failed to remove two-head model");
+
+        assert_eq!(logits.shape, vec![5]);
+
+        assert_eq!(cache.layer_len(0), 1);
+    }
+
+    #[test]
+    fn loader_rejects_gqa_until_runtime_support_exists() {
+        let path = temp_model_path();
+
+        let tensors = generic_model_tensors(1, 5, 4, 6);
+
+        write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 4,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("valid gqa metadata should be writable");
+
+        let error = match load_toy_language_model_with_cache(&path, 0) {
+            Ok(_) => {
+                panic!("gqa model should be rejected until runtime support exists");
+            }
+
+            Err(error) => error,
+        };
+
+        fs::remove_file(&path).expect("failed to remove gqa model");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        assert!(
+            error
+                .to_string()
+                .contains("grouped-query attention is not implemented yet")
+        );
+    }
+
+    #[test]
+    fn loader_rejects_odd_rope_head_dimension() {
+        let path = temp_model_path();
+
+        /*
+        hidden = 6
+        heads  = 2
+
+        head_dim = 3
+
+        hidden itself is even, but individual RoPE
+        heads are odd.
+        */
+        let tensors = generic_model_tensors(1, 5, 6, 8);
+
+        write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 6,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("failed to write odd-head-dim model");
+
+        let error = match load_toy_language_model_with_cache(&path, 0) {
+            Ok(_) => {
+                panic!("odd head dimension should fail");
+            }
+
+            Err(error) => error,
+        };
+
+        fs::remove_file(&path).expect("failed to remove odd-head-dim model");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        assert!(
+            error
+                .to_string()
+                .contains("attention head dimension must be even")
         );
     }
 
@@ -870,16 +1186,7 @@ mod tests {
 
         let mut cache = model.new_cache();
 
-        /*
-        Proves the complete FFN runtime path
-        accepts:
-
-        gate [6,4]
-        up   [6,4]
-        down [4,6]
-        */
         let _ = model.forward_step(0, &mut cache);
-
         fs::remove_file(&path).expect("failed to remove generic model");
     }
 

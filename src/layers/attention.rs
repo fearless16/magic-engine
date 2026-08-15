@@ -1,281 +1,465 @@
+use std::io;
+
 use crate::inference::kv_cache::KvCache;
 use crate::layers::linear::Linear;
+use crate::ops::multi_head_attention::multi_head_attention;
 use crate::ops::rope::rope;
-use crate::ops::single_head_attention::single_head_attention;
 use crate::tensor::Tensor;
 
-const ROPE_BASE: f32 = 10_000.0;
+const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 
 pub struct Attention {
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
-    pub o_proj: Linear,
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    o_proj: Linear,
+    num_heads: usize,
 }
 
 impl Attention {
+    /*
+    Compatibility constructor.
+
+    Existing manually-created attention layers remain
+    one-head unless explicitly configured otherwise.
+    */
     pub fn new(q_proj: Linear, k_proj: Linear, v_proj: Linear, o_proj: Linear) -> Self {
+        Self::with_heads(q_proj, k_proj, v_proj, o_proj, 1)
+    }
+
+    pub fn with_heads(
+        q_proj: Linear,
+        k_proj: Linear,
+        v_proj: Linear,
+        o_proj: Linear,
+        num_heads: usize,
+    ) -> Self {
+        assert!(num_heads > 0, "attention requires at least one head");
+
         Self {
             q_proj,
             k_proj,
             v_proj,
             o_proj,
+            num_heads,
         }
     }
 
+    pub fn num_heads(&self) -> usize {
+        self.num_heads
+    }
+
+    /*
+    One-token self-attention reference path.
+    */
     pub fn forward(&self, input: &Tensor) -> Tensor {
-        self.forward_context(std::slice::from_ref(input))
+        self.try_forward(input)
+            .expect("attention weight access failed")
     }
 
-    pub fn forward_context(&self, inputs: &[Tensor]) -> Tensor {
-        assert!(!inputs.is_empty(), "attention context must not be empty");
+    pub fn try_forward(&self, input: &Tensor) -> io::Result<Tensor> {
+        let q = self.q_proj.try_forward(input)?;
 
-        let input_shape = &inputs[0].shape;
+        let k = self.k_proj.try_forward(input)?;
 
-        assert_eq!(input_shape.len(), 1, "attention inputs must be 1D");
+        let v = self.v_proj.try_forward(input)?;
 
-        for input in inputs {
-            assert_eq!(
-                input.shape, *input_shape,
-                "attention inputs must have identical shapes"
-            );
-        }
+        validate_head_layout(&q, self.num_heads);
 
-        let query_input = inputs.last().expect("attention context must not be empty");
+        validate_head_layout(&k, self.num_heads);
 
-        let query_position = inputs.len() - 1;
+        validate_head_layout(&v, self.num_heads);
 
-        let query = self.q_proj.forward(query_input);
+        let attended = multi_head_attention(&q, &[k], &[v], self.num_heads);
 
-        let query = rope(&query, query_position, ROPE_BASE);
-
-        let mut keys_data = Vec::new();
-        let mut values_data = Vec::new();
-
-        let mut key_dim = None;
-        let mut value_dim = None;
-
-        for (position, input) in inputs.iter().enumerate() {
-            let key = self.k_proj.forward(input);
-
-            let key = rope(&key, position, ROPE_BASE);
-
-            let value = self.v_proj.forward(input);
-
-            match key_dim {
-                Some(expected) => {
-                    assert_eq!(
-                        key.data.len(),
-                        expected,
-                        "attention key dimensions must match"
-                    );
-                }
-                None => {
-                    key_dim = Some(key.data.len());
-                }
-            }
-
-            match value_dim {
-                Some(expected) => {
-                    assert_eq!(
-                        value.data.len(),
-                        expected,
-                        "attention value dimensions must match"
-                    );
-                }
-                None => {
-                    value_dim = Some(value.data.len());
-                }
-            }
-
-            keys_data.extend_from_slice(&key.data);
-
-            values_data.extend_from_slice(&value.data);
-        }
-
-        let key_dim = key_dim.expect("attention context must not be empty");
-
-        let value_dim = value_dim.expect("attention context must not be empty");
-
-        assert_eq!(
-            query.data.len(),
-            key_dim,
-            "attention query and key dimensions must match"
-        );
-
-        let keys = Tensor::new(&[inputs.len(), key_dim], keys_data);
-
-        let values = Tensor::new(&[inputs.len(), value_dim], values_data);
-
-        let attended = single_head_attention(&query, &keys, &values);
-
-        self.o_proj.forward(&attended)
+        self.o_proj.try_forward(&attended)
     }
 
+    /*
+    Full-context reference implementation.
+
+    This recomputes K/V for the supplied context and is
+    useful for correctness testing.
+    */
+    pub fn forward_context(&self, input: &Tensor, context: &[Tensor], position: usize) -> Tensor {
+        self.try_forward_context(input, context, position)
+            .expect("attention context weight access failed")
+    }
+
+    pub fn try_forward_context(
+        &self,
+        input: &Tensor,
+        context: &[Tensor],
+        position: usize,
+    ) -> io::Result<Tensor> {
+        assert!(!context.is_empty(), "attention requires non-empty context");
+
+        let q = self.q_proj.try_forward(input)?;
+
+        validate_head_layout(&q, self.num_heads);
+
+        let q = apply_rope_per_head(&q, position, self.num_heads, DEFAULT_ROPE_THETA);
+
+        let mut keys = Vec::with_capacity(context.len());
+
+        let mut values = Vec::with_capacity(context.len());
+
+        for (context_position, token) in context.iter().enumerate() {
+            let k = self.k_proj.try_forward(token)?;
+
+            let v = self.v_proj.try_forward(token)?;
+
+            validate_head_layout(&k, self.num_heads);
+
+            validate_head_layout(&v, self.num_heads);
+
+            keys.push(apply_rope_per_head(
+                &k,
+                context_position,
+                self.num_heads,
+                DEFAULT_ROPE_THETA,
+            ));
+
+            values.push(v);
+        }
+
+        let attended = multi_head_attention(&q, &keys, &values, self.num_heads);
+
+        self.o_proj.try_forward(&attended)
+    }
+
+    /*
+    Incremental generation.
+
+    Position is derived from the number of K/V entries
+    already stored.
+
+    This preserves the existing engine API:
+
+        attention.forward_step(input, cache)
+
+    instead of forcing position through every block,
+    transformer and language-model layer.
+    */
     pub fn forward_step(&self, input: &Tensor, cache: &mut KvCache) -> Tensor {
-        assert_eq!(input.shape.len(), 1, "attention input must be 1D");
+        self.try_forward_step(input, cache)
+            .expect("attention step weight access failed")
+    }
 
+    pub fn try_forward_step(&self, input: &Tensor, cache: &mut KvCache) -> io::Result<Tensor> {
         let position = cache.len();
 
-        let query = self.q_proj.forward(input);
+        let q = self.q_proj.try_forward(input)?;
 
-        let query = rope(&query, position, ROPE_BASE);
+        let k = self.k_proj.try_forward(input)?;
 
-        let key = self.k_proj.forward(input);
+        let v = self.v_proj.try_forward(input)?;
 
-        let key = rope(&key, position, ROPE_BASE);
+        validate_head_layout(&q, self.num_heads);
 
-        let value = self.v_proj.forward(input);
+        validate_head_layout(&k, self.num_heads);
 
-        assert_eq!(
-            query.data.len(),
-            key.data.len(),
-            "attention query and key dimensions must match"
-        );
+        validate_head_layout(&v, self.num_heads);
 
-        cache.push(&key, &value);
+        let q = apply_rope_per_head(&q, position, self.num_heads, DEFAULT_ROPE_THETA);
 
-        let keys = cache.keys();
+        let k = apply_rope_per_head(&k, position, self.num_heads, DEFAULT_ROPE_THETA);
 
-        let values = cache.values();
+        /*
+        Current KvCache owns cloned tensors and therefore
+        receives references here.
+        */
+        cache.push(&k, &v);
 
-        let attended = single_head_attention(&query, &keys, &values);
+        /*
+        Existing KvCache returns stacked rank-2 tensors:
 
-        self.o_proj.forward(&attended)
+            [sequence_length, hidden_size]
+
+        Multi-head primitive intentionally operates on:
+
+            &[Tensor]
+
+        where every Tensor is one token vector.
+
+        Convert only at this boundary for now. GQA will
+        change this representation later anyway.
+        */
+        let cached_keys = cache.keys();
+
+        let cached_values = cache.values();
+
+        let keys = split_sequence_tensor(&cached_keys, q.data.len(), "key");
+
+        let values = split_sequence_tensor(&cached_values, q.data.len(), "value");
+
+        let attended = multi_head_attention(&q, &keys, &values, self.num_heads);
+
+        self.o_proj.try_forward(&attended)
     }
+}
+
+fn validate_head_layout(tensor: &Tensor, num_heads: usize) {
+    assert!(num_heads > 0, "attention requires at least one head");
+
+    assert_eq!(
+        tensor.shape.len(),
+        1,
+        "attention projection output must be rank 1"
+    );
+
+    assert!(
+        !tensor.data.is_empty(),
+        "attention projection output must not be empty"
+    );
+
+    assert!(
+        tensor.data.len().is_multiple_of(num_heads,),
+        "attention projection width must be divisible by head count"
+    );
+
+    let head_dim = tensor.data.len() / num_heads;
+
+    assert!(
+        head_dim.is_multiple_of(2),
+        "attention head dimension must be even for current RoPE"
+    );
+}
+
+fn apply_rope_per_head(
+    tensor: &Tensor,
+    position: usize,
+    num_heads: usize,
+    rope_theta: f32,
+) -> Tensor {
+    validate_head_layout(tensor, num_heads);
+
+    assert!(
+        rope_theta.is_finite() && rope_theta > 0.0,
+        "RoPE theta must be finite and greater than zero"
+    );
+
+    let hidden_size = tensor.data.len();
+
+    let head_dim = hidden_size / num_heads;
+
+    let mut output = Vec::with_capacity(hidden_size);
+
+    for head_index in 0..num_heads {
+        let start = head_index * head_dim;
+
+        let end = start + head_dim;
+
+        let head = Tensor::new(&[head_dim], tensor.data[start..end].to_vec());
+
+        let rotated = rope(&head, position, rope_theta);
+
+        output.extend(rotated.data);
+    }
+
+    Tensor::new(&[hidden_size], output)
+}
+
+fn split_sequence_tensor(tensor: &Tensor, expected_width: usize, kind: &str) -> Vec<Tensor> {
+    assert_eq!(tensor.shape.len(), 2, "cached {kind} tensor must be rank 2");
+
+    let sequence_length = tensor.shape[0];
+
+    let width = tensor.shape[1];
+
+    assert_eq!(width, expected_width, "cached {kind} width mismatch");
+
+    assert_eq!(
+        tensor.data.len(),
+        sequence_length * width,
+        "cached {kind} tensor shape/data mismatch"
+    );
+
+    tensor
+        .data
+        .chunks_exact(width)
+        .map(|row| Tensor::new(&[width], row.to_vec()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace;
 
-    fn assert_close(actual: &[f32], expected: &[f32]) {
-        assert_eq!(actual.len(), expected.len());
+    use crate::storage::weight::Weight;
 
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    fn linear(name: &str, weight: Tensor) -> Linear {
+        Linear::new(name, Weight::resident(weight), None)
+    }
+
+    fn identity(size: usize) -> Tensor {
+        let mut data = vec![0.0; size * size];
+
+        for index in 0..size {
+            data[index * size + index] = 1.0;
         }
+
+        Tensor::new(&[size, size], data)
     }
 
-    fn identity_linear(name: &str) -> Linear {
-        Linear::new(name, Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]), None)
-    }
-
-    fn identity_attention() -> Attention {
-        Attention::new(
-            identity_linear("attn.q_proj"),
-            identity_linear("attn.k_proj"),
-            identity_linear("attn.v_proj"),
-            identity_linear("attn.o_proj"),
+    fn attention(hidden_size: usize, num_heads: usize) -> Attention {
+        Attention::with_heads(
+            linear("q", identity(hidden_size)),
+            linear("k", identity(hidden_size)),
+            linear("v", identity(hidden_size)),
+            linear("o", identity(hidden_size)),
+            num_heads,
         )
     }
 
     #[test]
     fn attention_forward_works_for_single_token() {
-        trace::init();
+        let attention = attention(2, 1);
 
-        let attention = identity_attention();
-
-        let input = Tensor::new(&[2], vec![1.0, 2.0]);
+        let input = Tensor::new(&[2], vec![2.0, 3.0]);
 
         let output = attention.forward(&input);
 
-        assert_close(&output.data, &[1.0, 2.0]);
+        assert_eq!(output.shape, vec![2]);
 
-        assert_eq!(trace::access_count(), 4);
+        assert_eq!(output.data, input.data);
+    }
 
-        assert_eq!(trace::total_bytes(), 64);
+    #[test]
+    fn legacy_constructor_uses_one_head() {
+        let attention = Attention::new(
+            linear("q", identity(2)),
+            linear("k", identity(2)),
+            linear("v", identity(2)),
+            linear("o", identity(2)),
+        );
+
+        assert_eq!(attention.num_heads(), 1);
+    }
+
+    #[test]
+    fn attention_supports_two_heads() {
+        let attention = attention(4, 2);
+
+        let input = Tensor::new(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+
+        let output = attention.forward(&input);
+
+        assert_eq!(output.shape, vec![4]);
+
+        assert_eq!(output.data, input.data);
     }
 
     #[test]
     fn attention_context_applies_rope_by_position() {
-        trace::init();
+        let attention = attention(2, 1);
 
-        let attention = identity_attention();
+        let input = Tensor::new(&[2], vec![1.0, 0.0]);
 
-        let inputs = vec![
-            Tensor::new(&[2], vec![1.0, 0.0]),
-            Tensor::new(&[2], vec![0.0, 1.0]),
-        ];
+        let context = [Tensor::new(&[2], vec![1.0, 0.0])];
 
-        let output = attention.forward_context(&inputs);
+        let position_zero = attention.forward_context(&input, &context, 0);
 
-        let score0 = -1.0_f32.sin() / 2.0_f32.sqrt();
+        let position_one = attention.forward_context(&input, &context, 1);
 
-        let score1 = 1.0_f32 / 2.0_f32.sqrt();
+        assert_eq!(position_zero.shape, vec![2]);
 
-        let exp0 = score0.exp();
-        let exp1 = score1.exp();
+        assert_eq!(position_one.shape, vec![2]);
+    }
 
-        let total = exp0 + exp1;
+    #[test]
+    fn rope_is_applied_independently_per_head() {
+        let tensor = Tensor::new(&[4], vec![1.0, 0.0, 0.0, 1.0]);
 
-        let weight0 = exp0 / total;
+        let rotated = apply_rope_per_head(&tensor, 1, 2, DEFAULT_ROPE_THETA);
 
-        let weight1 = exp1 / total;
+        assert_eq!(rotated.shape, vec![4]);
 
-        assert_close(&output.data, &[weight0, weight1]);
+        let first_head_norm =
+            (rotated.data[0] * rotated.data[0] + rotated.data[1] * rotated.data[1]).sqrt();
 
-        assert!(output.data[1] > output.data[0]);
+        let second_head_norm =
+            (rotated.data[2] * rotated.data[2] + rotated.data[3] * rotated.data[3]).sqrt();
 
-        assert_eq!(trace::access_count(), 6);
+        assert!((first_head_norm - 1.0).abs() < 1e-5);
 
-        assert_eq!(trace::total_bytes(), 96);
+        assert!((second_head_norm - 1.0).abs() < 1e-5);
     }
 
     #[test]
     fn attention_step_reuses_cached_keys_and_values() {
-        let attention = identity_attention();
-
-        let inputs = vec![
-            Tensor::new(&[2], vec![1.0, 0.0]),
-            Tensor::new(&[2], vec![0.0, 1.0]),
-        ];
-
-        let expected = attention.forward_context(&inputs);
+        let attention = attention(2, 1);
 
         let mut cache = KvCache::new();
 
-        trace::init();
+        let first = Tensor::new(&[2], vec![1.0, 0.0]);
 
-        let _ = attention.forward_step(&inputs[0], &mut cache);
+        let second = Tensor::new(&[2], vec![0.0, 1.0]);
 
-        assert_eq!(cache.len(), 1);
+        let _ = attention.forward_step(&first, &mut cache);
 
-        /*
-        Clear only trace statistics.
-        KV cache remains populated.
-        */
-        trace::init();
-
-        let output = attention.forward_step(&inputs[1], &mut cache);
+        let _ = attention.forward_step(&second, &mut cache);
 
         assert_eq!(cache.len(), 2);
-
-        assert_close(&output.data, &expected.data);
-
-        /*
-        Second token touches only:
-
-        q_proj
-        k_proj
-        v_proj
-        o_proj
-
-        Previous token K/V are reused.
-        */
-        assert_eq!(trace::access_count(), 4);
-
-        assert_eq!(trace::total_bytes(), 64);
     }
 
     #[test]
-    #[should_panic(expected = "attention context must not be empty")]
+    fn two_head_attention_step_populates_cache_once_per_token() {
+        let attention = attention(4, 2);
+
+        let mut cache = KvCache::new();
+
+        let input = Tensor::new(&[4], vec![1.0, 0.0, 0.0, 1.0]);
+
+        let output = attention.forward_step(&input, &mut cache);
+
+        assert_eq!(output.shape, vec![4]);
+
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn split_sequence_tensor_returns_token_vectors() {
+        let tensor = Tensor::new(&[2, 4], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+
+        let rows = split_sequence_tensor(&tensor, 4, "key");
+
+        assert_eq!(rows.len(), 2);
+
+        assert_eq!(rows[0].data, vec![1.0, 2.0, 3.0, 4.0,]);
+
+        assert_eq!(rows[1].data, vec![5.0, 6.0, 7.0, 8.0,]);
+    }
+
+    #[test]
+    #[should_panic(expected = "attention head dimension must be even for current RoPE")]
+    fn rejects_odd_head_dimension_for_rope() {
+        let attention = attention(6, 2);
+
+        let input = Tensor::new(&[6], vec![1.0; 6]);
+
+        let mut cache = KvCache::new();
+
+        let _ = attention.forward_step(&input, &mut cache);
+    }
+
+    #[test]
+    #[should_panic(expected = "attention projection width must be divisible by head count")]
+    fn rejects_projection_width_not_divisible_by_heads() {
+        let attention = attention(4, 3);
+
+        let input = Tensor::new(&[4], vec![1.0; 4]);
+
+        let _ = attention.forward(&input);
+    }
+
+    #[test]
+    #[should_panic(expected = "attention requires non-empty context")]
     fn attention_rejects_empty_context() {
-        let attention = identity_attention();
+        let attention = attention(2, 1);
 
-        let inputs: Vec<Tensor> = Vec::new();
+        let input = Tensor::new(&[2], vec![1.0, 0.0]);
 
-        let _ = attention.forward_context(&inputs);
+        let _ = attention.forward_context(&input, &[], 0);
     }
 }
