@@ -5,6 +5,7 @@ pub mod add;
 pub mod attention_score;
 pub mod attention_weights;
 pub mod mul;
+pub mod multi_head_attention;
 pub mod rmsnorm;
 pub mod rope;
 pub mod silu;
