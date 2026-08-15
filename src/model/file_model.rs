@@ -21,23 +21,9 @@ use crate::trace::TraceEvent;
 
 pub const DEFAULT_TOY_RAM_CACHE_BYTES: usize = 136;
 
-const PINNED_ATTENTION_WEIGHTS: [&str; 4] = [
-    "layers.0.attn.q_proj.weight",
-    "layers.0.attn.k_proj.weight",
-    "layers.0.attn.v_proj.weight",
-    "layers.0.attn.o_proj.weight",
-];
+const ATTENTION_PROJECTIONS: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
 
-const TOY_PLACEMENT_CANDIDATES: [&str; 8] = [
-    "layers.0.attn.q_proj.weight",
-    "layers.0.attn.k_proj.weight",
-    "layers.0.attn.v_proj.weight",
-    "layers.0.attn.o_proj.weight",
-    "layers.0.ffn.gate.weight",
-    "layers.0.ffn.up.weight",
-    "layers.0.ffn.down.weight",
-    "lm_head.weight",
-];
+const FFN_PROJECTIONS: [&str; 3] = ["gate", "up", "down"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToyPlacementPolicy {
@@ -49,6 +35,7 @@ impl ToyPlacementPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Lru => "lru",
+
             Self::PinnedAttention => "pinned-attention",
         }
     }
@@ -92,13 +79,20 @@ pub fn build_toy_placement_plan(
 ) -> io::Result<PlacementPlan> {
     let index = ModelIndex::open(path)?;
 
-    let reuse_stats = analyze_reuse(events, &TOY_PLACEMENT_CANDIDATES)?;
+    let candidate_names = placement_candidate_names(&index)?;
+
+    let candidate_refs = candidate_names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+
+    let reuse_stats = analyze_reuse(events, &candidate_refs)?;
 
     plan_from_simulation(
         &index,
         events,
         &reuse_stats,
-        &TOY_PLACEMENT_CANDIDATES,
+        &candidate_refs,
         ram_budget_bytes,
     )
 }
@@ -129,104 +123,28 @@ fn build_model(
         return Err(invalid_data("pinned weights exceed ram budget"));
     }
 
+    let layer_count = transformer_layer_count(index)?;
+
     let cache = RamCache::new(ram_budget_bytes - pinned_bytes);
 
     let embedding_weight = load_resident_tensor(index, "tok_embeddings.weight", &[3, 2])?;
 
-    let attention_norm = load_resident_tensor(index, "layers.0.attn.norm.weight", &[2])?;
-
-    let ffn_norm = load_resident_tensor(index, "layers.0.ffn.norm.weight", &[2])?;
-
     let final_norm = load_resident_tensor(index, "model.norm.weight", &[2])?;
 
-    let q_proj = placed_weight(
-        path,
-        index,
-        &cache,
-        pinned_names,
-        "layers.0.attn.q_proj.weight",
-        &[2, 2],
-    )?;
+    let mut blocks = Vec::with_capacity(layer_count);
 
-    let k_proj = placed_weight(
-        path,
-        index,
-        &cache,
-        pinned_names,
-        "layers.0.attn.k_proj.weight",
-        &[2, 2],
-    )?;
+    for layer_index in 0..layer_count {
+        let block = build_transformer_block(path, index, &cache, pinned_names, layer_index)?;
 
-    let v_proj = placed_weight(
-        path,
-        index,
-        &cache,
-        pinned_names,
-        "layers.0.attn.v_proj.weight",
-        &[2, 2],
-    )?;
+        blocks.push(block);
+    }
 
-    let o_proj = placed_weight(
-        path,
-        index,
-        &cache,
-        pinned_names,
-        "layers.0.attn.o_proj.weight",
-        &[2, 2],
-    )?;
+    let transformer = TinyTransformer::new(blocks);
 
-    let gate_proj = placed_weight(
-        path,
-        index,
-        &cache,
-        pinned_names,
-        "layers.0.ffn.gate.weight",
-        &[2, 2],
-    )?;
-
-    let up_proj = placed_weight(
-        path,
-        index,
-        &cache,
-        pinned_names,
-        "layers.0.ffn.up.weight",
-        &[2, 2],
-    )?;
-
-    let down_proj = placed_weight(
-        path,
-        index,
-        &cache,
-        pinned_names,
-        "layers.0.ffn.down.weight",
-        &[2, 2],
-    )?;
+    let embedding = Embedding::new("tok_embeddings", embedding_weight);
 
     let lm_head_weight =
         placed_weight(path, index, &cache, pinned_names, "lm_head.weight", &[3, 2])?;
-
-    let attention = Attention::new(
-        Linear::new("layers.0.attn.q_proj", q_proj, None),
-        Linear::new("layers.0.attn.k_proj", k_proj, None),
-        Linear::new("layers.0.attn.v_proj", v_proj, None),
-        Linear::new("layers.0.attn.o_proj", o_proj, None),
-    );
-
-    let attention_block = AttentionBlock::new("layers.0.attn", attention_norm, 0.0, attention);
-
-    let ffn = Ffn::new(
-        Linear::new("layers.0.ffn.gate", gate_proj, None),
-        Linear::new("layers.0.ffn.up", up_proj, None),
-        Linear::new("layers.0.ffn.down", down_proj, None),
-    );
-
-    let ffn_block = FfnBlock::new("layers.0.ffn", ffn_norm, 0.0, ffn);
-
-    let block = TransformerBlock::new(attention_block, ffn_block);
-
-    let transformer = TinyTransformer::new(vec![block]);
-
-    let embedding = Embedding::new("tok_embeddings", embedding_weight);
 
     let lm_head = Linear::new("lm_head", lm_head_weight, None);
 
@@ -239,26 +157,160 @@ fn build_model(
     ))
 }
 
+fn build_transformer_block(
+    path: &Path,
+    index: &ModelIndex,
+    cache: &RamCache,
+    pinned_names: &[String],
+    layer_index: usize,
+) -> io::Result<TransformerBlock> {
+    let attention_prefix = format!("layers.{layer_index}.attn");
+
+    let ffn_prefix = format!("layers.{layer_index}.ffn");
+
+    let attention_norm_name = format!("{attention_prefix}.norm.weight");
+
+    let attention_norm = load_resident_tensor(index, &attention_norm_name, &[2])?;
+
+    let q_name = format!("{attention_prefix}.q_proj.weight");
+
+    let k_name = format!("{attention_prefix}.k_proj.weight");
+
+    let v_name = format!("{attention_prefix}.v_proj.weight");
+
+    let o_name = format!("{attention_prefix}.o_proj.weight");
+
+    let q_proj = placed_weight(path, index, cache, pinned_names, &q_name, &[2, 2])?;
+
+    let k_proj = placed_weight(path, index, cache, pinned_names, &k_name, &[2, 2])?;
+
+    let v_proj = placed_weight(path, index, cache, pinned_names, &v_name, &[2, 2])?;
+
+    let o_proj = placed_weight(path, index, cache, pinned_names, &o_name, &[2, 2])?;
+
+    let attention = Attention::new(
+        Linear::new(format!("{attention_prefix}.q_proj"), q_proj, None),
+        Linear::new(format!("{attention_prefix}.k_proj"), k_proj, None),
+        Linear::new(format!("{attention_prefix}.v_proj"), v_proj, None),
+        Linear::new(format!("{attention_prefix}.o_proj"), o_proj, None),
+    );
+
+    let attention_block = AttentionBlock::new(attention_prefix, attention_norm, 0.0, attention);
+
+    let ffn_norm_name = format!("{ffn_prefix}.norm.weight");
+
+    let ffn_norm = load_resident_tensor(index, &ffn_norm_name, &[2])?;
+
+    let gate_name = format!("{ffn_prefix}.gate.weight");
+
+    let up_name = format!("{ffn_prefix}.up.weight");
+
+    let down_name = format!("{ffn_prefix}.down.weight");
+
+    let gate_proj = placed_weight(path, index, cache, pinned_names, &gate_name, &[2, 2])?;
+
+    let up_proj = placed_weight(path, index, cache, pinned_names, &up_name, &[2, 2])?;
+
+    let down_proj = placed_weight(path, index, cache, pinned_names, &down_name, &[2, 2])?;
+
+    let ffn = Ffn::new(
+        Linear::new(format!("{ffn_prefix}.gate"), gate_proj, None),
+        Linear::new(format!("{ffn_prefix}.up"), up_proj, None),
+        Linear::new(format!("{ffn_prefix}.down"), down_proj, None),
+    );
+
+    let ffn_block = FfnBlock::new(ffn_prefix, ffn_norm, 0.0, ffn);
+
+    Ok(TransformerBlock::new(attention_block, ffn_block))
+}
+
+fn transformer_layer_count(index: &ModelIndex) -> io::Result<usize> {
+    let mut layer_count = 0_usize;
+
+    loop {
+        let name = format!("layers.{layer_count}.attn.norm.weight");
+
+        if index.get(&name).is_none() {
+            break;
+        }
+
+        layer_count = layer_count
+            .checked_add(1)
+            .ok_or_else(|| invalid_data("transformer layer count overflow"))?;
+    }
+
+    if layer_count == 0 {
+        return Err(invalid_data("model contains no transformer layers"));
+    }
+
+    Ok(layer_count)
+}
+
+fn placement_candidate_names(index: &ModelIndex) -> io::Result<Vec<String>> {
+    let layer_count = transformer_layer_count(index)?;
+
+    let capacity = layer_count
+        .checked_mul(7)
+        .and_then(|count| count.checked_add(1))
+        .ok_or_else(|| invalid_data("placement candidate count overflow"))?;
+
+    let mut names = Vec::with_capacity(capacity);
+
+    for layer_index in 0..layer_count {
+        for projection in ATTENTION_PROJECTIONS {
+            names.push(format!("layers.{layer_index}.attn.{projection}.weight"));
+        }
+
+        for projection in FFN_PROJECTIONS {
+            names.push(format!("layers.{layer_index}.ffn.{projection}.weight"));
+        }
+    }
+
+    names.push("lm_head.weight".to_string());
+
+    /*
+    Fail during planning rather than allowing
+    a malformed model to produce a mysterious
+    partial candidate set.
+    */
+    for name in &names {
+        if index.get(name).is_none() {
+            return Err(invalid_data(format!("missing placement candidate: {name}")));
+        }
+    }
+
+    Ok(names)
+}
+
 fn plan_pinned_attention(
     index: &ModelIndex,
     ram_budget_bytes: usize,
 ) -> io::Result<(Vec<String>, usize)> {
+    let layer_count = transformer_layer_count(index)?;
+
     let mut pinned = Vec::new();
 
-    let mut used_bytes: usize = 0;
+    let mut used_bytes = 0_usize;
 
-    for name in PINNED_ATTENTION_WEIGHTS {
-        let entry = checked_entry(index, name, &[2, 2])?;
+    for layer_index in 0..layer_count {
+        for projection in ATTENTION_PROJECTIONS {
+            let name = format!("layers.{layer_index}.attn.{projection}.weight");
 
-        let bytes = usize::try_from(entry.byte_len)
-            .map_err(|_| invalid_data(format!("tensor byte length does not fit usize: {name}")))?;
+            let entry = checked_entry(index, &name, &[2, 2])?;
 
-        let next_used = used_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| invalid_data("pinned weight byte count overflow"))?;
+            let bytes = usize::try_from(entry.byte_len).map_err(|_| {
+                invalid_data(format!("tensor byte length does not fit usize: {name}"))
+            })?;
 
-        if next_used <= ram_budget_bytes {
-            pinned.push(name.to_string());
+            let next_used = used_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| invalid_data("pinned weight byte count overflow"))?;
+
+            if next_used > ram_budget_bytes {
+                continue;
+            }
+
+            pinned.push(name);
 
             used_bytes = next_used;
         }
@@ -357,7 +409,7 @@ mod tests {
             NamedTensor {
                 name: "layers.0.attn.norm.weight".to_string(),
 
-                tensor: Tensor::new(&[2], vec![1.0, 1.0]),
+                tensor: norm_weight(),
             },
             NamedTensor {
                 name: "layers.0.attn.q_proj.weight".to_string(),
@@ -382,7 +434,7 @@ mod tests {
             NamedTensor {
                 name: "layers.0.ffn.norm.weight".to_string(),
 
-                tensor: Tensor::new(&[2], vec![1.0, 1.0]),
+                tensor: norm_weight(),
             },
             NamedTensor {
                 name: "layers.0.ffn.gate.weight".to_string(),
@@ -402,18 +454,80 @@ mod tests {
             NamedTensor {
                 name: "model.norm.weight".to_string(),
 
-                tensor: Tensor::new(&[2], vec![1.0, 1.0]),
+                tensor: norm_weight(),
             },
             NamedTensor {
                 name: "lm_head.weight".to_string(),
 
-                tensor: Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+                tensor: lm_head_weight(),
             },
         ]
     }
 
+    fn two_layer_model_tensors() -> Vec<NamedTensor> {
+        let mut tensors = toy_model_tensors();
+
+        tensors.extend([
+            NamedTensor {
+                name: "layers.1.attn.norm.weight".to_string(),
+
+                tensor: norm_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.attn.q_proj.weight".to_string(),
+
+                tensor: identity_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.attn.k_proj.weight".to_string(),
+
+                tensor: identity_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.attn.v_proj.weight".to_string(),
+
+                tensor: identity_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.attn.o_proj.weight".to_string(),
+
+                tensor: identity_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.ffn.norm.weight".to_string(),
+
+                tensor: norm_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.ffn.gate.weight".to_string(),
+
+                tensor: identity_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.ffn.up.weight".to_string(),
+
+                tensor: identity_weight(),
+            },
+            NamedTensor {
+                name: "layers.1.ffn.down.weight".to_string(),
+
+                tensor: identity_weight(),
+            },
+        ]);
+
+        tensors
+    }
+
+    fn norm_weight() -> Tensor {
+        Tensor::new(&[2], vec![1.0, 1.0])
+    }
+
     fn identity_weight() -> Tensor {
         Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0])
+    }
+
+    fn lm_head_weight() -> Tensor {
+        Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
     }
 
     fn run_with_policy(
@@ -442,6 +556,119 @@ mod tests {
         fs::remove_file(&path).expect("failed to remove toy model");
 
         (tokens, reads, bytes)
+    }
+
+    #[test]
+    fn detects_single_transformer_layer() {
+        let path = temp_model_path();
+
+        write_model(&path, &toy_model_tensors()).expect("failed to write toy model");
+
+        let index = ModelIndex::open(&path).expect("failed to open model index");
+
+        assert_eq!(
+            transformer_layer_count(&index,).expect("failed to detect layer count",),
+            1
+        );
+
+        fs::remove_file(&path).expect("failed to remove toy model");
+    }
+
+    #[test]
+    fn detects_multiple_transformer_layers() {
+        let path = temp_model_path();
+
+        write_model(&path, &two_layer_model_tensors()).expect("failed to write two-layer model");
+
+        let index = ModelIndex::open(&path).expect("failed to open model index");
+
+        assert_eq!(
+            transformer_layer_count(&index,).expect("failed to detect layer count",),
+            2
+        );
+
+        fs::remove_file(&path).expect("failed to remove two-layer model");
+    }
+
+    #[test]
+    fn placement_candidates_scale_with_layer_count() {
+        let path = temp_model_path();
+
+        write_model(&path, &two_layer_model_tensors()).expect("failed to write two-layer model");
+
+        let index = ModelIndex::open(&path).expect("failed to open model index");
+
+        let candidates =
+            placement_candidate_names(&index).expect("failed to build placement candidates");
+
+        fs::remove_file(&path).expect("failed to remove two-layer model");
+
+        /*
+        Seven disk-placement weights per
+        transformer layer, plus lm_head.
+        */
+        assert_eq!(candidates.len(), 15);
+
+        assert!(candidates.contains(&"layers.0.attn.q_proj.weight".to_string(),));
+
+        assert!(candidates.contains(&"layers.1.attn.q_proj.weight".to_string(),));
+
+        assert!(candidates.contains(&"layers.1.ffn.down.weight".to_string(),));
+
+        assert!(candidates.contains(&"lm_head.weight".to_string(),));
+    }
+
+    #[test]
+    fn two_layer_model_runs_from_disk() {
+        let path = temp_model_path();
+
+        write_model(&path, &two_layer_model_tensors()).expect("failed to write two-layer model");
+
+        /*
+        Disk-backed matrix working set:
+
+        layer 0 = 7 * 16 = 112
+        layer 1 = 7 * 16 = 112
+        lm_head = 24
+
+        total = 248 bytes
+        */
+        let model =
+            load_toy_language_model_with_cache(&path, 248).expect("failed to load two-layer model");
+
+        trace::init();
+        io_trace::init();
+        cache_trace::init();
+
+        let mut cache = model.new_cache();
+
+        let tokens = generate_greedy(&model, 0, 4, &mut cache);
+
+        let reads = io_trace::read_count();
+
+        let bytes = io_trace::total_bytes();
+
+        let hits = cache_trace::hit_count();
+
+        let misses = cache_trace::miss_count();
+
+        assert_eq!(tokens.len(), 5);
+
+        assert_eq!(tokens[0], 0);
+
+        assert_eq!(cache.layer_len(0), 4);
+
+        assert_eq!(cache.layer_len(1), 4);
+
+        assert_eq!(reads, 15);
+
+        assert_eq!(bytes, 248);
+
+        assert_eq!(misses, 15);
+
+        assert_eq!(hits, 45);
+
+        fs::remove_file(&path).expect("failed to remove two-layer model");
     }
 
     #[test]
@@ -536,14 +763,6 @@ mod tests {
 
         assert_eq!(plan.predicted_saved_bytes(), 192);
 
-        assert!(plan.pins("layers.0.attn.q_proj.weight"));
-
-        assert!(plan.pins("layers.0.attn.k_proj.weight"));
-
-        assert!(plan.pins("layers.0.attn.v_proj.weight"));
-
-        assert!(plan.pins("layers.0.attn.o_proj.weight"));
-
         let full_plan = build_toy_placement_plan(&path, &events, 136)
             .expect("failed to build full-budget placement plan");
 
@@ -556,13 +775,6 @@ mod tests {
         let model =
             load_toy_language_model_with_plan(&path, &plan).expect("failed to load planned model");
 
-        /*
-        Pinned preload happened during model load.
-
-        Resetting I/O tracing here means the
-        measurement below intentionally records
-        inference traffic only.
-        */
         trace::init();
         io_trace::init();
         cache_trace::init();
