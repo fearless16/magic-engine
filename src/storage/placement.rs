@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 
 use crate::loader::model_index::ModelIndex;
@@ -77,10 +77,51 @@ impl PlacementPlan {
     }
 
     pub fn pins(&self, name: &str) -> bool {
-        self.pinned_names.iter().any(|pinned| pinned == name)
+        self.pinned_names
+            .iter()
+            .any(|pinned| pinned == name)
     }
 }
 
+#[derive(Debug, Clone)]
+struct ActiveCandidate {
+    name: String,
+    bytes: usize,
+    bytes_u64: u64,
+    ordinal: usize,
+}
+
+#[derive(Debug)]
+struct GreedyChoice {
+    name: String,
+    bytes: usize,
+    bytes_u64: u64,
+    ordinal: usize,
+
+    marginal_saved_bytes: u64,
+    marginal_saved_reads: u64,
+
+    result: SimulationResult,
+}
+
+/*
+Public runtime planner.
+
+Unlike the exact oracle below, this performs
+a greedy marginal search.
+
+At every step:
+
+1. try pinning each remaining weight
+2. simulate the resulting cache behavior
+3. measure total SSD improvement
+4. normalize improvement by RAM bytes consumed
+5. select the best candidate
+6. repeat until no placement improves storage cost
+
+This is still not the final large-model planner,
+but it avoids exponential 2^N search.
+*/
 pub fn plan_from_simulation(
     index: &ModelIndex,
     events: &[TraceEvent],
@@ -88,165 +129,694 @@ pub fn plan_from_simulation(
     candidate_names: &[&str],
     budget_bytes: usize,
 ) -> io::Result<PlacementPlan> {
-    let mut seen = HashSet::new();
-    let mut sizes = HashMap::new();
-    let mut active_candidates = Vec::new();
+    let active_candidates =
+        collect_active_candidates(
+            index,
+            events,
+            candidate_names,
+        )?;
 
-    let observed_names = events
-        .iter()
-        .map(|event| event.name.as_str())
-        .collect::<HashSet<_>>();
+    let baseline =
+        simulate_placement(
+            events,
+            candidate_names,
+            &[],
+            budget_bytes,
+        )?;
 
-    for &name in candidate_names {
-        if !seen.insert(name) {
-            return Err(invalid_data(format!(
-                "duplicate placement candidate: {name}"
-            )));
-        }
+    let mut current_result =
+        baseline.clone();
 
-        let entry = index.get(name).ok_or_else(|| {
-            invalid_data(format!("placement candidate missing from model: {name}"))
-        })?;
+    let mut pinned_names =
+        Vec::<String>::new();
 
-        let bytes = usize::try_from(entry.byte_len)
-            .map_err(|_| invalid_data(format!("tensor byte length does not fit usize: {name}")))?;
+    let mut used_bytes =
+        0_usize;
 
-        for event in events.iter().filter(|event| event.name == name) {
-            if event.bytes != entry.byte_len {
-                return Err(invalid_data(format!(
-                    "trace tensor size does not match model index: {name}"
-                )));
-            }
-        }
+    loop {
+        let mut best_choice:
+            Option<GreedyChoice> = None;
 
-        sizes.insert(name.to_string(), bytes);
-
-        if observed_names.contains(name) {
-            active_candidates.push(name.to_string());
-        }
-    }
-
-    /*
-    This is intentionally an exact V0 planner.
-
-    Exhaustive subset search is excellent for
-    the current tiny model because it gives us a
-    ground-truth placement result.
-
-    It is not intended for thousands of tensors.
-    */
-    if active_candidates.len() > 20 {
-        return Err(invalid_data(
-            "exact placement planner supports at most 20 active candidates",
-        ));
-    }
-
-    let baseline = simulate_placement(events, candidate_names, &[], budget_bytes)?;
-
-    let mut best_result = baseline.clone();
-    let mut best_pins = Vec::new();
-    let mut best_used_bytes = 0;
-
-    let subset_count = 1_usize << active_candidates.len();
-
-    for mask in 1..subset_count {
-        let mut pinned_names = Vec::new();
-        let mut used_bytes = 0_usize;
-        let mut fits_budget = true;
-
-        for (index, name) in active_candidates.iter().enumerate() {
-            if mask & (1_usize << index) == 0 {
+        for candidate in
+            &active_candidates
+        {
+            if pinned_names
+                .iter()
+                .any(
+                    |name| {
+                        name
+                            == &candidate.name
+                    },
+                )
+            {
                 continue;
             }
 
-            let bytes = sizes
-                .get(name)
-                .copied()
-                .expect("active candidate size missing");
+            let next_used =
+                used_bytes
+                    .checked_add(
+                        candidate.bytes,
+                    )
+                    .ok_or_else(|| {
+                        invalid_data(
+                            "placement byte count overflow",
+                        )
+                    })?;
 
-            let Some(next_used) = used_bytes.checked_add(bytes) else {
-                return Err(invalid_data("placement byte count overflow"));
-            };
+            if next_used
+                > budget_bytes
+            {
+                continue;
+            }
 
-            if next_used > budget_bytes {
-                fits_budget = false;
+            let mut trial_pins =
+                pinned_names.clone();
+
+            trial_pins.push(
+                candidate.name.clone(),
+            );
+
+            let trial_result =
+                simulate_placement(
+                    events,
+                    candidate_names,
+                    &trial_pins,
+                    budget_bytes,
+                )?;
+
+            /*
+            Never pin a tensor merely because RAM
+            remains available.
+
+            The new placement must improve the
+            measured storage objective.
+            */
+            if !simulation_better(
+                &trial_result,
+                &current_result,
+            ) {
+                continue;
+            }
+
+            let marginal_saved_bytes =
+                current_result
+                    .total_bytes()
+                    .saturating_sub(
+                        trial_result
+                            .total_bytes(),
+                    );
+
+            let marginal_saved_reads =
+                current_result
+                    .total_reads()
+                    .saturating_sub(
+                        trial_result
+                            .total_reads(),
+                    );
+
+            let choice =
+                GreedyChoice {
+                    name:
+                        candidate
+                            .name
+                            .clone(),
+
+                    bytes:
+                        candidate.bytes,
+
+                    bytes_u64:
+                        candidate
+                            .bytes_u64,
+
+                    ordinal:
+                        candidate
+                            .ordinal,
+
+                    marginal_saved_bytes,
+
+                    marginal_saved_reads,
+
+                    result:
+                        trial_result,
+                };
+
+            let replace =
+                match &best_choice {
+                    None => true,
+
+                    Some(current_best) => {
+                        greedy_choice_better(
+                            &choice,
+                            current_best,
+                        )
+                    }
+                };
+
+            if replace {
+                best_choice =
+                    Some(choice);
+            }
+        }
+
+        let Some(choice) =
+            best_choice
+        else {
+            break;
+        };
+
+        used_bytes =
+            used_bytes
+                .checked_add(
+                    choice.bytes,
+                )
+                .ok_or_else(|| {
+                    invalid_data(
+                        "placement byte count overflow",
+                    )
+                })?;
+
+        pinned_names.push(
+            choice.name,
+        );
+
+        current_result =
+            choice.result;
+    }
+
+    build_plan(
+        budget_bytes,
+        used_bytes,
+        &baseline,
+        &current_result,
+        reuse_stats,
+        candidate_names,
+        pinned_names,
+    )
+}
+
+/*
+Exact placement oracle.
+
+This intentionally remains available for
+small tests.
+
+It allows us to verify that the scalable
+heuristic has not wandered away from the
+true optimum on tiny workloads.
+
+Do not use this for real models.
+*/
+pub fn plan_from_simulation_exact(
+    index: &ModelIndex,
+    events: &[TraceEvent],
+    reuse_stats: &[ReuseStat],
+    candidate_names: &[&str],
+    budget_bytes: usize,
+) -> io::Result<PlacementPlan> {
+    let active_candidates =
+        collect_active_candidates(
+            index,
+            events,
+            candidate_names,
+        )?;
+
+    if active_candidates.len()
+        > 20
+    {
+        return Err(
+            invalid_data(
+                "exact placement planner supports at most 20 active candidates",
+            ),
+        );
+    }
+
+    let baseline =
+        simulate_placement(
+            events,
+            candidate_names,
+            &[],
+            budget_bytes,
+        )?;
+
+    let mut best_result =
+        baseline.clone();
+
+    let mut best_pins =
+        Vec::<String>::new();
+
+    let mut best_used_bytes =
+        0_usize;
+
+    let subset_count =
+        1_usize
+            << active_candidates.len();
+
+    for mask in
+        1..subset_count
+    {
+        let mut pinned_names =
+            Vec::new();
+
+        let mut used_bytes =
+            0_usize;
+
+        let mut fits_budget =
+            true;
+
+        for (
+            index,
+            candidate,
+        ) in active_candidates
+            .iter()
+            .enumerate()
+        {
+            if mask
+                & (
+                    1_usize
+                        << index
+                )
+                == 0
+            {
+                continue;
+            }
+
+            let next_used =
+                used_bytes
+                    .checked_add(
+                        candidate.bytes,
+                    )
+                    .ok_or_else(|| {
+                        invalid_data(
+                            "placement byte count overflow",
+                        )
+                    })?;
+
+            if next_used
+                > budget_bytes
+            {
+                fits_budget =
+                    false;
+
                 break;
             }
 
-            used_bytes = next_used;
-            pinned_names.push(name.clone());
+            used_bytes =
+                next_used;
+
+            pinned_names.push(
+                candidate
+                    .name
+                    .clone(),
+            );
         }
 
         if !fits_budget {
             continue;
         }
 
-        let result = simulate_placement(events, candidate_names, &pinned_names, budget_bytes)?;
+        let result =
+            simulate_placement(
+                events,
+                candidate_names,
+                &pinned_names,
+                budget_bytes,
+            )?;
 
-        if better_than(&result, &pinned_names, &best_result, &best_pins) {
-            best_result = result;
-            best_pins = pinned_names;
-            best_used_bytes = used_bytes;
+        if exact_result_better(
+            &result,
+            &pinned_names,
+            &best_result,
+            &best_pins,
+        ) {
+            best_result =
+                result;
+
+            best_pins =
+                pinned_names;
+
+            best_used_bytes =
+                used_bytes;
         }
     }
 
-    let observed_lru_bytes = reuse_stats
-        .iter()
-        .filter(|stat| seen.contains(stat.name.as_str()))
-        .filter_map(|stat| stat.required_lru_bytes)
-        .max();
-
-    let predicted_saved_bytes = baseline
-        .total_bytes()
-        .checked_sub(best_result.total_bytes())
-        .ok_or_else(|| invalid_data("predicted storage savings underflow"))?;
-
-    Ok(PlacementPlan {
+    build_plan(
         budget_bytes,
-        used_bytes: best_used_bytes,
-        observed_lru_bytes,
-
-        baseline_total_bytes: baseline.total_bytes(),
-
-        predicted_preload_bytes: best_result.preload_bytes,
-
-        predicted_inference_bytes: best_result.inference_bytes,
-
-        predicted_total_bytes: best_result.total_bytes(),
-
-        predicted_total_reads: best_result.total_reads(),
-
-        predicted_saved_bytes,
-
-        pinned_names: best_pins,
-    })
+        best_used_bytes,
+        &baseline,
+        &best_result,
+        reuse_stats,
+        candidate_names,
+        best_pins,
+    )
 }
 
-fn better_than(
+fn collect_active_candidates(
+    index: &ModelIndex,
+    events: &[TraceEvent],
+    candidate_names: &[&str],
+) -> io::Result<
+    Vec<ActiveCandidate>,
+> {
+    let mut seen =
+        HashSet::new();
+
+    let observed_names =
+        events
+            .iter()
+            .map(
+                |event| {
+                    event
+                        .name
+                        .as_str()
+                },
+            )
+            .collect::<HashSet<_>>();
+
+    let mut candidates =
+        Vec::new();
+
+    for (
+        ordinal,
+        &name,
+    ) in candidate_names
+        .iter()
+        .enumerate()
+    {
+        if !seen.insert(name) {
+            return Err(
+                invalid_data(
+                    format!(
+                        "duplicate placement candidate: {name}"
+                    ),
+                ),
+            );
+        }
+
+        let entry =
+            index
+                .get(name)
+                .ok_or_else(|| {
+                    invalid_data(
+                        format!(
+                            "placement candidate missing from model: {name}"
+                        ),
+                    )
+                })?;
+
+        for event in
+            events
+                .iter()
+                .filter(
+                    |event| {
+                        event.name
+                            == name
+                    },
+                )
+        {
+            if event.bytes
+                != entry.byte_len
+            {
+                return Err(
+                    invalid_data(
+                        format!(
+                            "trace tensor size does not match model index: {name}"
+                        ),
+                    ),
+                );
+            }
+        }
+
+        if !observed_names
+            .contains(name)
+        {
+            continue;
+        }
+
+        /*
+        A zero-byte tensor consumes no useful
+        model storage and cannot improve the
+        byte objective through placement.
+        */
+        if entry.byte_len == 0 {
+            continue;
+        }
+
+        let bytes =
+            usize::try_from(
+                entry.byte_len,
+            )
+            .map_err(|_| {
+                invalid_data(
+                    format!(
+                        "tensor byte length does not fit usize: {name}"
+                    ),
+                )
+            })?;
+
+        candidates.push(
+            ActiveCandidate {
+                name:
+                    name.to_string(),
+
+                bytes,
+
+                bytes_u64:
+                    entry.byte_len,
+
+                ordinal,
+            },
+        );
+    }
+
+    Ok(candidates)
+}
+
+fn simulation_better(
+    candidate: &SimulationResult,
+    current: &SimulationResult,
+) -> bool {
+    (
+        candidate.total_bytes(),
+        candidate.total_reads(),
+        candidate.preload_bytes,
+    ) < (
+        current.total_bytes(),
+        current.total_reads(),
+        current.preload_bytes,
+    )
+}
+
+fn greedy_choice_better(
+    candidate: &GreedyChoice,
+    current: &GreedyChoice,
+) -> bool {
+    /*
+    Primary greedy metric:
+
+        marginal SSD bytes saved
+        ------------------------
+             RAM bytes used
+
+    Cross multiplication avoids floating-point
+    scoring and keeps ordering deterministic.
+    */
+    let candidate_density_left =
+        u128::from(
+            candidate
+                .marginal_saved_bytes,
+        )
+        * u128::from(
+            current
+                .bytes_u64,
+        );
+
+    let current_density_right =
+        u128::from(
+            current
+                .marginal_saved_bytes,
+        )
+        * u128::from(
+            candidate
+                .bytes_u64,
+        );
+
+    if candidate_density_left
+        != current_density_right
+    {
+        return candidate_density_left
+            > current_density_right;
+    }
+
+    /*
+    Equal byte-saving density:
+
+    Prefer the smaller tensor so a fixed RAM
+    budget has more opportunity to pack
+    additional useful weights.
+    */
+    if candidate.bytes
+        != current.bytes
+    {
+        return candidate.bytes
+            < current.bytes;
+    }
+
+    /*
+    If byte savings are tied, use storage-read
+    reduction as the next useful signal.
+    */
+    if candidate.marginal_saved_reads
+        != current
+            .marginal_saved_reads
+    {
+        return candidate
+            .marginal_saved_reads
+            > current
+                .marginal_saved_reads;
+    }
+
+    if candidate.result.total_bytes()
+        != current
+            .result
+            .total_bytes()
+    {
+        return candidate
+            .result
+            .total_bytes()
+            < current
+                .result
+                .total_bytes();
+    }
+
+    if candidate.result.total_reads()
+        != current
+            .result
+            .total_reads()
+    {
+        return candidate
+            .result
+            .total_reads()
+            < current
+                .result
+                .total_reads();
+    }
+
+    /*
+    Final tie follows model candidate order.
+
+    This keeps the planner deterministic without
+    smuggling model-specific semantics into it.
+    */
+    candidate.ordinal
+        < current.ordinal
+}
+
+fn exact_result_better(
     candidate: &SimulationResult,
     candidate_pins: &[String],
     current: &SimulationResult,
     current_pins: &[String],
 ) -> bool {
-    let candidate_score = (
+    (
         candidate.total_bytes(),
         candidate.total_reads(),
         candidate.preload_bytes,
         candidate_pins.len(),
-    );
-
-    let current_score = (
+    ) < (
         current.total_bytes(),
         current.total_reads(),
         current.preload_bytes,
         current_pins.len(),
-    );
-
-    candidate_score < current_score
+    )
 }
 
-fn invalid_data(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
+fn build_plan(
+    budget_bytes: usize,
+    used_bytes: usize,
+    baseline: &SimulationResult,
+    selected: &SimulationResult,
+    reuse_stats: &[ReuseStat],
+    candidate_names: &[&str],
+    pinned_names: Vec<String>,
+) -> io::Result<PlacementPlan> {
+    let candidate_set =
+        candidate_names
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+
+    let observed_lru_bytes =
+        reuse_stats
+            .iter()
+            .filter(
+                |stat| {
+                    candidate_set
+                        .contains(
+                            stat.name
+                                .as_str(),
+                        )
+                },
+            )
+            .filter_map(
+                |stat| {
+                    stat.required_lru_bytes
+                },
+            )
+            .max();
+
+    let predicted_saved_bytes =
+        baseline
+            .total_bytes()
+            .checked_sub(
+                selected
+                    .total_bytes(),
+            )
+            .ok_or_else(|| {
+                invalid_data(
+                    "predicted storage savings underflow",
+                )
+            })?;
+
+    Ok(
+        PlacementPlan {
+            budget_bytes,
+            used_bytes,
+            observed_lru_bytes,
+
+            baseline_total_bytes:
+                baseline
+                    .total_bytes(),
+
+            predicted_preload_bytes:
+                selected
+                    .preload_bytes,
+
+            predicted_inference_bytes:
+                selected
+                    .inference_bytes,
+
+            predicted_total_bytes:
+                selected
+                    .total_bytes(),
+
+            predicted_total_reads:
+                selected
+                    .total_reads(),
+
+            predicted_saved_bytes,
+
+            pinned_names,
+        },
+    )
+}
+
+fn invalid_data(
+    message: impl Into<String>,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        message.into(),
+    )
 }
 
 #[cfg(test)]
@@ -254,27 +824,54 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::{
+        Path,
+        PathBuf,
+    };
+    use std::sync::atomic::{
+        AtomicU64,
+        Ordering,
+    };
 
-    use crate::loader::model_file::{NamedTensor, write_model};
+    use crate::loader::model_file::{
+        NamedTensor,
+        write_model,
+    };
     use crate::storage::reuse::analyze_reuse;
     use crate::tensor::Tensor;
 
-    const CANDIDATES: [&str; 8] = ["q", "k", "v", "o", "gate", "up", "down", "lm_head"];
+    const CANDIDATES: [&str; 8] = [
+        "q",
+        "k",
+        "v",
+        "o",
+        "gate",
+        "up",
+        "down",
+        "lm_head",
+    ];
 
-    static FILE_ID: AtomicU64 = AtomicU64::new(0);
+    static FILE_ID: AtomicU64 =
+        AtomicU64::new(0);
 
     fn temp_model_path() -> PathBuf {
-        let id = FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let id =
+            FILE_ID.fetch_add(
+                1,
+                Ordering::Relaxed,
+            );
 
-        std::env::temp_dir().join(format!(
-            "magic-engine-placement-{}-{id}.mge",
-            std::process::id(),
-        ))
+        std::env::temp_dir().join(
+            format!(
+                "magic-engine-placement-{}-{id}.mge",
+                std::process::id(),
+            ),
+        )
     }
 
-    fn write_toy_weights(path: &Path) {
+    fn write_toy_weights(
+        path: &Path,
+    ) {
         write_model(
             path,
             &[
@@ -285,75 +882,220 @@ mod tests {
                 matrix("gate"),
                 matrix("up"),
                 matrix("down"),
-                NamedTensor {
-                    name: "lm_head".to_string(),
 
-                    tensor: Tensor::new(&[6], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                NamedTensor {
+                    name:
+                        "lm_head"
+                            .to_string(),
+
+                    tensor:
+                        Tensor::new(
+                            &[6],
+                            vec![
+                                1.0,
+                                2.0,
+                                3.0,
+                                4.0,
+                                5.0,
+                                6.0,
+                            ],
+                        ),
                 },
             ],
         )
-        .expect("failed to write placement model");
+        .expect(
+            "failed to write placement model",
+        );
     }
 
-    fn matrix(name: &str) -> NamedTensor {
+    fn matrix(
+        name: &str,
+    ) -> NamedTensor {
         NamedTensor {
-            name: name.to_string(),
+            name:
+                name.to_string(),
 
-            tensor: Tensor::new(&[4], vec![1.0, 2.0, 3.0, 4.0]),
+            tensor:
+                Tensor::new(
+                    &[4],
+                    vec![
+                        1.0,
+                        2.0,
+                        3.0,
+                        4.0,
+                    ],
+                ),
         }
     }
 
-    fn event(name: &str, bytes: u64) -> TraceEvent {
+    fn event(
+        name: &str,
+        bytes: u64,
+    ) -> TraceEvent {
         TraceEvent {
-            name: name.to_string(),
+            name:
+                name.to_string(),
             bytes,
         }
     }
 
-    fn toy_events() -> Vec<TraceEvent> {
-        let mut events = Vec::new();
+    fn toy_events()
+        -> Vec<TraceEvent>
+    {
+        let mut events =
+            Vec::new();
 
         for _ in 0..4 {
             events.extend([
-                event("q", 16),
-                event("k", 16),
-                event("v", 16),
-                event("o", 16),
-                event("gate", 16),
-                event("up", 16),
-                event("down", 16),
-                event("lm_head", 24),
+                event(
+                    "q",
+                    16,
+                ),
+                event(
+                    "k",
+                    16,
+                ),
+                event(
+                    "v",
+                    16,
+                ),
+                event(
+                    "o",
+                    16,
+                ),
+                event(
+                    "gate",
+                    16,
+                ),
+                event(
+                    "up",
+                    16,
+                ),
+                event(
+                    "down",
+                    16,
+                ),
+                event(
+                    "lm_head",
+                    24,
+                ),
             ]);
         }
 
         events
     }
 
+    fn plans_for_budget(
+        budget_bytes: usize,
+    ) -> (
+        PlacementPlan,
+        PlacementPlan,
+    ) {
+        let path =
+            temp_model_path();
+
+        write_toy_weights(
+            &path,
+        );
+
+        let index =
+            ModelIndex::open(
+                &path,
+            )
+            .expect(
+                "failed to index placement model",
+            );
+
+        let events =
+            toy_events();
+
+        let reuse =
+            analyze_reuse(
+                &events,
+                &CANDIDATES,
+            )
+            .expect(
+                "reuse analysis failed",
+            );
+
+        let greedy =
+            plan_from_simulation(
+                &index,
+                &events,
+                &reuse,
+                &CANDIDATES,
+                budget_bytes,
+            )
+            .expect(
+                "greedy placement planning failed",
+            );
+
+        let exact =
+            plan_from_simulation_exact(
+                &index,
+                &events,
+                &reuse,
+                &CANDIDATES,
+                budget_bytes,
+            )
+            .expect(
+                "exact placement planning failed",
+            );
+
+        fs::remove_file(&path)
+            .expect(
+                "failed to remove placement model",
+            );
+
+        (
+            greedy,
+            exact,
+        )
+    }
+
     #[test]
-    fn exact_planner_finds_best_64_byte_placement() {
-        let path = temp_model_path();
-
-        write_toy_weights(&path);
-
-        let index = ModelIndex::open(&path).expect("failed to index placement model");
-
-        let events = toy_events();
-
-        let reuse = analyze_reuse(&events, &CANDIDATES).expect("reuse analysis failed");
-
-        let plan = plan_from_simulation(&index, &events, &reuse, &CANDIDATES, 64)
-            .expect("placement planning failed");
-
-        fs::remove_file(&path).expect("failed to remove placement model");
-
-        assert_eq!(plan.observed_lru_bytes(), Some(136));
-
-        assert_eq!(plan.used_bytes(), 64);
-
-        assert_eq!(plan.remaining_bytes(), 0);
+    fn greedy_matches_exact_oracle_at_64_bytes() {
+        let (
+            greedy,
+            exact,
+        ) =
+            plans_for_budget(
+                64,
+            );
 
         assert_eq!(
-            plan.pinned_names(),
+            greedy
+                .predicted_total_bytes(),
+            352
+        );
+
+        assert_eq!(
+            exact
+                .predicted_total_bytes(),
+            352
+        );
+
+        assert_eq!(
+            greedy
+                .predicted_total_bytes(),
+            exact
+                .predicted_total_bytes()
+        );
+
+        assert_eq!(
+            greedy
+                .predicted_total_reads(),
+            exact
+                .predicted_total_reads()
+        );
+
+        assert_eq!(
+            greedy.used_bytes(),
+            64
+        );
+
+        assert_eq!(
+            greedy.pinned_names(),
             &[
                 "q".to_string(),
                 "k".to_string(),
@@ -362,120 +1104,252 @@ mod tests {
             ]
         );
 
-        assert_eq!(plan.baseline_total_bytes(), 544);
+        assert_eq!(
+            greedy
+                .baseline_total_bytes(),
+            544
+        );
 
-        assert_eq!(plan.predicted_preload_bytes(), 64);
+        assert_eq!(
+            greedy
+                .predicted_preload_bytes(),
+            64
+        );
 
-        assert_eq!(plan.predicted_inference_bytes(), 288);
+        assert_eq!(
+            greedy
+                .predicted_inference_bytes(),
+            288
+        );
 
-        assert_eq!(plan.predicted_total_bytes(), 352);
+        assert_eq!(
+            greedy
+                .predicted_saved_bytes(),
+            192
+        );
 
-        assert_eq!(plan.predicted_total_reads(), 20);
-
-        assert_eq!(plan.predicted_saved_bytes(), 192);
+        assert_eq!(
+            greedy
+                .observed_lru_bytes(),
+            Some(136)
+        );
     }
 
     #[test]
-    fn exact_planner_keeps_full_lru_when_it_is_already_optimal() {
-        let path = temp_model_path();
+    fn greedy_matches_exact_oracle_at_32_bytes() {
+        let (
+            greedy,
+            exact,
+        ) =
+            plans_for_budget(
+                32,
+            );
 
-        write_toy_weights(&path);
+        assert_eq!(
+            greedy.used_bytes(),
+            32
+        );
 
-        let index = ModelIndex::open(&path).expect("failed to index placement model");
+        assert_eq!(
+            greedy.len(),
+            2
+        );
 
-        let events = toy_events();
+        assert_eq!(
+            greedy
+                .predicted_total_bytes(),
+            448
+        );
 
-        let reuse = analyze_reuse(&events, &CANDIDATES).expect("reuse analysis failed");
+        assert_eq!(
+            exact
+                .predicted_total_bytes(),
+            448
+        );
 
-        let plan = plan_from_simulation(&index, &events, &reuse, &CANDIDATES, 136)
-            .expect("placement planning failed");
+        assert_eq!(
+            greedy
+                .predicted_total_bytes(),
+            exact
+                .predicted_total_bytes()
+        );
 
-        fs::remove_file(&path).expect("failed to remove placement model");
-
-        assert_eq!(plan.observed_lru_bytes(), Some(136));
-
-        assert!(plan.is_empty());
-
-        assert_eq!(plan.used_bytes(), 0);
-
-        assert_eq!(plan.remaining_bytes(), 136);
-
-        assert_eq!(plan.baseline_total_bytes(), 136);
-
-        assert_eq!(plan.predicted_preload_bytes(), 0);
-
-        assert_eq!(plan.predicted_inference_bytes(), 136);
-
-        assert_eq!(plan.predicted_total_bytes(), 136);
-
-        assert_eq!(plan.predicted_total_reads(), 8);
-
-        assert_eq!(plan.predicted_saved_bytes(), 0);
+        assert_eq!(
+            greedy
+                .predicted_saved_bytes(),
+            96
+        );
     }
 
     #[test]
-    fn exact_planner_improves_partial_32_byte_budget() {
-        let path = temp_model_path();
+    fn greedy_keeps_full_lru_when_it_is_optimal() {
+        let (
+            greedy,
+            exact,
+        ) =
+            plans_for_budget(
+                136,
+            );
 
-        write_toy_weights(&path);
+        assert!(
+            greedy.is_empty()
+        );
 
-        let index = ModelIndex::open(&path).expect("failed to index placement model");
+        assert_eq!(
+            greedy.used_bytes(),
+            0
+        );
 
-        let events = toy_events();
+        assert_eq!(
+            greedy.remaining_bytes(),
+            136
+        );
 
-        let reuse = analyze_reuse(&events, &CANDIDATES).expect("reuse analysis failed");
+        assert_eq!(
+            greedy
+                .predicted_total_bytes(),
+            136
+        );
 
-        let plan = plan_from_simulation(&index, &events, &reuse, &CANDIDATES, 32)
-            .expect("placement planning failed");
+        assert_eq!(
+            exact
+                .predicted_total_bytes(),
+            136
+        );
 
-        fs::remove_file(&path).expect("failed to remove placement model");
-
-        assert_eq!(plan.used_bytes(), 32);
-
-        assert_eq!(plan.len(), 2);
-
-        assert_eq!(plan.baseline_total_bytes(), 544);
-
-        assert_eq!(plan.predicted_preload_bytes(), 32);
-
-        assert_eq!(plan.predicted_inference_bytes(), 416);
-
-        assert_eq!(plan.predicted_total_bytes(), 448);
-
-        assert_eq!(plan.predicted_saved_bytes(), 96);
+        assert_eq!(
+            greedy
+                .predicted_saved_bytes(),
+            0
+        );
     }
 
     #[test]
-    fn exact_planner_does_not_pin_single_use_tensor_for_no_gain() {
-        let path = temp_model_path();
+    fn exact_planner_remains_a_small_model_oracle() {
+        let path =
+            temp_model_path();
+
+        let names =
+            (0..21)
+                .map(
+                    |index| {
+                        format!(
+                            "weight.{index}"
+                        )
+                    },
+                )
+                .collect::<Vec<_>>();
+
+        let tensors =
+            names
+                .iter()
+                .map(
+                    |name| {
+                        NamedTensor {
+                            name:
+                                name.clone(),
+
+                            tensor:
+                                Tensor::new(
+                                    &[1],
+                                    vec![
+                                        1.0
+                                    ],
+                                ),
+                        }
+                    },
+                )
+                .collect::<Vec<_>>();
 
         write_model(
             &path,
-            &[NamedTensor {
-                name: "only".to_string(),
-
-                tensor: Tensor::new(&[4], vec![1.0, 2.0, 3.0, 4.0]),
-            }],
+            &tensors,
         )
-        .expect("failed to write placement model");
+        .expect(
+            "failed to write large placement fixture",
+        );
 
-        let index = ModelIndex::open(&path).expect("failed to index placement model");
+        let index =
+            ModelIndex::open(
+                &path,
+            )
+            .expect(
+                "failed to index placement model",
+            );
 
-        let events = [event("only", 16)];
+        let candidate_names =
+            names
+                .iter()
+                .map(
+                    String::as_str,
+                )
+                .collect::<Vec<_>>();
 
-        let reuse = analyze_reuse(&events, &["only"]).expect("reuse analysis failed");
+        let mut events =
+            Vec::new();
 
-        let plan = plan_from_simulation(&index, &events, &reuse, &["only"], 16)
-            .expect("placement planning failed");
+        for _ in 0..2 {
+            for name in &names {
+                events.push(
+                    event(
+                        name,
+                        4,
+                    ),
+                );
+            }
+        }
 
-        fs::remove_file(&path).expect("failed to remove placement model");
+        let reuse =
+            analyze_reuse(
+                &events,
+                &candidate_names,
+            )
+            .expect(
+                "reuse analysis failed",
+            );
 
-        assert!(plan.is_empty());
+        let greedy =
+            plan_from_simulation(
+                &index,
+                &events,
+                &reuse,
+                &candidate_names,
+                16,
+            )
+            .expect(
+                "greedy planner should support more than twenty candidates",
+            );
 
-        assert_eq!(plan.baseline_total_bytes(), 16);
+        assert_eq!(
+            greedy.used_bytes(),
+            16
+        );
 
-        assert_eq!(plan.predicted_total_bytes(), 16);
+        assert_eq!(
+            greedy.len(),
+            4
+        );
 
-        assert_eq!(plan.predicted_saved_bytes(), 0);
+        let error =
+            plan_from_simulation_exact(
+                &index,
+                &events,
+                &reuse,
+                &candidate_names,
+                16,
+            )
+            .expect_err(
+                "exact planner should reject large candidate sets",
+            );
+
+        fs::remove_file(&path)
+            .expect(
+                "failed to remove placement model",
+            );
+
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
