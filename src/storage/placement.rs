@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::io;
 
 use crate::loader::model_index::ModelIndex;
-use crate::storage::cache_sim::{SimulationResult, simulate_placement};
+use crate::storage::cache_sim::{
+    SimulationResult, SimulationTensor, simulate_placement_with_tensors,
+};
 use crate::storage::reuse::ReuseStat;
 use crate::trace::TraceEvent;
 
@@ -10,6 +12,7 @@ use crate::trace::TraceEvent;
 pub struct PlacementPlan {
     budget_bytes: usize,
     used_bytes: usize,
+
     observed_lru_bytes: Option<u64>,
 
     baseline_total_bytes: u64,
@@ -84,16 +87,26 @@ impl PlacementPlan {
 #[derive(Debug, Clone)]
 struct ActiveCandidate {
     name: String,
-    bytes: usize,
-    bytes_u64: u64,
+
+    /*
+    RAM cost after decoding.
+
+    Greedy packing and placement budget use
+    this value.
+    */
+    resident_bytes: usize,
+    resident_bytes_u64: u64,
+
     ordinal: usize,
 }
 
 #[derive(Debug)]
 struct GreedyChoice {
     name: String,
-    bytes: usize,
-    bytes_u64: u64,
+
+    resident_bytes: usize,
+    resident_bytes_u64: u64,
+
     ordinal: usize,
 
     marginal_saved_bytes: u64,
@@ -102,24 +115,6 @@ struct GreedyChoice {
     result: SimulationResult,
 }
 
-/*
-Public runtime planner.
-
-Unlike the exact oracle below, this performs
-a greedy marginal search.
-
-At every step:
-
-1. try pinning each remaining weight
-2. simulate the resulting cache behavior
-3. measure total SSD improvement
-4. normalize improvement by RAM bytes consumed
-5. select the best candidate
-6. repeat until no placement improves storage cost
-
-This is still not the final large-model planner,
-but it avoids exponential 2^N search.
-*/
 pub fn plan_from_simulation(
     index: &ModelIndex,
     events: &[TraceEvent],
@@ -127,9 +122,10 @@ pub fn plan_from_simulation(
     candidate_names: &[&str],
     budget_bytes: usize,
 ) -> io::Result<PlacementPlan> {
-    let active_candidates = collect_active_candidates(index, events, candidate_names)?;
+    let (active_candidates, simulation_tensors) =
+        collect_active_candidates(index, events, candidate_names)?;
 
-    let baseline = simulate_placement(events, candidate_names, &[], budget_bytes)?;
+    let baseline = simulate_placement_with_tensors(events, &simulation_tensors, &[], budget_bytes)?;
 
     let mut current_result = baseline.clone();
 
@@ -146,8 +142,8 @@ pub fn plan_from_simulation(
             }
 
             let next_used = used_bytes
-                .checked_add(candidate.bytes)
-                .ok_or_else(|| invalid_data("placement byte count overflow"))?;
+                .checked_add(candidate.resident_bytes)
+                .ok_or_else(|| invalid_data("placement resident byte count overflow"))?;
 
             if next_used > budget_bytes {
                 continue;
@@ -157,16 +153,13 @@ pub fn plan_from_simulation(
 
             trial_pins.push(candidate.name.clone());
 
-            let trial_result =
-                simulate_placement(events, candidate_names, &trial_pins, budget_bytes)?;
+            let trial_result = simulate_placement_with_tensors(
+                events,
+                &simulation_tensors,
+                &trial_pins,
+                budget_bytes,
+            )?;
 
-            /*
-            Never pin a tensor merely because RAM
-            remains available.
-
-            The new placement must improve the
-            measured storage objective.
-            */
             if !simulation_better(&trial_result, &current_result) {
                 continue;
             }
@@ -182,9 +175,9 @@ pub fn plan_from_simulation(
             let choice = GreedyChoice {
                 name: candidate.name.clone(),
 
-                bytes: candidate.bytes,
+                resident_bytes: candidate.resident_bytes,
 
-                bytes_u64: candidate.bytes_u64,
+                resident_bytes_u64: candidate.resident_bytes_u64,
 
                 ordinal: candidate.ordinal,
 
@@ -211,8 +204,8 @@ pub fn plan_from_simulation(
         };
 
         used_bytes = used_bytes
-            .checked_add(choice.bytes)
-            .ok_or_else(|| invalid_data("placement byte count overflow"))?;
+            .checked_add(choice.resident_bytes)
+            .ok_or_else(|| invalid_data("placement resident byte count overflow"))?;
 
         pinned_names.push(choice.name);
 
@@ -231,16 +224,13 @@ pub fn plan_from_simulation(
 }
 
 /*
-Exact placement oracle.
+Exact oracle retained for tiny workloads.
 
-This intentionally remains available for
-small tests.
+RAM subset feasibility uses decoded resident
+bytes.
 
-It allows us to verify that the scalable
-heuristic has not wandered away from the
-true optimum on tiny workloads.
-
-Do not use this for real models.
+SSD objective comes from encoded storage
+bytes through the simulator.
 */
 pub fn plan_from_simulation_exact(
     index: &ModelIndex,
@@ -249,7 +239,8 @@ pub fn plan_from_simulation_exact(
     candidate_names: &[&str],
     budget_bytes: usize,
 ) -> io::Result<PlacementPlan> {
-    let active_candidates = collect_active_candidates(index, events, candidate_names)?;
+    let (active_candidates, simulation_tensors) =
+        collect_active_candidates(index, events, candidate_names)?;
 
     if active_candidates.len() > 20 {
         return Err(invalid_data(
@@ -257,7 +248,7 @@ pub fn plan_from_simulation_exact(
         ));
     }
 
-    let baseline = simulate_placement(events, candidate_names, &[], budget_bytes)?;
+    let baseline = simulate_placement_with_tensors(events, &simulation_tensors, &[], budget_bytes)?;
 
     let mut best_result = baseline.clone();
 
@@ -280,8 +271,8 @@ pub fn plan_from_simulation_exact(
             }
 
             let next_used = used_bytes
-                .checked_add(candidate.bytes)
-                .ok_or_else(|| invalid_data("placement byte count overflow"))?;
+                .checked_add(candidate.resident_bytes)
+                .ok_or_else(|| invalid_data("placement resident byte count overflow"))?;
 
             if next_used > budget_bytes {
                 fits_budget = false;
@@ -298,7 +289,12 @@ pub fn plan_from_simulation_exact(
             continue;
         }
 
-        let result = simulate_placement(events, candidate_names, &pinned_names, budget_bytes)?;
+        let result = simulate_placement_with_tensors(
+            events,
+            &simulation_tensors,
+            &pinned_names,
+            budget_bytes,
+        )?;
 
         if exact_result_better(&result, &pinned_names, &best_result, &best_pins) {
             best_result = result;
@@ -324,7 +320,7 @@ fn collect_active_candidates(
     index: &ModelIndex,
     events: &[TraceEvent],
     candidate_names: &[&str],
-) -> io::Result<Vec<ActiveCandidate>> {
+) -> io::Result<(Vec<ActiveCandidate>, Vec<SimulationTensor>)> {
     let mut seen = HashSet::new();
 
     let observed_names = events
@@ -332,7 +328,9 @@ fn collect_active_candidates(
         .map(|event| event.name.as_str())
         .collect::<HashSet<_>>();
 
-    let mut candidates = Vec::new();
+    let mut active_candidates = Vec::new();
+
+    let mut simulation_tensors = Vec::new();
 
     for (ordinal, &name) in candidate_names.iter().enumerate() {
         if !seen.insert(name) {
@@ -345,42 +343,47 @@ fn collect_active_candidates(
             invalid_data(format!("placement candidate missing from model: {name}"))
         })?;
 
-        for event in events.iter().filter(|event| event.name == name) {
-            if event.bytes != entry.byte_len {
-                return Err(invalid_data(format!(
-                    "trace tensor size does not match model index: {name}"
-                )));
-            }
-        }
-
         if !observed_names.contains(name) {
             continue;
         }
 
-        /*
-        A zero-byte tensor consumes no useful
-        model storage and cannot improve the
-        byte objective through placement.
-        */
-        if entry.byte_len == 0 {
-            continue;
+        let resident_bytes = entry.resident_byte_len()?;
+
+        for event in events.iter().filter(|event| event.name == name) {
+            if event.bytes != resident_bytes {
+                return Err(invalid_data(format!(
+                    "trace resident size does not match model tensor for {name}: trace says {}, decoded tensor requires {resident_bytes}",
+                    event.bytes
+                )));
+            }
         }
 
-        let bytes = usize::try_from(entry.byte_len)
-            .map_err(|_| invalid_data(format!("tensor byte length does not fit usize: {name}")))?;
+        let resident_bytes_usize = usize::try_from(resident_bytes).map_err(|_| {
+            invalid_data(format!(
+                "resident tensor byte length does not fit usize: {name}"
+            ))
+        })?;
 
-        candidates.push(ActiveCandidate {
+        active_candidates.push(ActiveCandidate {
             name: name.to_string(),
 
-            bytes,
+            resident_bytes: resident_bytes_usize,
 
-            bytes_u64: entry.byte_len,
+            resident_bytes_u64: resident_bytes,
 
             ordinal,
         });
+
+        simulation_tensors.push(SimulationTensor {
+            name: name.to_string(),
+
+            storage_bytes: entry.storage_byte_len(),
+
+            resident_bytes,
+        });
     }
 
-    Ok(candidates)
+    Ok((active_candidates, simulation_tensors))
 }
 
 fn simulation_better(candidate: &SimulationResult, current: &SimulationResult) -> bool {
@@ -397,40 +400,30 @@ fn simulation_better(candidate: &SimulationResult, current: &SimulationResult) -
 
 fn greedy_choice_better(candidate: &GreedyChoice, current: &GreedyChoice) -> bool {
     /*
-    Primary greedy metric:
+    SSD savings per decoded RAM byte.
 
-        marginal SSD bytes saved
-        ------------------------
-             RAM bytes used
+    Q8 example:
 
-    Cross multiplication avoids floating-point
-    scoring and keeps ordering deterministic.
+    save 24 SSD bytes
+    using 16 RAM bytes
+
+    NOT using its 8-byte encoded size as
+    the RAM denominator.
     */
     let candidate_density_left =
-        u128::from(candidate.marginal_saved_bytes) * u128::from(current.bytes_u64);
+        u128::from(candidate.marginal_saved_bytes) * u128::from(current.resident_bytes_u64);
 
     let current_density_right =
-        u128::from(current.marginal_saved_bytes) * u128::from(candidate.bytes_u64);
+        u128::from(current.marginal_saved_bytes) * u128::from(candidate.resident_bytes_u64);
 
     if candidate_density_left != current_density_right {
         return candidate_density_left > current_density_right;
     }
 
-    /*
-    Equal byte-saving density:
-
-    Prefer the smaller tensor so a fixed RAM
-    budget has more opportunity to pack
-    additional useful weights.
-    */
-    if candidate.bytes != current.bytes {
-        return candidate.bytes < current.bytes;
+    if candidate.resident_bytes != current.resident_bytes {
+        return candidate.resident_bytes < current.resident_bytes;
     }
 
-    /*
-    If byte savings are tied, use storage-read
-    reduction as the next useful signal.
-    */
     if candidate.marginal_saved_reads != current.marginal_saved_reads {
         return candidate.marginal_saved_reads > current.marginal_saved_reads;
     }
@@ -443,12 +436,6 @@ fn greedy_choice_better(candidate: &GreedyChoice, current: &GreedyChoice) -> boo
         return candidate.result.total_reads() < current.result.total_reads();
     }
 
-    /*
-    Final tie follows model candidate order.
-
-    This keeps the planner deterministic without
-    smuggling model-specific semantics into it.
-    */
     candidate.ordinal < current.ordinal
 }
 
@@ -482,6 +469,13 @@ fn build_plan(
 ) -> io::Result<PlacementPlan> {
     let candidate_set = candidate_names.iter().copied().collect::<HashSet<_>>();
 
+    /*
+    Reuse analysis is based on logical trace
+    bytes, which are decoded resident bytes.
+
+    Therefore observed_lru_bytes remains a RAM
+    working-set measurement.
+    */
     let observed_lru_bytes = reuse_stats
         .iter()
         .filter(|stat| candidate_set.contains(stat.name.as_str()))
@@ -496,6 +490,7 @@ fn build_plan(
     Ok(PlacementPlan {
         budget_bytes,
         used_bytes,
+
         observed_lru_bytes,
 
         baseline_total_bytes: baseline.total_bytes(),
@@ -526,7 +521,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::loader::model_file::{NamedTensor, write_model};
+    use crate::loader::model_file::{
+        ModelMetadata, NamedTensor, write_model, write_model_v3_quantized_with_metadata,
+    };
     use crate::storage::reuse::analyze_reuse;
     use crate::tensor::Tensor;
 
@@ -575,6 +572,7 @@ mod tests {
     fn event(name: &str, bytes: u64) -> TraceEvent {
         TraceEvent {
             name: name.to_string(),
+
             bytes,
         }
     }
@@ -696,6 +694,79 @@ mod tests {
         assert_eq!(exact.predicted_total_bytes(), 136);
 
         assert_eq!(greedy.predicted_saved_bytes(), 0);
+    }
+
+    #[test]
+    fn q8_planner_uses_encoded_ssd_bytes_and_decoded_ram_bytes() {
+        let path = temp_model_path();
+
+        let tensors = [NamedTensor {
+            name: "q8.weight".to_string(),
+
+            tensor: Tensor::new(&[4], vec![1.0, 0.0, 0.0, 1.0]),
+        }];
+
+        write_model_v3_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 1,
+                hidden_size: 2,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            &tensors,
+            &["q8.weight"],
+        )
+        .expect("failed to write q8 placement model");
+
+        let index = ModelIndex::open(&path).expect("failed to index q8 placement model");
+
+        let entry = index.get("q8.weight").expect("missing q8 weight");
+
+        assert_eq!(entry.storage_byte_len(), 8);
+
+        assert_eq!(
+            entry
+                .resident_byte_len()
+                .expect("failed to calculate q8 resident bytes",),
+            16
+        );
+
+        let events = [
+            event("q8.weight", 16),
+            event("q8.weight", 16),
+            event("q8.weight", 16),
+            event("q8.weight", 16),
+        ];
+
+        let candidates = ["q8.weight"];
+
+        let reuse = analyze_reuse(&events, &candidates).expect("reuse analysis failed");
+
+        /*
+        8 B budget:
+
+        encoded weight is 8 B on disk,
+        but decoded weight is 16 B in RAM.
+
+        Therefore it must NOT fit in cache
+        or pinned placement.
+        */
+        let plan = plan_from_simulation(&index, &events, &reuse, &candidates, 8)
+            .expect("q8 planning failed");
+
+        fs::remove_file(&path).expect("failed to remove q8 placement model");
+
+        assert!(plan.is_empty());
+
+        assert_eq!(plan.used_bytes(), 0);
+
+        /*
+        Four SSD reads * 8 encoded bytes.
+        */
+        assert_eq!(plan.baseline_total_bytes(), 32);
+
+        assert_eq!(plan.predicted_total_bytes(), 32);
     }
 
     #[test]
