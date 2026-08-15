@@ -31,7 +31,9 @@ impl PlacementMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Lru => "lru",
+
             Self::PinnedAttention => "pinned-attention",
+
             Self::Auto => "auto",
         }
     }
@@ -83,14 +85,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("calibration pass");
             println!("================");
 
-            /*
-            Calibration deliberately uses
-            zero RAM cache.
-
-            Every disk-backed weight access
-            reaches storage, giving us the
-            full logical access sequence.
-            */
             let calibration_model =
                 load_toy_language_model_with_placement(&model_path, 0, ToyPlacementPolicy::Lru)?;
 
@@ -111,8 +105,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             let calibration_bytes = storage::io_trace::total_bytes();
 
-            let accesses = trace::snapshot();
-
             let events = trace::events();
 
             println!();
@@ -123,7 +115,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             println!("calibration disk bytes read: {calibration_bytes}");
 
-            let plan = build_toy_placement_plan(&model_path, &accesses, &events, ram_cache_bytes)?;
+            let plan = build_toy_placement_plan(&model_path, &events, ram_cache_bytes)?;
 
             println!();
             println!("automatic placement plan");
@@ -147,7 +139,32 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             println!("placement pinned tensors: {}", plan.len());
 
-            println!("estimated saved bytes: {}", plan.estimated_saved_bytes());
+            println!("baseline total disk bytes: {}", plan.baseline_total_bytes());
+
+            println!(
+                "predicted preload disk bytes: {}",
+                plan.predicted_preload_bytes()
+            );
+
+            println!(
+                "predicted inference disk bytes: {}",
+                plan.predicted_inference_bytes()
+            );
+
+            println!(
+                "predicted total disk bytes: {}",
+                plan.predicted_total_bytes()
+            );
+
+            println!(
+                "predicted total disk reads: {}",
+                plan.predicted_total_reads()
+            );
+
+            println!(
+                "predicted saved disk bytes: {}",
+                plan.predicted_saved_bytes()
+            );
 
             for name in plan.pinned_names() {
                 println!("pin: {name}");
@@ -162,8 +179,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!();
 
     /*
-    Calibration statistics must never leak
-    into the final inference measurement.
+    Calibration and model-loading I/O must not
+    leak into final inference measurements.
     */
     trace::init();
     storage::io_trace::init();
@@ -207,9 +224,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cache bypasses: {}", storage::cache_trace::bypass_count());
 
     trace::print_summary();
-
     storage::io_trace::print_summary();
-
     storage::cache_trace::print_summary();
 
     Ok(())

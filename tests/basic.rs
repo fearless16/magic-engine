@@ -57,7 +57,7 @@ fn pinned_placement_beats_lru_thrashing() {
 }
 
 #[test]
-fn automatic_placement_calibrates_then_reduces_disk_traffic() {
+fn automatic_placement_uses_simulated_total_storage_cost() {
     let exe = env!("CARGO_BIN_EXE_magic-engine");
 
     let output = Command::new(exe)
@@ -72,15 +72,11 @@ fn automatic_placement_calibrates_then_reduces_disk_traffic() {
 
     assert!(stdout.contains("placement policy: auto"));
 
-    assert!(
-        stdout.contains("calibration disk reads: 32"),
-        "unexpected calibration reads:\n{stdout}"
-    );
+    assert!(stdout.contains("calibration disk reads: 32"));
 
-    assert!(
-        stdout.contains("calibration disk bytes read: 544"),
-        "unexpected calibration bytes:\n{stdout}"
-    );
+    assert!(stdout.contains("calibration disk bytes read: 544"));
+
+    assert!(stdout.contains("observed lru bytes required: 136"));
 
     assert!(stdout.contains("placement budget: 64 bytes"));
 
@@ -88,10 +84,25 @@ fn automatic_placement_calibrates_then_reduces_disk_traffic() {
 
     assert!(stdout.contains("placement pinned tensors: 4"));
 
-    assert!(stdout.contains("estimated saved bytes: 256"));
+    assert!(stdout.contains("baseline total disk bytes: 544"));
+
+    assert!(stdout.contains("predicted preload disk bytes: 64"));
+
+    assert!(stdout.contains("predicted inference disk bytes: 288"));
+
+    assert!(stdout.contains("predicted total disk bytes: 352"));
+
+    assert!(stdout.contains("predicted total disk reads: 20"));
+
+    assert!(stdout.contains("predicted saved disk bytes: 192"));
 
     assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
 
+    /*
+    Runtime I/O counters are intentionally
+    inference-only. The simulator separately
+    accounts for the 64-byte preload.
+    */
     assert!(
         stdout.contains("disk reads: 16"),
         "unexpected final disk reads:\n{stdout}"

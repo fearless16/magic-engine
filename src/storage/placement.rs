@@ -2,29 +2,28 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 
 use crate::loader::model_index::ModelIndex;
+use crate::storage::cache_sim::{SimulationResult, simulate_placement};
 use crate::storage::reuse::ReuseStat;
-use crate::trace::TensorAccess;
+use crate::trace::TraceEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementPlan {
     budget_bytes: usize,
     used_bytes: usize,
-    estimated_saved_bytes: u64,
     observed_lru_bytes: Option<u64>,
+
+    baseline_total_bytes: u64,
+
+    predicted_preload_bytes: u64,
+    predicted_inference_bytes: u64,
+    predicted_total_bytes: u64,
+    predicted_total_reads: u64,
+    predicted_saved_bytes: u64,
+
     pinned_names: Vec<String>,
 }
 
 impl PlacementPlan {
-    pub fn empty(budget_bytes: usize) -> Self {
-        Self {
-            budget_bytes,
-            used_bytes: 0,
-            estimated_saved_bytes: 0,
-            observed_lru_bytes: None,
-            pinned_names: Vec::new(),
-        }
-    }
-
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
     }
@@ -37,12 +36,32 @@ impl PlacementPlan {
         self.budget_bytes - self.used_bytes
     }
 
-    pub fn estimated_saved_bytes(&self) -> u64 {
-        self.estimated_saved_bytes
-    }
-
     pub fn observed_lru_bytes(&self) -> Option<u64> {
         self.observed_lru_bytes
+    }
+
+    pub fn baseline_total_bytes(&self) -> u64 {
+        self.baseline_total_bytes
+    }
+
+    pub fn predicted_preload_bytes(&self) -> u64 {
+        self.predicted_preload_bytes
+    }
+
+    pub fn predicted_inference_bytes(&self) -> u64 {
+        self.predicted_inference_bytes
+    }
+
+    pub fn predicted_total_bytes(&self) -> u64 {
+        self.predicted_total_bytes
+    }
+
+    pub fn predicted_total_reads(&self) -> u64 {
+        self.predicted_total_reads
+    }
+
+    pub fn predicted_saved_bytes(&self) -> u64 {
+        self.predicted_saved_bytes
     }
 
     pub fn pinned_names(&self) -> &[String] {
@@ -62,41 +81,27 @@ impl PlacementPlan {
     }
 }
 
-#[derive(Debug)]
-struct Candidate {
-    name: String,
-    bytes: usize,
-    calls: u64,
-    required_lru_bytes: u64,
-    estimated_saved_bytes: u64,
-}
-
-pub fn plan_from_profile(
+pub fn plan_from_simulation(
     index: &ModelIndex,
-    accesses: &[TensorAccess],
+    events: &[TraceEvent],
     reuse_stats: &[ReuseStat],
     candidate_names: &[&str],
     budget_bytes: usize,
 ) -> io::Result<PlacementPlan> {
-    let calls_by_name = accesses
-        .iter()
-        .map(|access| (access.name.as_str(), access.calls))
-        .collect::<HashMap<_, _>>();
-
-    let reuse_by_name = reuse_stats
-        .iter()
-        .map(|stat| (stat.name.as_str(), stat))
-        .collect::<HashMap<_, _>>();
-
-    let budget_u64 =
-        u64::try_from(budget_bytes).map_err(|_| invalid_data("ram budget does not fit u64"))?;
-
     let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
+    let mut sizes = HashMap::new();
+    let mut active_candidates = Vec::new();
+
+    let observed_names = events
+        .iter()
+        .map(|event| event.name.as_str())
+        .collect::<HashSet<_>>();
 
     for &name in candidate_names {
         if !seen.insert(name) {
-            continue;
+            return Err(invalid_data(format!(
+                "duplicate placement candidate: {name}"
+            )));
         }
 
         let entry = index.get(name).ok_or_else(|| {
@@ -106,108 +111,138 @@ pub fn plan_from_profile(
         let bytes = usize::try_from(entry.byte_len)
             .map_err(|_| invalid_data(format!("tensor byte length does not fit usize: {name}")))?;
 
-        let calls = calls_by_name.get(name).copied().unwrap_or(0);
-
-        if calls == 0 {
-            continue;
+        for event in events.iter().filter(|event| event.name == name) {
+            if event.bytes != entry.byte_len {
+                return Err(invalid_data(format!(
+                    "trace tensor size does not match model index: {name}"
+                )));
+            }
         }
 
-        let Some(reuse_stat) = reuse_by_name.get(name).copied() else {
-            continue;
-        };
+        sizes.insert(name.to_string(), bytes);
 
-        if reuse_stat.tensor_bytes != entry.byte_len {
-            return Err(invalid_data(format!("reuse tensor size mismatch: {name}")));
+        if observed_names.contains(name) {
+            active_candidates.push(name.to_string());
         }
-
-        if reuse_stat.accesses != calls {
-            return Err(invalid_data(format!("reuse access count mismatch: {name}")));
-        }
-
-        /*
-        A weight touched only once has no reuse.
-        Pinning it cannot save a later disk read.
-        */
-        if reuse_stat.reuses == 0 {
-            continue;
-        }
-
-        let Some(required_lru_bytes) = reuse_stat.required_lru_bytes else {
-            continue;
-        };
-
-        let estimated_saved_bytes = calls
-            .checked_mul(entry.byte_len)
-            .ok_or_else(|| invalid_data(format!("placement savings overflow: {name}")))?;
-
-        candidates.push(Candidate {
-            name: name.to_string(),
-            bytes,
-            calls,
-            required_lru_bytes,
-            estimated_saved_bytes,
-        });
     }
 
-    let observed_lru_bytes = candidates
+    /*
+    This is intentionally an exact V0 planner.
+
+    Exhaustive subset search is excellent for
+    the current tiny model because it gives us a
+    ground-truth placement result.
+
+    It is not intended for thousands of tensors.
+    */
+    if active_candidates.len() > 20 {
+        return Err(invalid_data(
+            "exact placement planner supports at most 20 active candidates",
+        ));
+    }
+
+    let baseline = simulate_placement(events, candidate_names, &[], budget_bytes)?;
+
+    let mut best_result = baseline.clone();
+    let mut best_pins = Vec::new();
+    let mut best_used_bytes = 0;
+
+    let subset_count = 1_usize << active_candidates.len();
+
+    for mask in 1..subset_count {
+        let mut pinned_names = Vec::new();
+        let mut used_bytes = 0_usize;
+        let mut fits_budget = true;
+
+        for (index, name) in active_candidates.iter().enumerate() {
+            if mask & (1_usize << index) == 0 {
+                continue;
+            }
+
+            let bytes = sizes
+                .get(name)
+                .copied()
+                .expect("active candidate size missing");
+
+            let Some(next_used) = used_bytes.checked_add(bytes) else {
+                return Err(invalid_data("placement byte count overflow"));
+            };
+
+            if next_used > budget_bytes {
+                fits_budget = false;
+                break;
+            }
+
+            used_bytes = next_used;
+            pinned_names.push(name.clone());
+        }
+
+        if !fits_budget {
+            continue;
+        }
+
+        let result = simulate_placement(events, candidate_names, &pinned_names, budget_bytes)?;
+
+        if better_than(&result, &pinned_names, &best_result, &best_pins) {
+            best_result = result;
+            best_pins = pinned_names;
+            best_used_bytes = used_bytes;
+        }
+    }
+
+    let observed_lru_bytes = reuse_stats
         .iter()
-        .map(|candidate| candidate.required_lru_bytes)
+        .filter(|stat| seen.contains(stat.name.as_str()))
+        .filter_map(|stat| stat.required_lru_bytes)
         .max();
 
-    let mut plan = PlacementPlan::empty(budget_bytes);
+    let predicted_saved_bytes = baseline
+        .total_bytes()
+        .checked_sub(best_result.total_bytes())
+        .ok_or_else(|| invalid_data("predicted storage savings underflow"))?;
 
-    plan.observed_lru_bytes = observed_lru_bytes;
+    Ok(PlacementPlan {
+        budget_bytes,
+        used_bytes: best_used_bytes,
+        observed_lru_bytes,
 
-    /*
-    If the measured reuse working set already fits in
-    the supplied RAM budget, normal LRU is sufficient.
+        baseline_total_bytes: baseline.total_bytes(),
 
-    Do not consume the budget with pinned tensors.
-    Leave all of it available to the normal cache.
-    */
-    if observed_lru_bytes.is_some_and(|required| required <= budget_u64) {
-        return Ok(plan);
-    }
+        predicted_preload_bytes: best_result.preload_bytes,
 
-    /*
-    The measured working set does not fit in LRU.
+        predicted_inference_bytes: best_result.inference_bytes,
 
-    V1 deliberate-placement ranking:
+        predicted_total_bytes: best_result.total_bytes(),
 
-    1. more calls first
-    2. larger LRU requirement first
-    3. smaller tensor first
-    4. deterministic name order
-    */
-    candidates.sort_by(|a, b| {
-        b.calls
-            .cmp(&a.calls)
-            .then_with(|| b.required_lru_bytes.cmp(&a.required_lru_bytes))
-            .then_with(|| a.bytes.cmp(&b.bytes))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+        predicted_total_reads: best_result.total_reads(),
 
-    for candidate in candidates {
-        let next_used = plan
-            .used_bytes
-            .checked_add(candidate.bytes)
-            .ok_or_else(|| invalid_data("placement byte count overflow"))?;
+        predicted_saved_bytes,
 
-        if next_used > budget_bytes {
-            continue;
-        }
+        pinned_names: best_pins,
+    })
+}
 
-        plan.used_bytes = next_used;
+fn better_than(
+    candidate: &SimulationResult,
+    candidate_pins: &[String],
+    current: &SimulationResult,
+    current_pins: &[String],
+) -> bool {
+    let candidate_score = (
+        candidate.total_bytes(),
+        candidate.total_reads(),
+        candidate.preload_bytes,
+        candidate_pins.len(),
+    );
 
-        plan.estimated_saved_bytes = plan
-            .estimated_saved_bytes
-            .checked_add(candidate.estimated_saved_bytes)
-            .ok_or_else(|| invalid_data("placement savings total overflow"))?;
+    let current_score = (
+        current.total_bytes(),
+        current.total_reads(),
+        current.preload_bytes,
+        current_pins.len(),
+    );
 
-        plan.pinned_names.push(candidate.name);
-    }
-
-    Ok(plan)
+    candidate_score < current_score
 }
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
@@ -223,7 +258,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::loader::model_file::{NamedTensor, write_model};
+    use crate::storage::reuse::analyze_reuse;
     use crate::tensor::Tensor;
+
+    const CANDIDATES: [&str; 8] = ["q", "k", "v", "o", "gate", "up", "down", "lm_head"];
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -236,184 +274,208 @@ mod tests {
         ))
     }
 
-    fn access(name: &str, calls: u64, bytes: u64) -> TensorAccess {
-        TensorAccess {
-            name: name.to_string(),
-            calls,
-            bytes_per_call: bytes,
-            total_bytes: calls * bytes,
-        }
-    }
-
-    fn reuse(
-        name: &str,
-        accesses: u64,
-        reuses: u64,
-        bytes: u64,
-        required_lru_bytes: Option<u64>,
-    ) -> ReuseStat {
-        ReuseStat {
-            name: name.to_string(),
-            accesses,
-            reuses,
-            tensor_bytes: bytes,
-
-            min_reuse_distance_bytes: required_lru_bytes.map(|required| required - bytes),
-
-            max_reuse_distance_bytes: required_lru_bytes.map(|required| required - bytes),
-
-            required_lru_bytes,
-        }
-    }
-
-    fn write_three_weights(path: &Path) {
+    fn write_toy_weights(path: &Path) {
         write_model(
             path,
             &[
+                matrix("q"),
+                matrix("k"),
+                matrix("v"),
+                matrix("o"),
+                matrix("gate"),
+                matrix("up"),
+                matrix("down"),
                 NamedTensor {
-                    name: "a.weight".to_string(),
-                    tensor: Tensor::new(&[2], vec![1.0, 2.0]),
-                },
-                NamedTensor {
-                    name: "b.weight".to_string(),
-                    tensor: Tensor::new(&[2], vec![3.0, 4.0]),
-                },
-                NamedTensor {
-                    name: "c.weight".to_string(),
-                    tensor: Tensor::new(&[2], vec![5.0, 6.0]),
+                    name: "lm_head".to_string(),
+
+                    tensor: Tensor::new(&[6], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
                 },
             ],
         )
         .expect("failed to write placement model");
     }
 
+    fn matrix(name: &str) -> NamedTensor {
+        NamedTensor {
+            name: name.to_string(),
+
+            tensor: Tensor::new(&[4], vec![1.0, 2.0, 3.0, 4.0]),
+        }
+    }
+
+    fn event(name: &str, bytes: u64) -> TraceEvent {
+        TraceEvent {
+            name: name.to_string(),
+            bytes,
+        }
+    }
+
+    fn toy_events() -> Vec<TraceEvent> {
+        let mut events = Vec::new();
+
+        for _ in 0..4 {
+            events.extend([
+                event("q", 16),
+                event("k", 16),
+                event("v", 16),
+                event("o", 16),
+                event("gate", 16),
+                event("up", 16),
+                event("down", 16),
+                event("lm_head", 24),
+            ]);
+        }
+
+        events
+    }
+
     #[test]
-    fn planner_pins_when_observed_lru_working_set_exceeds_budget() {
+    fn exact_planner_finds_best_64_byte_placement() {
         let path = temp_model_path();
 
-        write_three_weights(&path);
+        write_toy_weights(&path);
 
         let index = ModelIndex::open(&path).expect("failed to index placement model");
 
-        let accesses = [
-            access("a.weight", 4, 8),
-            access("b.weight", 4, 8),
-            access("c.weight", 4, 8),
-        ];
+        let events = toy_events();
 
-        let reuse_stats = [
-            reuse("a.weight", 4, 3, 8, Some(24)),
-            reuse("b.weight", 4, 3, 8, Some(24)),
-            reuse("c.weight", 4, 3, 8, Some(24)),
-        ];
+        let reuse = analyze_reuse(&events, &CANDIDATES).expect("reuse analysis failed");
 
-        let plan = plan_from_profile(
-            &index,
-            &accesses,
-            &reuse_stats,
-            &["a.weight", "b.weight", "c.weight"],
-            16,
-        )
-        .expect("failed to build placement plan");
+        let plan = plan_from_simulation(&index, &events, &reuse, &CANDIDATES, 64)
+            .expect("placement planning failed");
 
         fs::remove_file(&path).expect("failed to remove placement model");
 
-        assert_eq!(plan.observed_lru_bytes(), Some(24));
-        assert_eq!(plan.used_bytes(), 16);
+        assert_eq!(plan.observed_lru_bytes(), Some(136));
+
+        assert_eq!(plan.used_bytes(), 64);
+
+        assert_eq!(plan.remaining_bytes(), 0);
 
         assert_eq!(
             plan.pinned_names(),
-            &["a.weight".to_string(), "b.weight".to_string()]
+            &[
+                "q".to_string(),
+                "k".to_string(),
+                "v".to_string(),
+                "o".to_string(),
+            ]
         );
 
-        assert_eq!(plan.estimated_saved_bytes(), 64);
+        assert_eq!(plan.baseline_total_bytes(), 544);
+
+        assert_eq!(plan.predicted_preload_bytes(), 64);
+
+        assert_eq!(plan.predicted_inference_bytes(), 288);
+
+        assert_eq!(plan.predicted_total_bytes(), 352);
+
+        assert_eq!(plan.predicted_total_reads(), 20);
+
+        assert_eq!(plan.predicted_saved_bytes(), 192);
     }
 
     #[test]
-    fn planner_keeps_lru_when_observed_working_set_fits() {
+    fn exact_planner_keeps_full_lru_when_it_is_already_optimal() {
         let path = temp_model_path();
 
-        write_three_weights(&path);
+        write_toy_weights(&path);
 
         let index = ModelIndex::open(&path).expect("failed to index placement model");
 
-        let accesses = [
-            access("a.weight", 2, 8),
-            access("b.weight", 2, 8),
-            access("c.weight", 2, 8),
-        ];
+        let events = toy_events();
 
-        let reuse_stats = [
-            reuse("a.weight", 2, 1, 8, Some(24)),
-            reuse("b.weight", 2, 1, 8, Some(24)),
-            reuse("c.weight", 2, 1, 8, Some(24)),
-        ];
+        let reuse = analyze_reuse(&events, &CANDIDATES).expect("reuse analysis failed");
 
-        let plan = plan_from_profile(
-            &index,
-            &accesses,
-            &reuse_stats,
-            &["a.weight", "b.weight", "c.weight"],
-            24,
-        )
-        .expect("failed to build placement plan");
+        let plan = plan_from_simulation(&index, &events, &reuse, &CANDIDATES, 136)
+            .expect("placement planning failed");
 
         fs::remove_file(&path).expect("failed to remove placement model");
 
-        assert_eq!(plan.observed_lru_bytes(), Some(24));
+        assert_eq!(plan.observed_lru_bytes(), Some(136));
+
         assert!(plan.is_empty());
+
         assert_eq!(plan.used_bytes(), 0);
-        assert_eq!(plan.remaining_bytes(), 24);
+
+        assert_eq!(plan.remaining_bytes(), 136);
+
+        assert_eq!(plan.baseline_total_bytes(), 136);
+
+        assert_eq!(plan.predicted_preload_bytes(), 0);
+
+        assert_eq!(plan.predicted_inference_bytes(), 136);
+
+        assert_eq!(plan.predicted_total_bytes(), 136);
+
+        assert_eq!(plan.predicted_total_reads(), 8);
+
+        assert_eq!(plan.predicted_saved_bytes(), 0);
     }
 
     #[test]
-    fn planner_prefers_hotter_weight_when_pinning() {
+    fn exact_planner_improves_partial_32_byte_budget() {
         let path = temp_model_path();
 
-        write_three_weights(&path);
+        write_toy_weights(&path);
 
         let index = ModelIndex::open(&path).expect("failed to index placement model");
 
-        let accesses = [access("a.weight", 10, 8), access("b.weight", 4, 8)];
+        let events = toy_events();
 
-        let reuse_stats = [
-            reuse("a.weight", 10, 9, 8, Some(16)),
-            reuse("b.weight", 4, 3, 8, Some(16)),
-        ];
+        let reuse = analyze_reuse(&events, &CANDIDATES).expect("reuse analysis failed");
 
-        let plan = plan_from_profile(
-            &index,
-            &accesses,
-            &reuse_stats,
-            &["a.weight", "b.weight"],
-            8,
-        )
-        .expect("failed to build placement plan");
+        let plan = plan_from_simulation(&index, &events, &reuse, &CANDIDATES, 32)
+            .expect("placement planning failed");
 
         fs::remove_file(&path).expect("failed to remove placement model");
 
-        assert_eq!(plan.pinned_names(), &["a.weight".to_string()]);
-        assert_eq!(plan.estimated_saved_bytes(), 80);
+        assert_eq!(plan.used_bytes(), 32);
+
+        assert_eq!(plan.len(), 2);
+
+        assert_eq!(plan.baseline_total_bytes(), 544);
+
+        assert_eq!(plan.predicted_preload_bytes(), 32);
+
+        assert_eq!(plan.predicted_inference_bytes(), 416);
+
+        assert_eq!(plan.predicted_total_bytes(), 448);
+
+        assert_eq!(plan.predicted_saved_bytes(), 96);
     }
 
     #[test]
-    fn planner_does_not_pin_single_use_weight() {
+    fn exact_planner_does_not_pin_single_use_tensor_for_no_gain() {
         let path = temp_model_path();
 
-        write_three_weights(&path);
+        write_model(
+            &path,
+            &[NamedTensor {
+                name: "only".to_string(),
+
+                tensor: Tensor::new(&[4], vec![1.0, 2.0, 3.0, 4.0]),
+            }],
+        )
+        .expect("failed to write placement model");
 
         let index = ModelIndex::open(&path).expect("failed to index placement model");
 
-        let accesses = [access("a.weight", 1, 8)];
+        let events = [event("only", 16)];
 
-        let reuse_stats = [reuse("a.weight", 1, 0, 8, None)];
+        let reuse = analyze_reuse(&events, &["only"]).expect("reuse analysis failed");
 
-        let plan = plan_from_profile(&index, &accesses, &reuse_stats, &["a.weight"], 8)
-            .expect("failed to build placement plan");
+        let plan = plan_from_simulation(&index, &events, &reuse, &["only"], 16)
+            .expect("placement planning failed");
 
         fs::remove_file(&path).expect("failed to remove placement model");
 
         assert!(plan.is_empty());
-        assert_eq!(plan.observed_lru_bytes(), None);
+
+        assert_eq!(plan.baseline_total_bytes(), 16);
+
+        assert_eq!(plan.predicted_total_bytes(), 16);
+
+        assert_eq!(plan.predicted_saved_bytes(), 0);
     }
 }
