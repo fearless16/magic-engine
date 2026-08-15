@@ -3,15 +3,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::loader::model_file::{
-    ModelMetadata, TensorIndexEntry, read_indexed_tensor, scan_model_with_metadata,
+    AttentionMetadata, ModelMetadata, TensorIndexEntry, read_indexed_tensor,
+    scan_model_with_metadata,
 };
 use crate::tensor::Tensor;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ModelIndex {
     path: PathBuf,
     version: u32,
+
     metadata: Option<ModelMetadata>,
+
+    attention_metadata: Option<AttentionMetadata>,
+
     entries: HashMap<String, TensorIndexEntry>,
 }
 
@@ -25,7 +30,10 @@ impl ModelIndex {
             let name = entry.name.clone();
 
             if entries.insert(name.clone(), entry).is_some() {
-                return Err(invalid_data(format!("duplicate tensor name: {name}")));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate tensor name: {name}"),
+                ));
             }
         }
 
@@ -35,6 +43,8 @@ impl ModelIndex {
             version: scanned.version,
 
             metadata: scanned.metadata,
+
+            attention_metadata: scanned.attention_metadata,
 
             entries,
         })
@@ -46,6 +56,10 @@ impl ModelIndex {
 
     pub fn metadata(&self) -> Option<ModelMetadata> {
         self.metadata
+    }
+
+    pub fn attention_metadata(&self) -> Option<AttentionMetadata> {
+        self.attention_metadata
     }
 
     pub fn len(&self) -> usize {
@@ -69,10 +83,6 @@ impl ModelIndex {
     }
 }
 
-fn invalid_data(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,7 +90,9 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::loader::model_file::{NamedTensor, write_model, write_model_with_metadata};
+    use crate::loader::model_file::{
+        NamedTensor, write_model, write_model_v4_quantized_with_metadata,
+    };
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -102,54 +114,67 @@ mod tests {
             &[NamedTensor {
                 name: "test.weight".to_string(),
 
-                tensor: Tensor::new(&[2], vec![1.0, 2.0]),
+                tensor: Tensor::new(&[2], vec![3.0, 4.0]),
             }],
         )
         .expect("failed to write model");
 
-        let index = ModelIndex::open(&path).expect("failed to open index");
+        let index = ModelIndex::open(&path).expect("failed to open model index");
+
+        assert_eq!(index.version(), 1);
 
         assert_eq!(index.len(), 1);
 
         assert!(!index.is_empty());
 
-        assert_eq!(index.metadata(), None);
+        let entry = index.get("test.weight").expect("missing tensor entry");
+
+        assert_eq!(entry.shape, vec![2,]);
 
         let tensor = index.load("test.weight").expect("failed to load tensor");
 
         fs::remove_file(&path).expect("failed to remove model");
 
-        assert_eq!(tensor.data, vec![1.0, 2.0,]);
+        assert_eq!(tensor.data, vec![3.0, 4.0,]);
     }
 
     #[test]
-    fn exposes_version_two_metadata() {
+    fn exposes_version_four_attention_metadata() {
         let path = temp_path();
 
         let metadata = ModelMetadata {
-            vocab_size: 5,
+            vocab_size: 3,
             hidden_size: 4,
-            layer_count: 2,
+            layer_count: 1,
             rope_theta: 10000.0,
         };
 
-        write_model_with_metadata(
+        let attention = AttentionMetadata {
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+        };
+
+        write_model_v4_quantized_with_metadata(
             &path,
             metadata,
+            attention,
             &[NamedTensor {
                 name: "test.weight".to_string(),
 
-                tensor: Tensor::new(&[1], vec![1.0]),
+                tensor: Tensor::new(&[4], vec![1.0, 2.0, 3.0, 4.0]),
             }],
+            &["test.weight"],
         )
-        .expect("failed to write v2 model");
+        .expect("failed to write v4 model");
 
-        let index = ModelIndex::open(&path).expect("failed to open v2 index");
+        let index = ModelIndex::open(&path).expect("failed to open v4 model");
 
-        fs::remove_file(&path).expect("failed to remove v2 model");
+        fs::remove_file(&path).expect("failed to remove model");
 
-        assert_eq!(index.version(), 2);
+        assert_eq!(index.version(), 4);
 
-        assert_eq!(index.metadata(), Some(metadata));
+        assert_eq!(index.metadata(), Some(metadata,));
+
+        assert_eq!(index.attention_metadata(), Some(attention,));
     }
 }

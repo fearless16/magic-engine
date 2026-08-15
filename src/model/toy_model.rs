@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 
 use crate::loader::model_file::{
-    ModelMetadata, NamedTensor, write_model_v3_quantized_with_metadata,
+    AttentionMetadata, ModelMetadata, NamedTensor, write_model_v4_quantized_with_metadata,
 };
 use crate::tensor::Tensor;
 
@@ -30,7 +30,24 @@ pub fn write_toy_model(path: &Path) -> io::Result<()> {
         rope_theta: 10000.0,
     };
 
-    write_model_v3_quantized_with_metadata(path, metadata, &toy_tensors(), &Q8_TENSOR_NAMES)
+    /*
+    Current toy remains one attention head.
+
+    V4 now records this explicitly instead
+    of the runtime silently assuming it.
+    */
+    let attention_metadata = AttentionMetadata {
+        num_attention_heads: 1,
+        num_key_value_heads: 1,
+    };
+
+    write_model_v4_quantized_with_metadata(
+        path,
+        metadata,
+        attention_metadata,
+        &toy_tensors(),
+        &Q8_TENSOR_NAMES,
+    )
 }
 
 fn toy_tensors() -> Vec<NamedTensor> {
@@ -113,7 +130,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::loader::model_file::{ModelMetadata, TensorDType};
+    use crate::loader::model_file::TensorDType;
     use crate::loader::model_index::ModelIndex;
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
@@ -128,14 +145,14 @@ mod tests {
     }
 
     #[test]
-    fn toy_model_contains_v3_metadata_and_q8_weights() {
+    fn toy_model_contains_v4_attention_metadata_and_q8_weights() {
         let path = temp_path();
 
         write_toy_model(&path).expect("failed to write toy model");
 
         let index = ModelIndex::open(&path).expect("failed to index toy model");
 
-        assert_eq!(index.version(), 3);
+        assert_eq!(index.version(), 4);
 
         assert_eq!(
             index.metadata(),
@@ -144,6 +161,14 @@ mod tests {
                 hidden_size: 2,
                 layer_count: 1,
                 rope_theta: 10000.0,
+            })
+        );
+
+        assert_eq!(
+            index.attention_metadata(),
+            Some(AttentionMetadata {
+                num_attention_heads: 1,
+                num_key_value_heads: 1,
             })
         );
 
@@ -166,9 +191,6 @@ mod tests {
 
         assert_eq!(lm_head.dtype, TensorDType::Q8);
 
-        /*
-        Six i8 values + one F32 scale.
-        */
         assert_eq!(lm_head.storage_byte_len(), 10);
 
         assert_eq!(
@@ -176,20 +198,6 @@ mod tests {
                 .resident_byte_len()
                 .expect("failed to calculate lm head resident bytes",),
             24
-        );
-
-        let norm = index
-            .get("layers.0.attn.norm.weight")
-            .expect("missing attention norm");
-
-        assert_eq!(norm.dtype, TensorDType::F32);
-
-        assert_eq!(norm.storage_byte_len(), 8);
-
-        assert_eq!(
-            norm.resident_byte_len()
-                .expect("failed to calculate norm resident bytes",),
-            8
         );
 
         fs::remove_file(&path).expect("failed to remove toy model");

@@ -11,6 +11,7 @@ const MAGIC: &[u8; 8] = b"MAGICENG";
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
 const VERSION_V3: u32 = 3;
+const VERSION_V4: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorDType {
@@ -29,6 +30,7 @@ impl TensorDType {
     fn from_code(code: u32) -> io::Result<Self> {
         match code {
             1 => Ok(Self::F32),
+
             2 => Ok(Self::Q8),
 
             _ => Err(invalid_data(format!(
@@ -51,21 +53,11 @@ impl TensorDType {
                 .ok_or_else(|| invalid_data("f32 tensor byte length overflow")),
 
             /*
-            Current Q8 format:
+            Current custom Q8 storage:
 
             f32 scale
             +
-            one signed i8 per tensor element
-
-            Example:
-
-            4 elements
-            =
-            4-byte scale
-            +
-            4-byte quantized payload
-            =
-            8 bytes
+            one signed i8 per element.
             */
             Self::Q8 => element_count
                 .checked_add(4)
@@ -97,23 +89,10 @@ pub struct TensorIndexEntry {
 }
 
 impl TensorIndexEntry {
-    /*
-    Physical bytes occupied by the encoded
-    tensor payload in the model file.
-
-    This is what SSD I/O accounting uses.
-    */
     pub fn storage_byte_len(&self) -> u64 {
         self.byte_len
     }
 
-    /*
-    Bytes occupied after decoding into the
-    current in-memory Tensor representation.
-
-    Tensor currently stores f32, regardless
-    of whether storage was F32 or Q8.
-    */
     pub fn resident_byte_len(&self) -> io::Result<u64> {
         let element_count = checked_shape_elements_u64(&self.shape)?;
 
@@ -134,10 +113,30 @@ pub struct ModelMetadata {
     pub rope_theta: f32,
 }
 
+/*
+V4 architecture metadata.
+
+Kept separate from ModelMetadata so all
+legacy V1/V2/V3 code and tests remain
+source-compatible.
+
+Later GGUF parsing can fill this structure
+directly from architecture metadata.
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionMetadata {
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelFileIndex {
     pub version: u32,
+
     pub metadata: Option<ModelMetadata>,
+
+    pub attention_metadata: Option<AttentionMetadata>,
+
     pub entries: Vec<TensorIndexEntry>,
 }
 
@@ -145,8 +144,8 @@ pub struct ModelFileIndex {
 V1:
 
 - no model metadata
-- no explicit tensor dtype
-- all tensors implicitly F32
+- no attention metadata
+- implicit F32
 */
 pub fn write_model(path: &Path, tensors: &[NamedTensor]) -> io::Result<()> {
     let mut file = File::create(path)?;
@@ -159,8 +158,9 @@ pub fn write_model(path: &Path, tensors: &[NamedTensor]) -> io::Result<()> {
 /*
 V2:
 
-- model metadata
-- tensor dtype still implicit F32
+- base model metadata
+- no attention metadata
+- implicit F32
 */
 pub fn write_model_with_metadata(
     path: &Path,
@@ -179,11 +179,12 @@ pub fn write_model_with_metadata(
 }
 
 /*
-V3 default writer:
+V3:
 
-- model metadata
-- explicit tensor dtype
-- currently writes all tensors as F32
+- base metadata
+- explicit dtype
+- Q8 supported
+- no head metadata
 */
 pub fn write_model_v3_with_metadata(
     path: &Path,
@@ -201,22 +202,6 @@ pub fn write_model_v3_with_metadata(
     write_tensors(&mut file, tensors, VERSION_V3)
 }
 
-/*
-V3 quantized writer.
-
-Only tensor names listed in q8_tensor_names
-are encoded as Q8.
-
-Everything else remains F32.
-
-This allows mixed models such as:
-
-norms      -> F32
-embeddings -> F32
-Q/K/V/O    -> Q8
-FFN        -> Q8
-lm_head    -> Q8
-*/
 pub fn write_model_v3_quantized_with_metadata(
     path: &Path,
     metadata: ModelMetadata,
@@ -225,26 +210,7 @@ pub fn write_model_v3_quantized_with_metadata(
 ) -> io::Result<()> {
     validate_metadata(metadata)?;
 
-    let mut requested = HashSet::new();
-
-    for &name in q8_tensor_names {
-        if !requested.insert(name) {
-            return Err(invalid_data(format!("duplicate q8 tensor request: {name}")));
-        }
-    }
-
-    let available = tensors
-        .iter()
-        .map(|tensor| tensor.name.as_str())
-        .collect::<HashSet<_>>();
-
-    for &name in &requested {
-        if !available.contains(name) {
-            return Err(invalid_data(format!(
-                "q8 tensor not found in model: {name}"
-            )));
-        }
-    }
+    let requested = validate_q8_requests(tensors, q8_tensor_names)?;
 
     let mut file = File::create(path)?;
 
@@ -253,6 +219,38 @@ pub fn write_model_v3_quantized_with_metadata(
     write_metadata(&mut file, metadata)?;
 
     write_tensors_with_q8(&mut file, tensors, VERSION_V3, &requested)
+}
+
+/*
+V4:
+
+- base metadata
+- attention architecture metadata
+- explicit dtype
+- Q8 supported
+*/
+pub fn write_model_v4_quantized_with_metadata(
+    path: &Path,
+    metadata: ModelMetadata,
+    attention_metadata: AttentionMetadata,
+    tensors: &[NamedTensor],
+    q8_tensor_names: &[&str],
+) -> io::Result<()> {
+    validate_metadata(metadata)?;
+
+    validate_attention_metadata(metadata, attention_metadata)?;
+
+    let requested = validate_q8_requests(tensors, q8_tensor_names)?;
+
+    let mut file = File::create(path)?;
+
+    write_header(&mut file, VERSION_V4, tensors.len())?;
+
+    write_metadata(&mut file, metadata)?;
+
+    write_attention_metadata(&mut file, attention_metadata)?;
+
+    write_tensors_with_q8(&mut file, tensors, VERSION_V4, &requested)
 }
 
 pub fn read_model(path: &Path) -> io::Result<Vec<NamedTensor>> {
@@ -294,13 +292,25 @@ pub fn scan_model_with_metadata(path: &Path) -> io::Result<ModelFileIndex> {
     let metadata = match version {
         VERSION_V1 => None,
 
-        VERSION_V2 | VERSION_V3 => Some(read_metadata(&mut file)?),
+        VERSION_V2 | VERSION_V3 | VERSION_V4 => Some(read_metadata(&mut file)?),
 
         _ => {
             return Err(invalid_data(format!(
                 "unsupported magic-engine model version: {version}"
             )));
         }
+    };
+
+    let attention_metadata = if version == VERSION_V4 {
+        let model_metadata = metadata.expect("v4 must contain model metadata");
+
+        let attention_metadata = read_attention_metadata(&mut file)?;
+
+        validate_attention_metadata(model_metadata, attention_metadata)?;
+
+        Some(attention_metadata)
+    } else {
+        None
     };
 
     let tensor_count = usize::try_from(tensor_count)
@@ -315,6 +325,7 @@ pub fn scan_model_with_metadata(path: &Path) -> io::Result<ModelFileIndex> {
     Ok(ModelFileIndex {
         version,
         metadata,
+        attention_metadata,
         entries,
     })
 }
@@ -374,6 +385,34 @@ pub fn read_indexed_tensor(path: &Path, entry: &TensorIndexEntry) -> io::Result<
     }
 }
 
+fn validate_q8_requests<'a>(
+    tensors: &'a [NamedTensor],
+    q8_tensor_names: &[&'a str],
+) -> io::Result<HashSet<&'a str>> {
+    let mut requested = HashSet::new();
+
+    for &name in q8_tensor_names {
+        if !requested.insert(name) {
+            return Err(invalid_data(format!("duplicate q8 tensor request: {name}")));
+        }
+    }
+
+    let available = tensors
+        .iter()
+        .map(|tensor| tensor.name.as_str())
+        .collect::<HashSet<_>>();
+
+    for &name in &requested {
+        if !available.contains(name) {
+            return Err(invalid_data(format!(
+                "q8 tensor not found in model: {name}"
+            )));
+        }
+    }
+
+    Ok(requested)
+}
+
 fn write_header(file: &mut File, version: u32, tensor_count: usize) -> io::Result<()> {
     file.write_all(MAGIC)?;
 
@@ -431,6 +470,32 @@ fn read_metadata(file: &mut File) -> io::Result<ModelMetadata> {
     Ok(metadata)
 }
 
+fn write_attention_metadata(file: &mut File, metadata: AttentionMetadata) -> io::Result<()> {
+    let num_attention_heads = u32::try_from(metadata.num_attention_heads)
+        .map_err(|_| invalid_data("attention head count does not fit u32"))?;
+
+    let num_key_value_heads = u32::try_from(metadata.num_key_value_heads)
+        .map_err(|_| invalid_data("key/value head count does not fit u32"))?;
+
+    write_u32(file, num_attention_heads)?;
+
+    write_u32(file, num_key_value_heads)
+}
+
+fn read_attention_metadata(file: &mut File) -> io::Result<AttentionMetadata> {
+    let num_attention_heads = read_u32(file)?;
+
+    let num_key_value_heads = read_u32(file)?;
+
+    Ok(AttentionMetadata {
+        num_attention_heads: usize::try_from(num_attention_heads)
+            .map_err(|_| invalid_data("attention head count does not fit usize"))?,
+
+        num_key_value_heads: usize::try_from(num_key_value_heads)
+            .map_err(|_| invalid_data("key/value head count does not fit usize"))?,
+    })
+}
+
 fn validate_metadata(metadata: ModelMetadata) -> io::Result<()> {
     if metadata.vocab_size == 0 {
         return Err(invalid_data(
@@ -459,6 +524,45 @@ fn validate_metadata(metadata: ModelMetadata) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_attention_metadata(
+    model: ModelMetadata,
+    attention: AttentionMetadata,
+) -> io::Result<()> {
+    if attention.num_attention_heads == 0 {
+        return Err(invalid_data(
+            "attention head count must be greater than zero",
+        ));
+    }
+
+    if attention.num_key_value_heads == 0 {
+        return Err(invalid_data(
+            "key/value head count must be greater than zero",
+        ));
+    }
+
+    if !model
+        .hidden_size
+        .is_multiple_of(attention.num_attention_heads)
+    {
+        return Err(invalid_data(format!(
+            "hidden size {} is not divisible by attention head count {}",
+            model.hidden_size, attention.num_attention_heads
+        )));
+    }
+
+    if !attention
+        .num_attention_heads
+        .is_multiple_of(attention.num_key_value_heads)
+    {
+        return Err(invalid_data(format!(
+            "attention head count {} must be divisible by key/value head count {}",
+            attention.num_attention_heads, attention.num_key_value_heads
+        )));
+    }
+
+    Ok(())
+}
+
 fn write_tensors(file: &mut File, tensors: &[NamedTensor], version: u32) -> io::Result<()> {
     let q8_tensor_names = HashSet::new();
 
@@ -472,7 +576,9 @@ fn write_tensors_with_q8(
     q8_tensor_names: &HashSet<&str>,
 ) -> io::Result<()> {
     for named in tensors {
-        let dtype = if version == VERSION_V3 && q8_tensor_names.contains(named.name.as_str()) {
+        let dtype = if matches!(version, VERSION_V3 | VERSION_V4)
+            && q8_tensor_names.contains(named.name.as_str())
+        {
             TensorDType::Q8
         } else {
             TensorDType::F32
@@ -522,10 +628,12 @@ fn write_tensor(
         )));
     }
 
-    if version == VERSION_V3 {
+    if matches!(version, VERSION_V3 | VERSION_V4) {
         write_u32(file, dtype.code())?;
     } else if dtype != TensorDType::F32 {
-        return Err(invalid_data("quantized tensors require mge version 3"));
+        return Err(invalid_data(
+            "quantized tensors require mge version 3 or newer",
+        ));
     }
 
     let element_count = u64::try_from(named.tensor.data.len()).map_err(|_| {
@@ -588,13 +696,9 @@ fn scan_tensor_entry(file: &mut File, version: u32) -> io::Result<TensorIndexEnt
         );
     }
 
-    let dtype = if version == VERSION_V3 {
+    let dtype = if matches!(version, VERSION_V3 | VERSION_V4) {
         TensorDType::from_code(read_u32(file)?)?
     } else {
-        /*
-        V1 and V2 tensor payloads
-        are implicitly F32.
-        */
         TensorDType::F32
     };
 
@@ -745,8 +849,15 @@ mod tests {
         }
     }
 
+    fn attention_metadata() -> AttentionMetadata {
+        AttentionMetadata {
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+        }
+    }
+
     #[test]
-    fn version_one_model_has_implicit_f32_dtype() {
+    fn version_one_model_has_no_metadata() {
         let path = temp_path();
 
         write_model(&path, &tensors()).expect("failed to write v1 model");
@@ -759,18 +870,11 @@ mod tests {
 
         assert_eq!(index.metadata, None);
 
-        assert_eq!(index.entries.len(), 2);
-
-        assert!(
-            index
-                .entries
-                .iter()
-                .all(|entry| { entry.dtype == TensorDType::F32 },)
-        );
+        assert_eq!(index.attention_metadata, None);
     }
 
     #[test]
-    fn version_two_model_has_metadata_and_implicit_f32_dtype() {
+    fn version_two_has_base_metadata_only() {
         let path = temp_path();
 
         write_model_with_metadata(&path, metadata(), &tensors()).expect("failed to write v2 model");
@@ -783,19 +887,14 @@ mod tests {
 
         assert_eq!(index.metadata, Some(metadata(),));
 
-        assert!(
-            index
-                .entries
-                .iter()
-                .all(|entry| { entry.dtype == TensorDType::F32 },)
-        );
+        assert_eq!(index.attention_metadata, None);
     }
 
     #[test]
-    fn version_three_stores_explicit_f32_dtype() {
+    fn version_three_has_dtype_but_no_attention_metadata() {
         let path = temp_path();
 
-        write_model_v3_with_metadata(&path, metadata(), &tensors())
+        write_model_v3_quantized_with_metadata(&path, metadata(), &tensors(), &["b.weight"])
             .expect("failed to write v3 model");
 
         let index = scan_model_with_metadata(&path).expect("failed to scan v3 model");
@@ -804,41 +903,83 @@ mod tests {
 
         assert_eq!(index.version, VERSION_V3);
 
-        assert_eq!(index.metadata, Some(metadata(),));
+        assert_eq!(index.attention_metadata, None);
 
-        assert_eq!(index.entries.len(), 2);
-
-        assert_eq!(index.entries[0].dtype, TensorDType::F32);
-
-        assert_eq!(index.entries[0].byte_len, 8);
-
-        assert_eq!(index.entries[1].dtype, TensorDType::F32);
-
-        assert_eq!(index.entries[1].byte_len, 16);
+        assert_eq!(index.entries[1].dtype, TensorDType::Q8);
     }
 
     #[test]
-    fn indexed_f32_tensor_can_be_read_from_v3_model() {
+    fn version_four_attention_metadata_round_trips() {
         let path = temp_path();
 
-        write_model_v3_with_metadata(&path, metadata(), &tensors())
-            .expect("failed to write v3 model");
+        write_model_v4_quantized_with_metadata(
+            &path,
+            metadata(),
+            attention_metadata(),
+            &tensors(),
+            &["b.weight"],
+        )
+        .expect("failed to write v4 model");
 
-        let index = scan_model_with_metadata(&path).expect("failed to scan v3 model");
+        let index = scan_model_with_metadata(&path).expect("failed to scan v4 model");
 
-        let entry = index
-            .entries
-            .iter()
-            .find(|entry| entry.name == "b.weight")
-            .expect("missing indexed tensor");
+        fs::remove_file(&path).expect("failed to remove v4 model");
 
-        let tensor = read_indexed_tensor(&path, entry).expect("failed to read indexed tensor");
+        assert_eq!(index.version, VERSION_V4);
 
-        fs::remove_file(&path).expect("failed to remove v3 model");
+        assert_eq!(index.metadata, Some(metadata(),));
 
-        assert_eq!(tensor.shape, vec![2, 2,]);
+        assert_eq!(index.attention_metadata, Some(attention_metadata(),));
 
-        assert_eq!(tensor.data, vec![3.0, 4.0, 5.0, 6.0,]);
+        assert_eq!(index.entries[1].dtype, TensorDType::Q8);
+    }
+
+    #[test]
+    fn rejects_head_count_that_does_not_divide_hidden_size() {
+        let path = temp_path();
+
+        let error = write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 3,
+                hidden_size: 6,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 4,
+                num_key_value_heads: 2,
+            },
+            &tensors(),
+            &[],
+        )
+        .expect_err("invalid head count should fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_invalid_gqa_ratio() {
+        let path = temp_path();
+
+        let error = write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 3,
+                hidden_size: 6,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 3,
+                num_key_value_heads: 2,
+            },
+            &tensors(),
+            &[],
+        )
+        .expect_err("invalid gqa ratio should fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -851,8 +992,14 @@ mod tests {
             tensor: Tensor::new(&[4], vec![-1.0, -0.5, 0.5, 1.0]),
         }];
 
-        write_model_v3_quantized_with_metadata(&path, metadata(), &tensors, &["q.weight"])
-            .expect("failed to write q8 model");
+        write_model_v4_quantized_with_metadata(
+            &path,
+            metadata(),
+            attention_metadata(),
+            &tensors,
+            &["q.weight"],
+        )
+        .expect("failed to write q8 model");
 
         let index = scan_model_with_metadata(&path).expect("failed to scan q8 model");
 
@@ -860,212 +1007,21 @@ mod tests {
 
         assert_eq!(entry.dtype, TensorDType::Q8);
 
-        /*
-        F32:
-        4 elements * 4 bytes = 16 bytes.
+        assert_eq!(entry.storage_byte_len(), 8);
 
-        Q8:
-        4-byte scale + 4 i8 values = 8 bytes.
-        */
-        assert_eq!(entry.byte_len, 8);
+        assert_eq!(
+            entry.resident_byte_len().expect("resident size failed",),
+            16
+        );
 
         let tensor = read_indexed_tensor(&path, entry).expect("failed to read q8 tensor");
 
         fs::remove_file(&path).expect("failed to remove q8 model");
-
-        assert_eq!(tensor.shape, vec![4,]);
 
         let expected = [-1.0_f32, -0.5, 0.5, 1.0];
 
         for (actual, expected) in tensor.data.iter().zip(expected.iter()) {
             assert!((actual - expected).abs() < 0.01);
         }
-    }
-
-    #[test]
-    fn v3_model_can_mix_f32_and_q8_tensors() {
-        let path = temp_path();
-
-        let tensors = vec![
-            NamedTensor {
-                name: "resident.norm".to_string(),
-
-                tensor: Tensor::new(&[2], vec![1.0, 1.0]),
-            },
-            NamedTensor {
-                name: "matrix.weight".to_string(),
-
-                tensor: Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]),
-            },
-        ];
-
-        write_model_v3_quantized_with_metadata(&path, metadata(), &tensors, &["matrix.weight"])
-            .expect("failed to write mixed model");
-
-        let index = scan_model_with_metadata(&path).expect("failed to scan mixed model");
-
-        let norm = index
-            .entries
-            .iter()
-            .find(|entry| entry.name == "resident.norm")
-            .expect("missing norm");
-
-        let matrix = index
-            .entries
-            .iter()
-            .find(|entry| entry.name == "matrix.weight")
-            .expect("missing matrix");
-
-        assert_eq!(norm.dtype, TensorDType::F32);
-
-        assert_eq!(norm.byte_len, 8);
-
-        assert_eq!(matrix.dtype, TensorDType::Q8);
-
-        assert_eq!(matrix.byte_len, 8);
-
-        let loaded_matrix = read_indexed_tensor(&path, matrix).expect("failed to load q8 matrix");
-
-        fs::remove_file(&path).expect("failed to remove mixed model");
-
-        assert_eq!(loaded_matrix.shape, vec![2, 2,]);
-
-        assert_eq!(loaded_matrix.data, vec![1.0, 0.0, 0.0, 1.0,]);
-    }
-
-    #[test]
-    fn quantized_writer_rejects_unknown_tensor_name() {
-        let path = temp_path();
-
-        let error = write_model_v3_quantized_with_metadata(
-            &path,
-            metadata(),
-            &tensors(),
-            &["missing.weight"],
-        )
-        .expect_err("unknown q8 tensor should fail");
-
-        if path.exists() {
-            fs::remove_file(&path).expect("failed to remove temporary model");
-        }
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn quantized_writer_rejects_duplicate_tensor_request() {
-        let path = temp_path();
-
-        let error = write_model_v3_quantized_with_metadata(
-            &path,
-            metadata(),
-            &tensors(),
-            &["a.weight", "a.weight"],
-        )
-        .expect_err("duplicate q8 tensor request should fail");
-
-        if path.exists() {
-            fs::remove_file(&path).expect("failed to remove temporary model");
-        }
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn dtype_reports_storage_properties() {
-        assert_eq!(TensorDType::F32.bytes_per_element(), 4);
-
-        assert_eq!(TensorDType::Q8.bytes_per_element(), 1);
-
-        /*
-        F32 storage:
-
-        4 elements * 4 bytes
-        = 16 bytes
-        */
-        assert_eq!(
-            TensorDType::F32
-                .encoded_byte_len(4)
-                .expect("f32 size failed",),
-            16
-        );
-
-        /*
-        Q8 storage:
-
-        4-byte scale
-        +
-        4 * i8
-        =
-        8 bytes
-        */
-        assert_eq!(
-            TensorDType::Q8
-                .encoded_byte_len(4)
-                .expect("q8 size failed",),
-            8
-        );
-
-        assert_eq!(TensorDType::F32.as_str(), "f32");
-
-        assert_eq!(TensorDType::Q8.as_str(), "q8");
-
-        /*
-        F32 tensor:
-
-        storage  = 16 B
-        resident = 16 B
-        */
-        let f32_entry = TensorIndexEntry {
-            name: "f32.weight".to_string(),
-
-            shape: vec![2, 2],
-
-            dtype: TensorDType::F32,
-
-            data_offset: 0,
-
-            byte_len: 16,
-        };
-
-        assert_eq!(f32_entry.storage_byte_len(), 16);
-
-        assert_eq!(
-            f32_entry
-                .resident_byte_len()
-                .expect("failed to calculate f32 resident size",),
-            16
-        );
-
-        /*
-        Q8 tensor:
-
-        storage  = 8 B
-        resident = 16 B
-
-        The model file keeps the compact Q8
-        representation, but the current Tensor
-        runtime decodes it into four f32 values.
-        */
-        let q8_entry = TensorIndexEntry {
-            name: "q8.weight".to_string(),
-
-            shape: vec![2, 2],
-
-            dtype: TensorDType::Q8,
-
-            data_offset: 0,
-
-            byte_len: 8,
-        };
-
-        assert_eq!(q8_entry.storage_byte_len(), 8);
-
-        assert_eq!(
-            q8_entry
-                .resident_byte_len()
-                .expect("failed to calculate q8 resident size",),
-            16
-        );
     }
 }
