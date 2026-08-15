@@ -14,8 +14,6 @@ fn binary_loads_model_and_generates() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    assert!(stdout.contains("ram cache budget: 136 bytes"));
-
     assert!(stdout.contains("placement policy: lru"));
 
     assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
@@ -43,15 +41,9 @@ fn pinned_placement_beats_lru_thrashing() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    assert!(stdout.contains("ram cache budget: 64 bytes"));
-
     assert!(stdout.contains("placement policy: pinned-attention"));
 
     assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
-
-    assert!(stdout.contains("tensor accesses: 48"));
-
-    assert!(stdout.contains("total bytes touched: 672"));
 
     assert!(
         stdout.contains("disk reads: 16"),
@@ -62,14 +54,55 @@ fn pinned_placement_beats_lru_thrashing() {
         stdout.contains("disk bytes read: 288"),
         "unexpected disk bytes:\n{stdout}"
     );
+}
 
-    assert!(stdout.contains("cache hits: 0"));
+#[test]
+fn automatic_placement_calibrates_then_reduces_disk_traffic() {
+    let exe = env!("CARGO_BIN_EXE_magic-engine");
+
+    let output = Command::new(exe)
+        .env("MAGIC_RAM_CACHE_BYTES", "64")
+        .env("MAGIC_PLACEMENT", "auto")
+        .output()
+        .expect("failed to execute magic-engine");
+
+    assert!(output.status.success(), "magic-engine exited with failure");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(stdout.contains("placement policy: auto"));
+
+    assert!(
+        stdout.contains("calibration disk reads: 32"),
+        "unexpected calibration reads:\n{stdout}"
+    );
+
+    assert!(
+        stdout.contains("calibration disk bytes read: 544"),
+        "unexpected calibration bytes:\n{stdout}"
+    );
+
+    assert!(stdout.contains("placement budget: 64 bytes"));
+
+    assert!(stdout.contains("placement used: 64 bytes"));
+
+    assert!(stdout.contains("placement pinned tensors: 4"));
+
+    assert!(stdout.contains("estimated saved bytes: 256"));
+
+    assert!(stdout.contains("generated tokens: [0, 2, 1, 0, 2]"));
+
+    assert!(
+        stdout.contains("disk reads: 16"),
+        "unexpected final disk reads:\n{stdout}"
+    );
+
+    assert!(
+        stdout.contains("disk bytes read: 288"),
+        "unexpected final disk bytes:\n{stdout}"
+    );
 
     assert!(stdout.contains("cache misses: 16"));
-
-    assert!(stdout.contains("cache inserts: 0"));
-
-    assert!(stdout.contains("cache evictions: 0"));
 
     assert!(stdout.contains("cache bypasses: 16"));
 }

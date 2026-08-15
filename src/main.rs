@@ -15,9 +15,29 @@ use std::path::PathBuf;
 
 use inference::generation::generate_greedy;
 use model::file_model::{
-    DEFAULT_TOY_RAM_CACHE_BYTES, ToyPlacementPolicy, load_toy_language_model_with_placement,
+    DEFAULT_TOY_RAM_CACHE_BYTES, ToyPlacementPolicy, build_toy_placement_plan,
+    load_toy_language_model_with_placement, load_toy_language_model_with_plan,
 };
 use model::toy_model::write_toy_model;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacementMode {
+    Lru,
+    PinnedAttention,
+    Auto,
+}
+
+impl PlacementMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lru => "lru",
+
+            Self::PinnedAttention => "pinned-attention",
+
+            Self::Auto => "auto",
+        }
+    }
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("magic-engine");
@@ -38,25 +58,102 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let ram_cache_bytes = ram_cache_budget()?;
 
-    let placement = placement_policy()?;
+    let placement = placement_mode()?;
 
     println!("ram cache budget: {ram_cache_bytes} bytes");
 
     println!("placement policy: {}", placement.as_str());
 
-    let model = load_toy_language_model_with_placement(&model_path, ram_cache_bytes, placement)?;
+    let start_token = 0;
+    let max_new_tokens = 4;
 
+    let model = match placement {
+        PlacementMode::Lru => load_toy_language_model_with_placement(
+            &model_path,
+            ram_cache_bytes,
+            ToyPlacementPolicy::Lru,
+        )?,
+
+        PlacementMode::PinnedAttention => load_toy_language_model_with_placement(
+            &model_path,
+            ram_cache_bytes,
+            ToyPlacementPolicy::PinnedAttention,
+        )?,
+
+        PlacementMode::Auto => {
+            println!();
+            println!("calibration pass");
+            println!("================");
+
+            let calibration_model =
+                load_toy_language_model_with_placement(&model_path, 0, ToyPlacementPolicy::Lru)?;
+
+            trace::init();
+            storage::io_trace::init();
+            storage::cache_trace::init();
+
+            let mut calibration_cache = calibration_model.new_cache();
+
+            let calibration_tokens = generate_greedy(
+                &calibration_model,
+                start_token,
+                max_new_tokens,
+                &mut calibration_cache,
+            );
+
+            let calibration_reads = storage::io_trace::read_count();
+
+            let calibration_bytes = storage::io_trace::total_bytes();
+
+            let accesses = trace::snapshot();
+
+            println!();
+
+            println!("calibration tokens: {calibration_tokens:?}");
+
+            println!("calibration disk reads: {calibration_reads}");
+
+            println!("calibration disk bytes read: {calibration_bytes}");
+
+            let plan = build_toy_placement_plan(&model_path, &accesses, ram_cache_bytes)?;
+
+            println!();
+
+            println!("automatic placement plan");
+
+            println!("========================");
+
+            println!("placement budget: {} bytes", plan.budget_bytes());
+
+            println!("placement used: {} bytes", plan.used_bytes());
+
+            println!("placement remaining: {} bytes", plan.remaining_bytes());
+
+            println!("placement pinned tensors: {}", plan.len());
+
+            println!("estimated saved bytes: {}", plan.estimated_saved_bytes());
+
+            for name in plan.pinned_names() {
+                println!("pin: {name}");
+            }
+
+            load_toy_language_model_with_plan(&model_path, &plan)?
+        }
+    };
+
+    println!();
     println!("model loaded");
     println!();
 
+    /*
+    Calibration statistics must not leak
+    into the real inference measurement.
+    */
     trace::init();
     storage::io_trace::init();
     storage::cache_trace::init();
 
     let mut cache = model.new_cache();
-
-    let start_token = 0;
-    let max_new_tokens = 4;
 
     println!("start token: {start_token}");
 
@@ -94,7 +191,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cache bypasses: {}", storage::cache_trace::bypass_count());
 
     trace::print_summary();
+
     storage::io_trace::print_summary();
+
     storage::cache_trace::print_summary();
 
     Ok(())
@@ -110,21 +209,25 @@ fn ram_cache_budget() -> Result<usize, Box<dyn Error>> {
     }
 }
 
-fn placement_policy() -> Result<ToyPlacementPolicy, Box<dyn Error>> {
+fn placement_mode() -> Result<PlacementMode, Box<dyn Error>> {
     match std::env::var("MAGIC_PLACEMENT") {
         Ok(value) => match value.as_str() {
-            "lru" => Ok(ToyPlacementPolicy::Lru),
+            "lru" => Ok(PlacementMode::Lru),
 
-            "pinned-attention" => Ok(ToyPlacementPolicy::PinnedAttention),
+            "pinned-attention" => Ok(PlacementMode::PinnedAttention),
+
+            "auto" => Ok(PlacementMode::Auto),
 
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid MAGIC_PLACEMENT: {value}; expected lru or pinned-attention"),
+                format!(
+                    "invalid MAGIC_PLACEMENT: {value}; expected lru, pinned-attention, or auto"
+                ),
             )
             .into()),
         },
 
-        Err(std::env::VarError::NotPresent) => Ok(ToyPlacementPolicy::Lru),
+        Err(std::env::VarError::NotPresent) => Ok(PlacementMode::Lru),
 
         Err(error) => Err(Box::new(error)),
     }

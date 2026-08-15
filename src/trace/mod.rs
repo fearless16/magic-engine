@@ -1,14 +1,23 @@
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorAccess {
+    pub name: String,
+    pub calls: u64,
+    pub bytes_per_call: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 struct TraceEntry {
     calls: u64,
-    bytes_per_call: usize,
+    bytes_per_call: u64,
 }
 
 #[cfg(not(test))]
 mod state {
     use super::{HashMap, TraceEntry};
+
     use std::sync::{Mutex, OnceLock};
 
     static TRACE: OnceLock<Mutex<HashMap<String, TraceEntry>>> = OnceLock::new();
@@ -21,27 +30,33 @@ mod state {
         trace_map().lock().expect("trace lock poisoned").clear();
     }
 
-    pub fn write<R>(f: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
-        let mut map = trace_map().lock().expect("trace lock poisoned");
+    pub fn write<R>(operation: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
+        let mut entries = trace_map().lock().expect("trace lock poisoned");
 
-        f(&mut map)
+        operation(&mut entries)
     }
 
-    pub fn read<R>(f: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
-        let map = trace_map().lock().expect("trace lock poisoned");
+    pub fn read<R>(operation: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
+        let entries = trace_map().lock().expect("trace lock poisoned");
 
-        f(&map)
+        operation(&entries)
     }
 }
 
 #[cfg(test)]
 mod state {
     use super::{HashMap, TraceEntry};
+
     use std::cell::RefCell;
 
     thread_local! {
-        static TRACE: RefCell<HashMap<String, TraceEntry>> =
-            RefCell::new(HashMap::new());
+        static TRACE:
+            RefCell<
+                HashMap<String, TraceEntry>,
+            > =
+            RefCell::new(
+                HashMap::new(),
+            );
     }
 
     pub fn clear() {
@@ -50,18 +65,12 @@ mod state {
         });
     }
 
-    pub fn write<R>(f: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
-        TRACE.with(|trace| {
-            let mut map = trace.borrow_mut();
-            f(&mut map)
-        })
+    pub fn write<R>(operation: impl FnOnce(&mut HashMap<String, TraceEntry>) -> R) -> R {
+        TRACE.with(|trace| operation(&mut trace.borrow_mut()))
     }
 
-    pub fn read<R>(f: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
-        TRACE.with(|trace| {
-            let map = trace.borrow();
-            f(&map)
-        })
+    pub fn read<R>(operation: impl FnOnce(&HashMap<String, TraceEntry>) -> R) -> R {
+        TRACE.with(|trace| operation(&trace.borrow()))
     }
 }
 
@@ -70,60 +79,108 @@ pub fn init() {
 }
 
 pub fn record(name: &str, bytes: usize) {
-    state::write(|map| {
-        let entry = map.entry(name.to_string()).or_insert(TraceEntry {
+    let bytes = u64::try_from(bytes).expect("tensor byte count does not fit u64");
+
+    println!("[trace] tensor={name} bytes={bytes}");
+
+    state::write(|entries| {
+        let entry = entries.entry(name.to_string()).or_insert(TraceEntry {
             calls: 0,
             bytes_per_call: bytes,
         });
 
-        entry.calls += 1;
-        entry.bytes_per_call = bytes;
-    });
+        assert_eq!(
+            entry.bytes_per_call, bytes,
+            "tensor byte size changed between accesses: {name}"
+        );
 
-    println!("[trace] tensor={name} bytes={bytes}");
+        entry.calls += 1;
+    });
+}
+
+pub fn snapshot() -> Vec<TensorAccess> {
+    state::read(|entries| {
+        let mut accesses = entries
+            .iter()
+            .map(|(name, entry)| TensorAccess {
+                name: name.clone(),
+
+                calls: entry.calls,
+
+                bytes_per_call: entry.bytes_per_call,
+
+                total_bytes: entry
+                    .calls
+                    .checked_mul(entry.bytes_per_call)
+                    .expect("trace byte count overflow"),
+            })
+            .collect::<Vec<_>>();
+
+        accesses.sort_by(|a, b| a.name.cmp(&b.name));
+
+        accesses
+    })
 }
 
 pub fn access_count() -> u64 {
-    state::read(|map| map.values().map(|entry| entry.calls).sum())
+    state::read(|entries| entries.values().map(|entry| entry.calls).sum())
 }
 
-pub fn total_bytes() -> usize {
-    state::read(|map| {
-        map.values()
-            .map(|entry| entry.calls as usize * entry.bytes_per_call)
+pub fn total_bytes() -> u64 {
+    state::read(|entries| {
+        entries
+            .values()
+            .map(|entry| {
+                entry
+                    .calls
+                    .checked_mul(entry.bytes_per_call)
+                    .expect("trace byte count overflow")
+            })
             .sum()
     })
 }
 
 pub fn print_summary() {
-    state::read(|map| {
-        let mut entries: Vec<_> = map.iter().collect();
-
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-
-        let total_accesses: u64 = map.values().map(|entry| entry.calls).sum();
-
-        let total_bytes_touched: usize = map
-            .values()
-            .map(|entry| entry.calls as usize * entry.bytes_per_call)
-            .sum();
-
+    state::read(|entries| {
         println!();
         println!("trace summary");
         println!("=============");
 
-        for (name, entry) in entries {
-            let entry_total_bytes = entry.calls as usize * entry.bytes_per_call;
+        let mut names = entries.keys().collect::<Vec<_>>();
+
+        names.sort();
+
+        for name in names {
+            let entry = &entries[name];
+
+            let total_bytes = entry
+                .calls
+                .checked_mul(entry.bytes_per_call)
+                .expect("trace byte count overflow");
 
             println!(
-                "{name}: calls={} bytes_per_call={} total_bytes={}",
-                entry.calls, entry.bytes_per_call, entry_total_bytes
+                "{name}: calls={} bytes_per_call={} total_bytes={total_bytes}",
+                entry.calls, entry.bytes_per_call
             );
         }
 
+        let total_accesses = entries.values().map(|entry| entry.calls).sum::<u64>();
+
+        let total_bytes = entries
+            .values()
+            .map(|entry| {
+                entry
+                    .calls
+                    .checked_mul(entry.bytes_per_call)
+                    .expect("trace byte count overflow")
+            })
+            .sum::<u64>();
+
         println!();
+
         println!("total accesses: {total_accesses}");
-        println!("total bytes touched: {total_bytes_touched}");
+
+        println!("total bytes touched: {total_bytes}");
     });
 }
 
@@ -135,11 +192,45 @@ mod tests {
     fn trace_counts_accesses_and_bytes() {
         init();
 
-        record("layer0.weight", 16);
-        record("layer0.weight", 16);
-        record("layer1.weight", 32);
+        record("a.weight", 16);
+
+        record("a.weight", 16);
+
+        record("b.weight", 8);
 
         assert_eq!(access_count(), 3);
-        assert_eq!(total_bytes(), 64);
+
+        assert_eq!(total_bytes(), 40);
+    }
+
+    #[test]
+    fn trace_snapshot_returns_tensor_statistics() {
+        init();
+
+        record("b.weight", 8);
+
+        record("a.weight", 16);
+
+        record("a.weight", 16);
+
+        let accesses = snapshot();
+
+        assert_eq!(
+            accesses,
+            vec![
+                TensorAccess {
+                    name: "a.weight".to_string(),
+                    calls: 2,
+                    bytes_per_call: 16,
+                    total_bytes: 32,
+                },
+                TensorAccess {
+                    name: "b.weight".to_string(),
+                    calls: 1,
+                    bytes_per_call: 8,
+                    total_bytes: 8,
+                },
+            ]
+        );
     }
 }

@@ -59,7 +59,10 @@ mod tests {
 
         assert_eq!(trace::access_count(), 1);
 
-        assert_eq!(trace::total_bytes(), weight.bytes());
+        assert_eq!(
+            trace::total_bytes(),
+            u64::try_from(weight.bytes()).expect("weight byte count does not fit u64"),
+        );
     }
 
     #[test]
