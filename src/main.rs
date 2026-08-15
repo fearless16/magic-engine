@@ -44,9 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("============");
     println!();
 
-    let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("models")
-        .join("toy.mge");
+    let model_path = model_path();
 
     if !model_path.exists() {
         write_toy_model(&model_path)?;
@@ -85,6 +83,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("calibration pass");
             println!("================");
 
+            /*
+            Calibration intentionally uses
+            no RAM weight cache.
+
+            That makes every disk-backed
+            weight access visible in the
+            calibration event stream.
+            */
             let calibration_model =
                 load_toy_language_model_with_placement(&model_path, 0, ToyPlacementPolicy::Lru)?;
 
@@ -179,8 +185,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!();
 
     /*
-    Calibration and model-loading I/O must not
-    leak into final inference measurements.
+    Calibration and model-loading I/O must
+    not leak into final inference metrics.
     */
     trace::init();
     storage::io_trace::init();
@@ -228,6 +234,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     storage::cache_trace::print_summary();
 
     Ok(())
+}
+
+fn model_path() -> PathBuf {
+    match std::env::var_os("MAGIC_MODEL_PATH") {
+        Some(path) => PathBuf::from(path),
+
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("models")
+            .join("toy.mge"),
+    }
 }
 
 fn ram_cache_budget() -> Result<usize, Box<dyn Error>> {

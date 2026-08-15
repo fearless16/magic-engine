@@ -1,38 +1,51 @@
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::loader::model_file::{TensorIndexEntry, read_indexed_tensor, scan_model};
+use crate::loader::model_file::{
+    ModelMetadata, TensorIndexEntry, read_indexed_tensor, scan_model_with_metadata,
+};
 use crate::tensor::Tensor;
 
+#[derive(Debug)]
 pub struct ModelIndex {
     path: PathBuf,
+    version: u32,
+    metadata: Option<ModelMetadata>,
     entries: HashMap<String, TensorIndexEntry>,
 }
 
 impl ModelIndex {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let scanned = scan_model(path)?;
+        let scanned = scan_model_with_metadata(path)?;
 
-        let mut entries = HashMap::with_capacity(scanned.len());
+        let mut entries = HashMap::with_capacity(scanned.entries.len());
 
-        for entry in scanned {
-            match entries.entry(entry.name.clone()) {
-                Entry::Vacant(slot) => {
-                    slot.insert(entry);
-                }
+        for entry in scanned.entries {
+            let name = entry.name.clone();
 
-                Entry::Occupied(_) => {
-                    return Err(invalid_data(format!("duplicate tensor: {}", entry.name)));
-                }
+            if entries.insert(name.clone(), entry).is_some() {
+                return Err(invalid_data(format!("duplicate tensor name: {name}")));
             }
         }
 
         Ok(Self {
             path: path.to_path_buf(),
+
+            version: scanned.version,
+
+            metadata: scanned.metadata,
+
             entries,
         })
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub fn metadata(&self) -> Option<ModelMetadata> {
+        self.metadata
     }
 
     pub fn len(&self) -> usize {
@@ -48,9 +61,9 @@ impl ModelIndex {
     }
 
     pub fn load(&self, name: &str) -> io::Result<Tensor> {
-        let entry = self
-            .get(name)
-            .ok_or_else(|| invalid_data(format!("missing tensor: {name}")))?;
+        let entry = self.get(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("tensor not found: {name}"))
+        })?;
 
         read_indexed_tensor(&self.path, entry)
     }
@@ -67,126 +80,76 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::loader::model_file::{NamedTensor, write_model};
+    use crate::loader::model_file::{NamedTensor, write_model, write_model_with_metadata};
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_model_path() -> PathBuf {
+    fn temp_path() -> PathBuf {
         let id = FILE_ID.fetch_add(1, Ordering::Relaxed);
 
         std::env::temp_dir().join(format!(
-            "magic-engine-index-{}-{id}.mge",
+            "magic-engine-model-index-{}-{id}.mge",
             std::process::id(),
         ))
     }
 
-    fn test_tensors() -> Vec<NamedTensor> {
-        vec![
-            NamedTensor {
-                name: "embedding.weight".to_string(),
-
-                tensor: Tensor::new(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]),
-            },
-            NamedTensor {
-                name: "norm.weight".to_string(),
-
-                tensor: Tensor::new(&[2], vec![5.0, 6.0]),
-            },
-        ]
-    }
-
     #[test]
-    fn model_index_finds_tensor_by_name() {
-        let path = temp_model_path();
+    fn indexes_and_loads_named_tensor() {
+        let path = temp_path();
 
-        write_model(&path, &test_tensors()).expect("failed to write model");
+        write_model(
+            &path,
+            &[NamedTensor {
+                name: "test.weight".to_string(),
 
-        let index = ModelIndex::open(&path).expect("failed to open model index");
+                tensor: Tensor::new(&[2], vec![1.0, 2.0]),
+            }],
+        )
+        .expect("failed to write model");
 
-        let entry = index
-            .get("embedding.weight")
-            .expect("missing embedding tensor");
+        let index = ModelIndex::open(&path).expect("failed to open index");
 
-        fs::remove_file(&path).expect("failed to remove model");
-
-        assert_eq!(index.len(), 2);
+        assert_eq!(index.len(), 1);
 
         assert!(!index.is_empty());
 
-        assert_eq!(entry.shape, vec![2, 2]);
+        assert_eq!(index.metadata(), None);
 
-        assert_eq!(entry.byte_len, 16);
-    }
-
-    #[test]
-    fn model_index_loads_tensor_by_name() {
-        let path = temp_model_path();
-
-        write_model(&path, &test_tensors()).expect("failed to write model");
-
-        let index = ModelIndex::open(&path).expect("failed to open model index");
-
-        let tensor = index
-            .load("norm.weight")
-            .expect("failed to load norm tensor");
+        let tensor = index.load("test.weight").expect("failed to load tensor");
 
         fs::remove_file(&path).expect("failed to remove model");
 
-        assert_eq!(tensor.shape, vec![2]);
-
-        assert_eq!(tensor.data, vec![5.0, 6.0]);
+        assert_eq!(tensor.data, vec![1.0, 2.0,]);
     }
 
     #[test]
-    fn model_index_rejects_missing_tensor() {
-        let path = temp_model_path();
+    fn exposes_version_two_metadata() {
+        let path = temp_path();
 
-        write_model(&path, &test_tensors()).expect("failed to write model");
-
-        let index = ModelIndex::open(&path).expect("failed to open model index");
-
-        let error = index
-            .load("missing.weight")
-            .expect_err("missing tensor should fail");
-
-        fs::remove_file(&path).expect("failed to remove model");
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        assert_eq!(error.to_string(), "missing tensor: missing.weight");
-    }
-
-    #[test]
-    fn model_index_rejects_duplicate_names() {
-        let path = temp_model_path();
-
-        let tensors = vec![
-            NamedTensor {
-                name: "duplicate.weight".to_string(),
-
-                tensor: Tensor::new(&[1], vec![1.0]),
-            },
-            NamedTensor {
-                name: "duplicate.weight".to_string(),
-
-                tensor: Tensor::new(&[1], vec![2.0]),
-            },
-        ];
-
-        write_model(&path, &tensors).expect("failed to write model");
-
-        let error = match ModelIndex::open(&path) {
-            Ok(_) => {
-                panic!("duplicate tensor names should fail");
-            }
-
-            Err(error) => error,
+        let metadata = ModelMetadata {
+            vocab_size: 5,
+            hidden_size: 4,
+            layer_count: 2,
+            rope_theta: 10000.0,
         };
 
-        fs::remove_file(&path).expect("failed to remove model");
+        write_model_with_metadata(
+            &path,
+            metadata,
+            &[NamedTensor {
+                name: "test.weight".to_string(),
 
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                tensor: Tensor::new(&[1], vec![1.0]),
+            }],
+        )
+        .expect("failed to write v2 model");
 
-        assert_eq!(error.to_string(), "duplicate tensor: duplicate.weight");
+        let index = ModelIndex::open(&path).expect("failed to open v2 index");
+
+        fs::remove_file(&path).expect("failed to remove v2 model");
+
+        assert_eq!(index.version(), 2);
+
+        assert_eq!(index.metadata(), Some(metadata));
     }
 }

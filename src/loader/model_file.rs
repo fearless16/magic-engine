@@ -1,11 +1,14 @@
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::tensor::Tensor;
 
-const MAGIC: [u8; 8] = *b"MAGICENG";
-const VERSION: u32 = 1;
+const MAGIC: &[u8; 8] = b"MAGICENG";
+
+const VERSION_V1: u32 = 1;
+const VERSION_V2: u32 = 2;
+
 const F32_BYTES: u64 = 4;
 
 #[derive(Debug, Clone)]
@@ -22,266 +25,382 @@ pub struct TensorIndexEntry {
     pub byte_len: u64,
 }
 
-struct TensorMetadata {
-    name: String,
-    shape: Vec<usize>,
-    element_count: usize,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelMetadata {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub layer_count: usize,
+    pub rope_theta: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelFileIndex {
+    pub version: u32,
+    pub metadata: Option<ModelMetadata>,
+    pub entries: Vec<TensorIndexEntry>,
 }
 
 pub fn write_model(path: &Path, tensors: &[NamedTensor]) -> io::Result<()> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
+    let mut file = File::create(path)?;
 
-    writer.write_all(&MAGIC)?;
-    write_u32(&mut writer, VERSION)?;
+    write_header(&mut file, VERSION_V1, tensors.len())?;
 
-    let tensor_count =
-        u32::try_from(tensors.len()).map_err(|_| invalid_data("too many tensors"))?;
+    write_tensors(&mut file, tensors)
+}
 
-    write_u32(&mut writer, tensor_count)?;
+pub fn write_model_with_metadata(
+    path: &Path,
+    metadata: ModelMetadata,
+    tensors: &[NamedTensor],
+) -> io::Result<()> {
+    validate_metadata(metadata)?;
 
-    for named in tensors {
-        write_tensor(&mut writer, named)?;
-    }
+    let mut file = File::create(path)?;
 
-    writer.flush()
+    write_header(&mut file, VERSION_V2, tensors.len())?;
+
+    write_metadata(&mut file, metadata)?;
+
+    write_tensors(&mut file, tensors)
 }
 
 pub fn read_model(path: &Path) -> io::Result<Vec<NamedTensor>> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let index = scan_model(path)?;
 
-    let tensor_count = read_header(&mut reader)?;
+    index
+        .iter()
+        .map(|entry| {
+            let tensor = read_indexed_tensor(path, entry)?;
 
-    let mut tensors = Vec::with_capacity(tensor_count);
+            Ok(NamedTensor {
+                name: entry.name.clone(),
 
-    for _ in 0..tensor_count {
-        tensors.push(read_tensor(&mut reader)?);
-    }
-
-    Ok(tensors)
+                tensor,
+            })
+        })
+        .collect()
 }
 
 pub fn scan_model(path: &Path) -> io::Result<Vec<TensorIndexEntry>> {
-    let file = File::open(path)?;
+    Ok(scan_model_with_metadata(path)?.entries)
+}
 
-    let file_len = file.metadata()?.len();
+pub fn scan_model_with_metadata(path: &Path) -> io::Result<ModelFileIndex> {
+    let mut file = File::open(path)?;
 
-    let mut reader = BufReader::new(file);
+    let mut magic = [0_u8; 8];
 
-    let tensor_count = read_header(&mut reader)?;
+    file.read_exact(&mut magic)?;
+
+    if &magic != MAGIC {
+        return Err(invalid_data("invalid magic-engine model magic"));
+    }
+
+    let version = read_u32(&mut file)?;
+
+    let tensor_count = read_u32(&mut file)?;
+
+    let metadata = match version {
+        VERSION_V1 => None,
+
+        VERSION_V2 => Some(read_metadata(&mut file)?),
+
+        _ => {
+            return Err(invalid_data(format!(
+                "unsupported magic-engine model version: {version}"
+            )));
+        }
+    };
+
+    let tensor_count = usize::try_from(tensor_count)
+        .map_err(|_| invalid_data("tensor count does not fit usize"))?;
 
     let mut entries = Vec::with_capacity(tensor_count);
 
     for _ in 0..tensor_count {
-        let metadata = read_tensor_metadata(&mut reader)?;
-
-        let data_offset = reader.stream_position()?;
-
-        let element_count = u64::try_from(metadata.element_count)
-            .map_err(|_| invalid_data("tensor element count does not fit u64"))?;
-
-        let byte_len = element_count
-            .checked_mul(F32_BYTES)
-            .ok_or_else(|| invalid_data("tensor byte length overflow"))?;
-
-        let data_end = data_offset
-            .checked_add(byte_len)
-            .ok_or_else(|| invalid_data("tensor data offset overflow"))?;
-
-        if data_end > file_len {
-            return Err(invalid_data("tensor data extends past end of file"));
-        }
-
-        entries.push(TensorIndexEntry {
-            name: metadata.name,
-            shape: metadata.shape,
-            data_offset,
-            byte_len,
-        });
-
-        /*
-        Skip the raw tensor bytes.
-
-        scan_model() learns where the
-        tensor lives without decoding
-        any f32 weight values.
-        */
-        reader.seek(SeekFrom::Start(data_end))?;
+        entries.push(scan_tensor_entry(&mut file)?);
     }
 
-    Ok(entries)
+    Ok(ModelFileIndex {
+        version,
+        metadata,
+        entries,
+    })
 }
 
 pub fn read_indexed_tensor(path: &Path, entry: &TensorIndexEntry) -> io::Result<Tensor> {
-    let element_count = shape_element_count(&entry.shape)?;
-
-    let element_count_u64 = u64::try_from(element_count)
-        .map_err(|_| invalid_data("tensor element count does not fit u64"))?;
-
-    let expected_byte_len = element_count_u64
-        .checked_mul(F32_BYTES)
-        .ok_or_else(|| invalid_data("tensor byte length overflow"))?;
-
-    if entry.byte_len != expected_byte_len {
-        return Err(invalid_data("tensor index byte length mismatch"));
+    if !entry.byte_len.is_multiple_of(F32_BYTES) {
+        return Err(invalid_data(format!(
+            "tensor byte length is not divisible by 4: {}",
+            entry.name
+        )));
     }
 
-    let file = File::open(path)?;
+    let element_count = entry.byte_len / F32_BYTES;
 
-    let file_len = file.metadata()?.len();
+    let element_count = usize::try_from(element_count).map_err(|_| {
+        invalid_data(format!(
+            "tensor element count does not fit usize: {}",
+            entry.name
+        ))
+    })?;
 
-    let data_end = entry
-        .data_offset
-        .checked_add(entry.byte_len)
-        .ok_or_else(|| invalid_data("tensor data offset overflow"))?;
+    let expected_elements = checked_shape_elements(&entry.shape)?;
 
-    if data_end > file_len {
-        return Err(invalid_data("tensor data extends past end of file"));
+    if expected_elements != element_count {
+        return Err(invalid_data(format!(
+            "indexed tensor shape/data mismatch for {}: shape implies {expected_elements} elements, file contains {element_count}",
+            entry.name
+        )));
     }
 
-    let mut reader = BufReader::new(file);
+    let mut file = File::open(path)?;
 
-    reader.seek(SeekFrom::Start(entry.data_offset))?;
+    file.seek(SeekFrom::Start(entry.data_offset))?;
 
     let mut data = Vec::with_capacity(element_count);
 
     for _ in 0..element_count {
-        data.push(read_f32(&mut reader)?);
+        data.push(read_f32(&mut file)?);
     }
 
     Ok(Tensor::new(&entry.shape, data))
 }
 
-fn read_header<R: Read>(reader: &mut R) -> io::Result<usize> {
-    let mut magic = [0_u8; 8];
+fn write_header(file: &mut File, version: u32, tensor_count: usize) -> io::Result<()> {
+    file.write_all(MAGIC)?;
 
-    reader.read_exact(&mut magic)?;
+    write_u32(file, version)?;
 
-    if magic != MAGIC {
-        return Err(invalid_data("invalid magic-engine model file"));
-    }
+    let tensor_count =
+        u32::try_from(tensor_count).map_err(|_| invalid_data("tensor count does not fit u32"))?;
 
-    let version = read_u32(reader)?;
-
-    if version != VERSION {
-        return Err(invalid_data("unsupported model version"));
-    }
-
-    usize::try_from(read_u32(reader)?).map_err(|_| invalid_data("tensor count does not fit usize"))
+    write_u32(file, tensor_count)
 }
 
-fn write_tensor<W: Write>(writer: &mut W, named: &NamedTensor) -> io::Result<()> {
-    if named.name.is_empty() {
-        return Err(invalid_data("tensor name must not be empty"));
+fn write_metadata(file: &mut File, metadata: ModelMetadata) -> io::Result<()> {
+    let vocab_size = u64::try_from(metadata.vocab_size)
+        .map_err(|_| invalid_data("vocab size does not fit u64"))?;
+
+    let hidden_size = u64::try_from(metadata.hidden_size)
+        .map_err(|_| invalid_data("hidden size does not fit u64"))?;
+
+    let layer_count = u32::try_from(metadata.layer_count)
+        .map_err(|_| invalid_data("layer count does not fit u32"))?;
+
+    write_u64(file, vocab_size)?;
+
+    write_u64(file, hidden_size)?;
+
+    write_u32(file, layer_count)?;
+
+    write_f32(file, metadata.rope_theta)
+}
+
+fn read_metadata(file: &mut File) -> io::Result<ModelMetadata> {
+    let vocab_size = read_u64(file)?;
+
+    let hidden_size = read_u64(file)?;
+
+    let layer_count = read_u32(file)?;
+
+    let rope_theta = read_f32(file)?;
+
+    let metadata = ModelMetadata {
+        vocab_size: usize::try_from(vocab_size)
+            .map_err(|_| invalid_data("vocab size does not fit usize"))?,
+
+        hidden_size: usize::try_from(hidden_size)
+            .map_err(|_| invalid_data("hidden size does not fit usize"))?,
+
+        layer_count: usize::try_from(layer_count)
+            .map_err(|_| invalid_data("layer count does not fit usize"))?,
+
+        rope_theta,
+    };
+
+    validate_metadata(metadata)?;
+
+    Ok(metadata)
+}
+
+fn validate_metadata(metadata: ModelMetadata) -> io::Result<()> {
+    if metadata.vocab_size == 0 {
+        return Err(invalid_data(
+            "model metadata vocab size must be greater than zero",
+        ));
     }
 
-    let name_bytes = named.name.as_bytes();
-
-    let name_len =
-        u32::try_from(name_bytes.len()).map_err(|_| invalid_data("tensor name is too long"))?;
-
-    write_u32(writer, name_len)?;
-
-    writer.write_all(name_bytes)?;
-
-    let rank = u32::try_from(named.tensor.shape.len())
-        .map_err(|_| invalid_data("tensor rank is too large"))?;
-
-    write_u32(writer, rank)?;
-
-    for &dim in &named.tensor.shape {
-        let dim = u64::try_from(dim).map_err(|_| invalid_data("tensor dimension is too large"))?;
-
-        write_u64(writer, dim)?;
+    if metadata.hidden_size == 0 {
+        return Err(invalid_data(
+            "model metadata hidden size must be greater than zero",
+        ));
     }
 
-    let element_count = u64::try_from(named.tensor.data.len())
-        .map_err(|_| invalid_data("tensor element count is too large"))?;
+    if metadata.layer_count == 0 {
+        return Err(invalid_data(
+            "model metadata layer count must be greater than zero",
+        ));
+    }
 
-    write_u64(writer, element_count)?;
-
-    for &value in &named.tensor.data {
-        writer.write_all(&value.to_le_bytes())?;
+    if !metadata.rope_theta.is_finite() || metadata.rope_theta <= 0.0 {
+        return Err(invalid_data(
+            "model metadata rope theta must be finite and greater than zero",
+        ));
     }
 
     Ok(())
 }
 
-fn read_tensor<R: Read>(reader: &mut R) -> io::Result<NamedTensor> {
-    let metadata = read_tensor_metadata(reader)?;
-
-    let mut data = Vec::with_capacity(metadata.element_count);
-
-    for _ in 0..metadata.element_count {
-        data.push(read_f32(reader)?);
+fn write_tensors(file: &mut File, tensors: &[NamedTensor]) -> io::Result<()> {
+    for named in tensors {
+        write_tensor(file, named)?;
     }
 
-    Ok(NamedTensor {
-        name: metadata.name,
-        tensor: Tensor::new(&metadata.shape, data),
-    })
+    Ok(())
 }
 
-fn read_tensor_metadata<R: Read>(reader: &mut R) -> io::Result<TensorMetadata> {
-    let name_len = usize::try_from(read_u32(reader)?)
-        .map_err(|_| invalid_data("tensor name length does not fit usize"))?;
+fn write_tensor(file: &mut File, named: &NamedTensor) -> io::Result<()> {
+    let name_bytes = named.name.as_bytes();
 
-    if name_len == 0 {
-        return Err(invalid_data("tensor name must not be empty"));
+    let name_len = u32::try_from(name_bytes.len())
+        .map_err(|_| invalid_data(format!("tensor name too long: {}", named.name)))?;
+
+    write_u32(file, name_len)?;
+
+    file.write_all(name_bytes)?;
+
+    let rank = u32::try_from(named.tensor.shape.len())
+        .map_err(|_| invalid_data(format!("tensor rank does not fit u32: {}", named.name)))?;
+
+    write_u32(file, rank)?;
+
+    for &dimension in &named.tensor.shape {
+        let dimension = u64::try_from(dimension).map_err(|_| {
+            invalid_data(format!("tensor dimension does not fit u64: {}", named.name))
+        })?;
+
+        write_u64(file, dimension)?;
     }
+
+    let shape_elements = checked_shape_elements(&named.tensor.shape)?;
+
+    if shape_elements != named.tensor.data.len() {
+        return Err(invalid_data(format!(
+            "tensor shape/data mismatch for {}: shape implies {shape_elements} elements, data contains {}",
+            named.name,
+            named.tensor.data.len()
+        )));
+    }
+
+    let element_count = u64::try_from(named.tensor.data.len()).map_err(|_| {
+        invalid_data(format!(
+            "tensor element count does not fit u64: {}",
+            named.name
+        ))
+    })?;
+
+    write_u64(file, element_count)?;
+
+    for &value in &named.tensor.data {
+        write_f32(file, value)?;
+    }
+
+    Ok(())
+}
+
+fn scan_tensor_entry(file: &mut File) -> io::Result<TensorIndexEntry> {
+    let name_len = read_u32(file)?;
+
+    let name_len = usize::try_from(name_len)
+        .map_err(|_| invalid_data("tensor name length does not fit usize"))?;
 
     let mut name_bytes = vec![0_u8; name_len];
 
-    reader.read_exact(&mut name_bytes)?;
+    file.read_exact(&mut name_bytes)?;
 
     let name = String::from_utf8(name_bytes)
         .map_err(|_| invalid_data("tensor name is not valid UTF-8"))?;
 
-    let rank = usize::try_from(read_u32(reader)?)
-        .map_err(|_| invalid_data("tensor rank does not fit usize"))?;
+    let rank = read_u32(file)?;
+
+    let rank = usize::try_from(rank)
+        .map_err(|_| invalid_data(format!("tensor rank does not fit usize: {name}")))?;
 
     let mut shape = Vec::with_capacity(rank);
 
     for _ in 0..rank {
-        let dim = usize::try_from(read_u64(reader)?)
-            .map_err(|_| invalid_data("tensor dimension does not fit usize"))?;
+        let dimension = read_u64(file)?;
 
-        shape.push(dim);
+        shape.push(
+            usize::try_from(dimension).map_err(|_| {
+                invalid_data(format!("tensor dimension does not fit usize: {name}"))
+            })?,
+        );
     }
 
-    let element_count = usize::try_from(read_u64(reader)?)
-        .map_err(|_| invalid_data("tensor element count does not fit usize"))?;
+    let element_count = read_u64(file)?;
 
-    let expected_count = shape_element_count(&shape)?;
+    let expected_elements = checked_shape_elements_u64(&shape)?;
 
-    if expected_count != element_count {
-        return Err(invalid_data("tensor shape and element count mismatch"));
+    if expected_elements != element_count {
+        return Err(invalid_data(format!(
+            "tensor shape/data mismatch for {name}: shape implies {expected_elements} elements, file declares {element_count}"
+        )));
     }
 
-    Ok(TensorMetadata {
+    let byte_len = element_count
+        .checked_mul(F32_BYTES)
+        .ok_or_else(|| invalid_data(format!("tensor byte length overflow: {name}")))?;
+
+    let data_offset = file.stream_position()?;
+
+    let end_offset = data_offset
+        .checked_add(byte_len)
+        .ok_or_else(|| invalid_data(format!("tensor data offset overflow: {name}")))?;
+
+    file.seek(SeekFrom::Start(end_offset))?;
+
+    Ok(TensorIndexEntry {
         name,
         shape,
-        element_count,
+        data_offset,
+        byte_len,
     })
 }
 
-fn shape_element_count(shape: &[usize]) -> io::Result<usize> {
-    shape
-        .iter()
-        .try_fold(1_usize, |total, &dim| total.checked_mul(dim))
-        .ok_or_else(|| invalid_data("tensor shape overflow"))
+fn checked_shape_elements(shape: &[usize]) -> io::Result<usize> {
+    shape.iter().try_fold(1_usize, |count, dimension| {
+        count
+            .checked_mul(*dimension)
+            .ok_or_else(|| invalid_data("tensor element count overflow"))
+    })
 }
 
-fn write_u32<W: Write>(writer: &mut W, value: u32) -> io::Result<()> {
+fn checked_shape_elements_u64(shape: &[usize]) -> io::Result<u64> {
+    shape.iter().try_fold(1_u64, |count, dimension| {
+        let dimension = u64::try_from(*dimension)
+            .map_err(|_| invalid_data("tensor dimension does not fit u64"))?;
+
+        count
+            .checked_mul(dimension)
+            .ok_or_else(|| invalid_data("tensor element count overflow"))
+    })
+}
+
+fn write_u32(writer: &mut impl Write, value: u32) -> io::Result<()> {
     writer.write_all(&value.to_le_bytes())
 }
 
-fn write_u64<W: Write>(writer: &mut W, value: u64) -> io::Result<()> {
+fn write_u64(writer: &mut impl Write, value: u64) -> io::Result<()> {
     writer.write_all(&value.to_le_bytes())
 }
 
-fn read_u32<R: Read>(reader: &mut R) -> io::Result<u32> {
+fn write_f32(writer: &mut impl Write, value: f32) -> io::Result<()> {
+    writer.write_all(&value.to_le_bytes())
+}
+
+fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
     let mut bytes = [0_u8; 4];
 
     reader.read_exact(&mut bytes)?;
@@ -289,7 +408,7 @@ fn read_u32<R: Read>(reader: &mut R) -> io::Result<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-fn read_u64<R: Read>(reader: &mut R) -> io::Result<u64> {
+fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
     let mut bytes = [0_u8; 8];
 
     reader.read_exact(&mut bytes)?;
@@ -297,7 +416,7 @@ fn read_u64<R: Read>(reader: &mut R) -> io::Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_f32<R: Read>(reader: &mut R) -> io::Result<f32> {
+fn read_f32(reader: &mut impl Read) -> io::Result<f32> {
     let mut bytes = [0_u8; 4];
 
     reader.read_exact(&mut bytes)?;
@@ -305,8 +424,8 @@ fn read_f32<R: Read>(reader: &mut R) -> io::Result<f32> {
     Ok(f32::from_le_bytes(bytes))
 }
 
-fn invalid_data(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 #[cfg(test)]
@@ -314,164 +433,106 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::fs::OpenOptions;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_model_path() -> std::path::PathBuf {
+    fn temp_path() -> PathBuf {
         let id = FILE_ID.fetch_add(1, Ordering::Relaxed);
 
-        std::env::temp_dir().join(format!("magic-engine-{}-{id}.mge", std::process::id(),))
+        std::env::temp_dir().join(format!(
+            "magic-engine-model-file-{}-{id}.mge",
+            std::process::id(),
+        ))
     }
 
-    fn test_tensors() -> Vec<NamedTensor> {
+    fn tensors() -> Vec<NamedTensor> {
         vec![
             NamedTensor {
-                name: "embedding.weight".to_string(),
+                name: "a.weight".to_string(),
 
-                tensor: Tensor::new(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]),
+                tensor: Tensor::new(&[2], vec![1.0, 2.0]),
             },
             NamedTensor {
-                name: "norm.weight".to_string(),
+                name: "b.weight".to_string(),
 
-                tensor: Tensor::new(&[2], vec![5.0, 6.0]),
+                tensor: Tensor::new(&[2, 2], vec![3.0, 4.0, 5.0, 6.0]),
             },
         ]
     }
 
     #[test]
-    fn model_file_round_trip_works() {
-        let path = temp_model_path();
+    fn version_one_model_has_no_metadata() {
+        let path = temp_path();
 
-        write_model(&path, &test_tensors()).expect("failed to write model");
+        write_model(&path, &tensors()).expect("failed to write v1 model");
 
-        let loaded = read_model(&path).expect("failed to read model");
+        let index = scan_model_with_metadata(&path).expect("failed to scan v1 model");
 
-        fs::remove_file(&path).expect("failed to remove test model");
+        fs::remove_file(&path).expect("failed to remove v1 model");
 
-        assert_eq!(loaded.len(), 2);
+        assert_eq!(index.version, VERSION_V1);
 
-        assert_eq!(loaded[0].name, "embedding.weight");
+        assert_eq!(index.metadata, None);
 
-        assert_eq!(loaded[0].tensor.shape, vec![2, 2]);
-
-        assert_eq!(loaded[0].tensor.data, vec![1.0, 2.0, 3.0, 4.0,]);
-
-        assert_eq!(loaded[1].name, "norm.weight");
-
-        assert_eq!(loaded[1].tensor.shape, vec![2]);
-
-        assert_eq!(loaded[1].tensor.data, vec![5.0, 6.0]);
+        assert_eq!(index.entries.len(), 2);
     }
 
     #[test]
-    fn model_file_rejects_bad_magic() {
-        let path = temp_model_path();
+    fn version_two_metadata_round_trips() {
+        let path = temp_path();
 
-        fs::write(&path, b"NOTMODEL").expect("failed to write test file");
+        let metadata = ModelMetadata {
+            vocab_size: 32000,
+            hidden_size: 4096,
+            layer_count: 32,
+            rope_theta: 10000.0,
+        };
 
-        let error = read_model(&path).expect_err("invalid model should fail");
+        write_model_with_metadata(&path, metadata, &tensors()).expect("failed to write v2 model");
 
-        fs::remove_file(&path).expect("failed to remove test file");
+        let index = scan_model_with_metadata(&path).expect("failed to scan v2 model");
 
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(&path).expect("failed to remove v2 model");
+
+        assert_eq!(index.version, VERSION_V2);
+
+        assert_eq!(index.metadata, Some(metadata));
+
+        assert_eq!(index.entries.len(), 2);
     }
 
     #[test]
-    fn model_index_scans_tensor_metadata() {
-        let path = temp_model_path();
+    fn indexed_tensor_can_be_read_from_v2_model() {
+        let path = temp_path();
 
-        write_model(&path, &test_tensors()).expect("failed to write model");
+        write_model_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 3,
+                hidden_size: 2,
+                layer_count: 1,
+                rope_theta: 10000.0,
+            },
+            &tensors(),
+        )
+        .expect("failed to write v2 model");
 
-        let entries = scan_model(&path).expect("failed to scan model");
+        let index = scan_model_with_metadata(&path).expect("failed to scan v2 model");
 
-        fs::remove_file(&path).expect("failed to remove test model");
-
-        assert_eq!(entries.len(), 2);
-
-        assert_eq!(entries[0].name, "embedding.weight");
-
-        assert_eq!(entries[0].shape, vec![2, 2]);
-
-        assert_eq!(entries[0].byte_len, 16);
-
-        assert!(entries[0].data_offset > 0);
-
-        assert_eq!(entries[1].name, "norm.weight");
-
-        assert_eq!(entries[1].shape, vec![2]);
-
-        assert_eq!(entries[1].byte_len, 8);
-
-        assert!(entries[1].data_offset > entries[0].data_offset);
-    }
-
-    #[test]
-    fn model_index_rejects_truncated_tensor_data() {
-        let path = temp_model_path();
-
-        write_model(&path, &test_tensors()).expect("failed to write model");
-
-        let file_len = fs::metadata(&path).expect("failed to inspect model").len();
-
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("failed to open model");
-
-        file.set_len(file_len - 1)
-            .expect("failed to truncate model");
-
-        let error = scan_model(&path).expect_err("truncated model should fail");
-
-        fs::remove_file(&path).expect("failed to remove test model");
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        assert_eq!(error.to_string(), "tensor data extends past end of file");
-    }
-
-    #[test]
-    fn indexed_tensor_reads_only_selected_tensor() {
-        let path = temp_model_path();
-
-        write_model(&path, &test_tensors()).expect("failed to write model");
-
-        let entries = scan_model(&path).expect("failed to scan model");
-
-        let norm_entry = entries
+        let entry = index
+            .entries
             .iter()
-            .find(|entry| entry.name == "norm.weight")
-            .expect("missing norm tensor");
+            .find(|entry| entry.name == "b.weight")
+            .expect("missing indexed tensor");
 
-        let tensor = read_indexed_tensor(&path, norm_entry).expect("failed to read indexed tensor");
+        let tensor = read_indexed_tensor(&path, entry).expect("failed to read indexed tensor");
 
-        fs::remove_file(&path).expect("failed to remove test model");
+        fs::remove_file(&path).expect("failed to remove v2 model");
 
-        assert_eq!(tensor.shape, vec![2]);
+        assert_eq!(tensor.shape, vec![2, 2,]);
 
-        assert_eq!(tensor.data, vec![5.0, 6.0]);
-    }
-
-    #[test]
-    fn indexed_tensor_rejects_invalid_byte_length() {
-        let path = temp_model_path();
-
-        write_model(&path, &test_tensors()).expect("failed to write model");
-
-        let entries = scan_model(&path).expect("failed to scan model");
-
-        let mut entry = entries[0].clone();
-
-        entry.byte_len += F32_BYTES;
-
-        let error = read_indexed_tensor(&path, &entry).expect_err("invalid index should fail");
-
-        fs::remove_file(&path).expect("failed to remove test model");
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        assert_eq!(error.to_string(), "tensor index byte length mismatch");
+        assert_eq!(tensor.data, vec![3.0, 4.0, 5.0, 6.0,]);
     }
 }

@@ -254,8 +254,68 @@ fn build_transformer_block(
 
     Ok(TransformerBlock::new(attention_block, ffn_block))
 }
-
 fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
+    if let Some(metadata) = index.metadata() {
+        if metadata.vocab_size == 0 {
+            return Err(invalid_data(
+                "model metadata vocab size must be greater than zero",
+            ));
+        }
+
+        if metadata.hidden_size == 0 {
+            return Err(invalid_data(
+                "model metadata hidden size must be greater than zero",
+            ));
+        }
+
+        if metadata.layer_count == 0 {
+            return Err(invalid_data(
+                "model metadata layer count must be greater than zero",
+            ));
+        }
+
+        if !metadata.hidden_size.is_multiple_of(2) {
+            return Err(invalid_data(format!(
+                "model hidden size must be even for current RoPE implementation, got {}",
+                metadata.hidden_size
+            )));
+        }
+
+        if !metadata.rope_theta.is_finite() || metadata.rope_theta <= 0.0 {
+            return Err(invalid_data(
+                "model rope theta must be finite and greater than zero",
+            ));
+        }
+
+        let detected_layers = transformer_layer_count(index)?;
+
+        if detected_layers != metadata.layer_count {
+            return Err(invalid_data(format!(
+                "model metadata layer count mismatch: metadata says {}, tensor structure contains {detected_layers}",
+                metadata.layer_count
+            )));
+        }
+
+        let spec = ModelSpec {
+            vocab_size: metadata.vocab_size,
+
+            hidden_size: metadata.hidden_size,
+
+            layer_count: metadata.layer_count,
+        };
+
+        validate_model_spec(index, spec)?;
+
+        return Ok(spec);
+    }
+
+    /*
+    Legacy .mge V1 compatibility.
+
+    V1 files did not contain metadata, so
+    structural values must still be inferred
+    from tensor shapes and names.
+    */
     let embedding = index
         .get("tok_embeddings.weight")
         .ok_or_else(|| invalid_data("missing tensor: tok_embeddings.weight"))?;
@@ -279,13 +339,6 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
         return Err(invalid_data("model hidden size must be greater than zero"));
     }
 
-    /*
-    Current RoPE implementation operates on
-    pairs of hidden values.
-
-    This is a runtime architecture constraint,
-    not a loader hardcode.
-    */
     if !hidden_size.is_multiple_of(2) {
         return Err(invalid_data(format!(
             "model hidden size must be even for current RoPE implementation, got {hidden_size}"
@@ -304,7 +357,6 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
 
     Ok(spec)
 }
-
 fn validate_model_spec(index: &ModelIndex, spec: ModelSpec) -> io::Result<()> {
     let embedding_shape = [spec.vocab_size, spec.hidden_size];
 
