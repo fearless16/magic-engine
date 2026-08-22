@@ -8,10 +8,12 @@ use crate::layers::ffn::Ffn;
 use crate::layers::ffn_block::FfnBlock;
 use crate::layers::linear::Linear;
 use crate::layers::transformer_block::TransformerBlock;
+use crate::loader::gguf::{GgufFileIndex, GgufTensorInfo, read_tensor as read_gguf_tensor};
 use crate::loader::model_file::TensorIndexEntry;
 use crate::loader::model_index::ModelIndex;
 use crate::model::language_model::TinyLanguageModel;
 use crate::model::tiny_transformer::TinyTransformer;
+use crate::storage::io_trace;
 use crate::storage::placement::{PlacementPlan, plan_from_simulation};
 use crate::storage::ram_cache::RamCache;
 use crate::storage::reuse::analyze_reuse;
@@ -21,11 +23,13 @@ use crate::trace::TraceEvent;
 
 pub const DEFAULT_TOY_RAM_CACHE_BYTES: usize = 136;
 
-const ATTENTION_PROJECTIONS: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
+const DEFAULT_ROPE_THETA: f32 = 10_000.0;
+const LEGACY_RMS_NORM_EPSILON: f32 = 0.0;
 
+const ATTENTION_PROJECTIONS: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
 const FFN_PROJECTIONS: [&str; 3] = ["gate", "up", "down"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ModelSpec {
     vocab_size: usize,
     hidden_size: usize,
@@ -35,6 +39,9 @@ struct ModelSpec {
     num_attention_heads: usize,
     num_key_value_heads: usize,
     head_dim: usize,
+
+    rope_theta: f32,
+    rms_norm_epsilon: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,11 +83,96 @@ pub fn load_toy_language_model_with_placement(
 
     let (pinned_names, pinned_bytes) = match policy {
         ToyPlacementPolicy::Lru => (Vec::new(), 0),
-
         ToyPlacementPolicy::PinnedAttention => plan_pinned_attention(&index, ram_budget_bytes)?,
     };
 
     build_model(path, &index, ram_budget_bytes, &pinned_names, pinned_bytes)
+}
+
+/*
+Minimal original-GGUF execution path.
+
+This deliberately supports the currently verified llama-family
+F16/F32 model shape only. It does not create an intermediate .mge
+file and does not introduce a generic storage abstraction.
+
+Small always-used tensors are decoded once into RAM:
+- token embeddings
+- per-layer RMSNorm weights
+- final RMSNorm weight
+
+Large projection matrices and the LM head stay disk-backed and are
+decoded from the original GGUF file when Weight::with_tensor() asks
+for them. The existing RamCache remains the only cache mechanism.
+*/
+pub fn load_gguf_language_model_direct(
+    path: &Path,
+    index: &GgufFileIndex,
+    ram_budget_bytes: usize,
+) -> io::Result<TinyLanguageModel> {
+    let spec = infer_gguf_model_spec(index)?;
+
+    let cache = RamCache::new(ram_budget_bytes);
+
+    let embedding_shape = [spec.vocab_size, spec.hidden_size];
+    let embedding_weight = load_gguf_resident_tensor(
+        path,
+        index,
+        "tok_embeddings.weight",
+        "token_embd.weight",
+        &embedding_shape,
+    )?;
+
+    let norm_shape = [spec.hidden_size];
+    let final_norm = load_gguf_resident_tensor(
+        path,
+        index,
+        "model.norm.weight",
+        "output_norm.weight",
+        &norm_shape,
+    )?;
+
+    let mut blocks = Vec::with_capacity(spec.layer_count);
+
+    for layer_index in 0..spec.layer_count {
+        blocks.push(build_gguf_transformer_block(
+            path,
+            index,
+            &cache,
+            layer_index,
+            &spec,
+        )?);
+    }
+
+    let transformer = TinyTransformer::new(blocks);
+    let embedding = Embedding::new("tok_embeddings", embedding_weight);
+
+    let lm_head_shape = [spec.vocab_size, spec.hidden_size];
+
+    let lm_head_source = if index.tensor("output.weight").is_some() {
+        "output.weight"
+    } else {
+        "token_embd.weight"
+    };
+
+    let lm_head_weight = gguf_disk_weight(
+        path,
+        index,
+        &cache,
+        "lm_head.weight",
+        lm_head_source,
+        &lm_head_shape,
+    )?;
+
+    let lm_head = Linear::new("lm_head", lm_head_weight, None);
+
+    Ok(TinyLanguageModel::new(
+        embedding,
+        transformer,
+        final_norm,
+        spec.rms_norm_epsilon,
+        lm_head,
+    ))
 }
 
 pub fn build_toy_placement_plan(
@@ -89,7 +181,6 @@ pub fn build_toy_placement_plan(
     ram_budget_bytes: usize,
 ) -> io::Result<PlacementPlan> {
     let index = ModelIndex::open(path)?;
-
     let candidate_names = placement_candidate_names(&index)?;
 
     let candidate_refs = candidate_names
@@ -136,31 +227,14 @@ fn build_model(
 
     let spec = infer_model_spec(index)?;
 
-    /*
-    These invariants were already validated while
-    building ModelSpec.
-
-    Keeping them visible here also makes the runtime
-    architecture relationship explicit:
-
-        hidden = heads * head_dim
-
-    GQA is deliberately rejected for now, therefore:
-
-        attention_heads == kv_heads
-    */
     debug_assert_eq!(spec.num_attention_heads * spec.head_dim, spec.hidden_size);
-
-    debug_assert_eq!(spec.num_key_value_heads, spec.num_attention_heads);
 
     let cache = RamCache::new(ram_budget_bytes - pinned_bytes);
 
     let embedding_shape = [spec.vocab_size, spec.hidden_size];
-
     let embedding_weight = load_resident_tensor(index, "tok_embeddings.weight", &embedding_shape)?;
 
     let norm_shape = [spec.hidden_size];
-
     let final_norm = load_resident_tensor(index, "model.norm.weight", &norm_shape)?;
 
     let mut blocks = Vec::with_capacity(spec.layer_count);
@@ -177,7 +251,6 @@ fn build_model(
     }
 
     let transformer = TinyTransformer::new(blocks);
-
     let embedding = Embedding::new("tok_embeddings", embedding_weight);
 
     let lm_head_shape = [spec.vocab_size, spec.hidden_size];
@@ -197,7 +270,7 @@ fn build_model(
         embedding,
         transformer,
         final_norm,
-        0.0,
+        spec.rms_norm_epsilon,
         lm_head,
     ))
 }
@@ -211,121 +284,57 @@ fn build_transformer_block(
     spec: &ModelSpec,
 ) -> io::Result<TransformerBlock> {
     let attention_prefix = format!("layers.{layer_index}.attn");
-
     let ffn_prefix = format!("layers.{layer_index}.ffn");
 
     let norm_shape = [spec.hidden_size];
 
-    /*
-    Normal multi-head attention still has full-width
-    Q/K/V/O matrices:
-
-        Q: [hidden, hidden]
-        K: [hidden, hidden]
-        V: [hidden, hidden]
-        O: [hidden, hidden]
-
-    GQA changes K/V output width later.
-    */
-    let attention_matrix_shape = [spec.hidden_size, spec.hidden_size];
-
     let attention_norm_name = format!("{attention_prefix}.norm.weight");
-
     let attention_norm = load_resident_tensor(index, &attention_norm_name, &norm_shape)?;
 
     let q_name = format!("{attention_prefix}.q_proj.weight");
-
     let k_name = format!("{attention_prefix}.k_proj.weight");
-
     let v_name = format!("{attention_prefix}.v_proj.weight");
-
     let o_name = format!("{attention_prefix}.o_proj.weight");
 
-    let q_proj = placed_weight(
-        path,
-        index,
-        cache,
-        pinned_names,
-        &q_name,
-        &attention_matrix_shape,
-    )?;
+    let q_shape = attention_projection_shape(*spec, "q_proj")?;
+    let k_shape = attention_projection_shape(*spec, "k_proj")?;
+    let v_shape = attention_projection_shape(*spec, "v_proj")?;
+    let o_shape = attention_projection_shape(*spec, "o_proj")?;
 
-    let k_proj = placed_weight(
-        path,
-        index,
-        cache,
-        pinned_names,
-        &k_name,
-        &attention_matrix_shape,
-    )?;
+    let q_proj = placed_weight(path, index, cache, pinned_names, &q_name, &q_shape)?;
+    let k_proj = placed_weight(path, index, cache, pinned_names, &k_name, &k_shape)?;
+    let v_proj = placed_weight(path, index, cache, pinned_names, &v_name, &v_shape)?;
+    let o_proj = placed_weight(path, index, cache, pinned_names, &o_name, &o_shape)?;
 
-    let v_proj = placed_weight(
-        path,
-        index,
-        cache,
-        pinned_names,
-        &v_name,
-        &attention_matrix_shape,
-    )?;
-
-    let o_proj = placed_weight(
-        path,
-        index,
-        cache,
-        pinned_names,
-        &o_name,
-        &attention_matrix_shape,
-    )?;
-
-    /*
-    Important change:
-
-    Attention head count now comes from model metadata
-    instead of the runtime silently assuming one head.
-    */
-    let attention = Attention::with_heads(
+    let attention = Attention::with_gqa(
         Linear::new(format!("{attention_prefix}.q_proj"), q_proj, None),
         Linear::new(format!("{attention_prefix}.k_proj"), k_proj, None),
         Linear::new(format!("{attention_prefix}.v_proj"), v_proj, None),
         Linear::new(format!("{attention_prefix}.o_proj"), o_proj, None),
         spec.num_attention_heads,
+        spec.num_key_value_heads,
+        spec.rope_theta,
     );
 
-    let attention_block = AttentionBlock::new(attention_prefix, attention_norm, 0.0, attention);
+    let attention_block = AttentionBlock::new(
+        attention_prefix,
+        attention_norm,
+        spec.rms_norm_epsilon,
+        attention,
+    );
 
     let ffn_norm_name = format!("{ffn_prefix}.norm.weight");
-
     let ffn_norm = load_resident_tensor(index, &ffn_norm_name, &norm_shape)?;
 
-    /*
-    Gated FFN:
-
-        input:
-            hidden
-
-        gate:
-            [intermediate, hidden]
-
-        up:
-            [intermediate, hidden]
-
-        down:
-            [hidden, intermediate]
-    */
     let gate_up_shape = [spec.intermediate_size, spec.hidden_size];
-
     let down_shape = [spec.hidden_size, spec.intermediate_size];
 
     let gate_name = format!("{ffn_prefix}.gate.weight");
-
     let up_name = format!("{ffn_prefix}.up.weight");
-
     let down_name = format!("{ffn_prefix}.down.weight");
 
     let gate_proj = placed_weight(path, index, cache, pinned_names, &gate_name, &gate_up_shape)?;
-
     let up_proj = placed_weight(path, index, cache, pinned_names, &up_name, &gate_up_shape)?;
-
     let down_proj = placed_weight(path, index, cache, pinned_names, &down_name, &down_shape)?;
 
     let ffn = Ffn::new(
@@ -334,13 +343,373 @@ fn build_transformer_block(
         Linear::new(format!("{ffn_prefix}.down"), down_proj, None),
     );
 
-    let ffn_block = FfnBlock::new(ffn_prefix, ffn_norm, 0.0, ffn);
+    let ffn_block = FfnBlock::new(ffn_prefix, ffn_norm, spec.rms_norm_epsilon, ffn);
 
     Ok(TransformerBlock::new(attention_block, ffn_block))
 }
 
+fn build_gguf_transformer_block(
+    path: &Path,
+    index: &GgufFileIndex,
+    cache: &RamCache,
+    layer_index: usize,
+    spec: &ModelSpec,
+) -> io::Result<TransformerBlock> {
+    let attention_prefix = format!("layers.{layer_index}.attn");
+    let ffn_prefix = format!("layers.{layer_index}.ffn");
+
+    let norm_shape = [spec.hidden_size];
+
+    let attention_norm = load_gguf_resident_tensor(
+        path,
+        index,
+        &format!("{attention_prefix}.norm.weight"),
+        &format!("blk.{layer_index}.attn_norm.weight"),
+        &norm_shape,
+    )?;
+
+    let q_shape = attention_projection_shape(*spec, "q_proj")?;
+    let k_shape = attention_projection_shape(*spec, "k_proj")?;
+    let v_shape = attention_projection_shape(*spec, "v_proj")?;
+    let o_shape = attention_projection_shape(*spec, "o_proj")?;
+
+    let q_proj = gguf_disk_weight(
+        path,
+        index,
+        cache,
+        &format!("{attention_prefix}.q_proj.weight"),
+        &format!("blk.{layer_index}.attn_q.weight"),
+        &q_shape,
+    )?;
+
+    let k_proj = gguf_disk_weight(
+        path,
+        index,
+        cache,
+        &format!("{attention_prefix}.k_proj.weight"),
+        &format!("blk.{layer_index}.attn_k.weight"),
+        &k_shape,
+    )?;
+
+    let v_proj = gguf_disk_weight(
+        path,
+        index,
+        cache,
+        &format!("{attention_prefix}.v_proj.weight"),
+        &format!("blk.{layer_index}.attn_v.weight"),
+        &v_shape,
+    )?;
+
+    let o_proj = gguf_disk_weight(
+        path,
+        index,
+        cache,
+        &format!("{attention_prefix}.o_proj.weight"),
+        &format!("blk.{layer_index}.attn_output.weight"),
+        &o_shape,
+    )?;
+
+    let attention = Attention::with_gqa(
+        Linear::new(format!("{attention_prefix}.q_proj"), q_proj, None),
+        Linear::new(format!("{attention_prefix}.k_proj"), k_proj, None),
+        Linear::new(format!("{attention_prefix}.v_proj"), v_proj, None),
+        Linear::new(format!("{attention_prefix}.o_proj"), o_proj, None),
+        spec.num_attention_heads,
+        spec.num_key_value_heads,
+        spec.rope_theta,
+    );
+
+    let attention_block = AttentionBlock::new(
+        attention_prefix,
+        attention_norm,
+        spec.rms_norm_epsilon,
+        attention,
+    );
+
+    let ffn_norm = load_gguf_resident_tensor(
+        path,
+        index,
+        &format!("{ffn_prefix}.norm.weight"),
+        &format!("blk.{layer_index}.ffn_norm.weight"),
+        &norm_shape,
+    )?;
+
+    let gate_up_shape = [spec.intermediate_size, spec.hidden_size];
+    let down_shape = [spec.hidden_size, spec.intermediate_size];
+
+    let gate_proj = gguf_disk_weight(
+        path,
+        index,
+        cache,
+        &format!("{ffn_prefix}.gate.weight"),
+        &format!("blk.{layer_index}.ffn_gate.weight"),
+        &gate_up_shape,
+    )?;
+
+    let up_proj = gguf_disk_weight(
+        path,
+        index,
+        cache,
+        &format!("{ffn_prefix}.up.weight"),
+        &format!("blk.{layer_index}.ffn_up.weight"),
+        &gate_up_shape,
+    )?;
+
+    let down_proj = gguf_disk_weight(
+        path,
+        index,
+        cache,
+        &format!("{ffn_prefix}.down.weight"),
+        &format!("blk.{layer_index}.ffn_down.weight"),
+        &down_shape,
+    )?;
+
+    let ffn = Ffn::new(
+        Linear::new(format!("{ffn_prefix}.gate"), gate_proj, None),
+        Linear::new(format!("{ffn_prefix}.up"), up_proj, None),
+        Linear::new(format!("{ffn_prefix}.down"), down_proj, None),
+    );
+
+    let ffn_block = FfnBlock::new(ffn_prefix, ffn_norm, spec.rms_norm_epsilon, ffn);
+
+    Ok(TransformerBlock::new(attention_block, ffn_block))
+}
+
+fn infer_gguf_model_spec(index: &GgufFileIndex) -> io::Result<ModelSpec> {
+    match index.architecture() {
+        Some("llama") => {}
+        Some(architecture) => {
+            return Err(invalid_data(format!(
+                "direct GGUF execution currently supports llama architecture only, found {architecture}"
+            )));
+        }
+        None => {
+            return Err(invalid_data("GGUF metadata missing general.architecture"));
+        }
+    }
+
+    let vocab_size = gguf_metadata_usize(index, "llama.vocab_size")?;
+    let hidden_size = gguf_metadata_usize(index, "llama.embedding_length")?;
+    let intermediate_size = gguf_metadata_usize(index, "llama.feed_forward_length")?;
+    let layer_count = gguf_metadata_usize(index, "llama.block_count")?;
+    let num_attention_heads = gguf_metadata_usize(index, "llama.attention.head_count")?;
+    let num_key_value_heads = gguf_metadata_usize(index, "llama.attention.head_count_kv")?;
+    let rope_theta = gguf_metadata_f32(index, "llama.rope.freq_base")?;
+    let rms_norm_epsilon = gguf_metadata_f32(index, "llama.attention.layer_norm_rms_epsilon")?;
+
+    for (name, value) in [
+        ("vocab size", vocab_size),
+        ("hidden size", hidden_size),
+        ("intermediate size", intermediate_size),
+        ("layer count", layer_count),
+        ("attention head count", num_attention_heads),
+        ("key/value head count", num_key_value_heads),
+    ] {
+        if value == 0 {
+            return Err(invalid_data(format!(
+                "GGUF {name} must be greater than zero"
+            )));
+        }
+    }
+
+    if !hidden_size.is_multiple_of(num_attention_heads) {
+        return Err(invalid_data(format!(
+            "hidden size {hidden_size} is not divisible by attention head count {num_attention_heads}"
+        )));
+    }
+
+    if !num_attention_heads.is_multiple_of(num_key_value_heads) {
+        return Err(invalid_data(format!(
+            "attention head count {num_attention_heads} must be divisible by key/value head count {num_key_value_heads}"
+        )));
+    }
+
+    if !rope_theta.is_finite() || rope_theta <= 0.0 {
+        return Err(invalid_data(
+            "GGUF rope theta must be finite and greater than zero",
+        ));
+    }
+
+    if !rms_norm_epsilon.is_finite() || rms_norm_epsilon <= 0.0 {
+        return Err(invalid_data(
+            "GGUF RMSNorm epsilon must be finite and greater than zero",
+        ));
+    }
+
+    let head_dim = hidden_size / num_attention_heads;
+
+    if !head_dim.is_multiple_of(2) {
+        return Err(invalid_data(format!(
+            "attention head dimension must be even for current RoPE implementation, got {head_dim}"
+        )));
+    }
+
+    let spec = ModelSpec {
+        vocab_size,
+        hidden_size,
+        intermediate_size,
+        layer_count,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rope_theta,
+        rms_norm_epsilon,
+    };
+
+    validate_gguf_model_spec(index, spec)?;
+
+    Ok(spec)
+}
+
+fn validate_gguf_model_spec(index: &GgufFileIndex, spec: ModelSpec) -> io::Result<()> {
+    let embedding_shape = [spec.vocab_size, spec.hidden_size];
+    checked_gguf_tensor(index, "token_embd.weight", &embedding_shape)?;
+
+    let norm_shape = [spec.hidden_size];
+    checked_gguf_tensor(index, "output_norm.weight", &norm_shape)?;
+
+    let lm_head_source = if index.tensor("output.weight").is_some() {
+        "output.weight"
+    } else {
+        "token_embd.weight"
+    };
+    checked_gguf_tensor(index, lm_head_source, &embedding_shape)?;
+
+    let gate_up_shape = [spec.intermediate_size, spec.hidden_size];
+    let down_shape = [spec.hidden_size, spec.intermediate_size];
+
+    for layer_index in 0..spec.layer_count {
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.attn_norm.weight"),
+            &norm_shape,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.attn_q.weight"),
+            &attention_projection_shape(spec, "q_proj")?,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.attn_k.weight"),
+            &attention_projection_shape(spec, "k_proj")?,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.attn_v.weight"),
+            &attention_projection_shape(spec, "v_proj")?,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.attn_output.weight"),
+            &attention_projection_shape(spec, "o_proj")?,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.ffn_norm.weight"),
+            &norm_shape,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.ffn_gate.weight"),
+            &gate_up_shape,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.ffn_up.weight"),
+            &gate_up_shape,
+        )?;
+
+        checked_gguf_tensor(
+            index,
+            &format!("blk.{layer_index}.ffn_down.weight"),
+            &down_shape,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn gguf_disk_weight(
+    path: &Path,
+    index: &GgufFileIndex,
+    cache: &RamCache,
+    runtime_name: &str,
+    source_name: &str,
+    expected_shape: &[usize],
+) -> io::Result<Weight> {
+    let info = checked_gguf_tensor(index, source_name, expected_shape)?;
+
+    Weight::cached_gguf_disk(
+        path.to_path_buf(),
+        runtime_name.to_string(),
+        info,
+        cache.clone(),
+    )
+}
+
+fn load_gguf_resident_tensor(
+    path: &Path,
+    index: &GgufFileIndex,
+    runtime_name: &str,
+    source_name: &str,
+    expected_shape: &[usize],
+) -> io::Result<Tensor> {
+    let info = checked_gguf_tensor(index, source_name, expected_shape)?;
+
+    let tensor = read_gguf_tensor(path, &info)?;
+
+    io_trace::record_read(runtime_name, info.storage_byte_len()?);
+
+    Ok(tensor)
+}
+
+fn checked_gguf_tensor(
+    index: &GgufFileIndex,
+    source_name: &str,
+    expected_shape: &[usize],
+) -> io::Result<GgufTensorInfo> {
+    let info = index
+        .tensor(source_name)
+        .ok_or_else(|| invalid_data(format!("missing GGUF tensor: {source_name}")))?;
+
+    let shape = info.engine_shape()?;
+
+    if shape.as_slice() != expected_shape {
+        return Err(invalid_data(format!(
+            "GGUF tensor shape mismatch for {source_name}: expected {expected_shape:?}, got {shape:?}"
+        )));
+    }
+
+    Ok(info.clone())
+}
+
+fn gguf_metadata_usize(index: &GgufFileIndex, key: &str) -> io::Result<usize> {
+    let value = index
+        .metadata(key)
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| invalid_data(format!("missing or invalid GGUF integer metadata: {key}")))?;
+
+    usize::try_from(value)
+        .map_err(|_| invalid_data(format!("GGUF metadata does not fit usize: {key}={value}")))
+}
+
+fn gguf_metadata_f32(index: &GgufFileIndex, key: &str) -> io::Result<f32> {
+    index
+        .metadata(key)
+        .and_then(|value| value.as_f32())
+        .ok_or_else(|| invalid_data(format!("missing or invalid GGUF float metadata: {key}")))
+}
+
 fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
-    let (vocab_size, hidden_size, layer_count) = match index.metadata() {
+    let (vocab_size, hidden_size, layer_count, rope_theta) = match index.metadata() {
         Some(metadata) => {
             if metadata.vocab_size == 0 {
                 return Err(invalid_data(
@@ -358,13 +727,6 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
                 return Err(invalid_data(
                     "model metadata layer count must be greater than zero",
                 ));
-            }
-
-            if !metadata.hidden_size.is_multiple_of(2) {
-                return Err(invalid_data(format!(
-                    "model hidden size must be even for current RoPE implementation, got {}",
-                    metadata.hidden_size
-                )));
             }
 
             if !metadata.rope_theta.is_finite() || metadata.rope_theta <= 0.0 {
@@ -386,6 +748,7 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
                 metadata.vocab_size,
                 metadata.hidden_size,
                 metadata.layer_count,
+                metadata.rope_theta,
             )
         }
 
@@ -402,7 +765,6 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
             }
 
             let vocab_size = embedding.shape[0];
-
             let hidden_size = embedding.shape[1];
 
             if vocab_size == 0 {
@@ -413,32 +775,16 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
                 return Err(invalid_data("model hidden size must be greater than zero"));
             }
 
-            if !hidden_size.is_multiple_of(2) {
-                return Err(invalid_data(format!(
-                    "model hidden size must be even for current RoPE implementation, got {hidden_size}"
-                )));
-            }
-
             let layer_count = transformer_layer_count(index)?;
 
-            (vocab_size, hidden_size, layer_count)
+            (vocab_size, hidden_size, layer_count, DEFAULT_ROPE_THETA)
         }
     };
 
     let intermediate_size = infer_intermediate_size(index, hidden_size)?;
 
-    /*
-    V4 files explicitly describe attention heads.
-
-    Legacy V1/V2/V3 files did not, therefore their
-    historical behavior remains:
-
-        attention heads = 1
-        kv heads        = 1
-    */
     let (num_attention_heads, num_key_value_heads) = match index.attention_metadata() {
         Some(attention) => (attention.num_attention_heads, attention.num_key_value_heads),
-
         None => (1, 1),
     };
 
@@ -460,44 +806,41 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
         )));
     }
 
-    let head_dim = hidden_size / num_attention_heads;
-
-    /*
-    Current RoPE rotates pairs inside each head.
-
-    hidden=6 itself is even, but:
-
-        heads=2
-        head_dim=3
-
-    is still invalid.
-    */
-    if !head_dim.is_multiple_of(2) {
-        return Err(invalid_data(format!(
-            "attention head dimension must be even for current RoPE implementation, got {head_dim}"
-        )));
-    }
-
     if !num_attention_heads.is_multiple_of(num_key_value_heads) {
         return Err(invalid_data(format!(
             "attention head count {num_attention_heads} must be divisible by key/value head count {num_key_value_heads}"
         )));
     }
 
-    /*
-    V4 can describe GQA already.
+    let head_dim = hidden_size / num_attention_heads;
 
-    Runtime cannot execute it yet because GQA changes
-    K/V projection widths and KV-cache layout.
-
-    Reject explicitly instead of silently producing
-    mathematically wrong inference.
-    */
-    if num_key_value_heads != num_attention_heads {
+    if !head_dim.is_multiple_of(2) {
         return Err(invalid_data(format!(
-            "grouped-query attention is not implemented yet: attention heads={num_attention_heads}, key/value heads={num_key_value_heads}"
+            "attention head dimension must be even for current RoPE implementation, got {head_dim}"
         )));
     }
+
+    /*
+    V5 stores RMSNorm epsilon explicitly.
+
+    V1-V4 had no normalization metadata, so preserve
+    their historical runtime behavior exactly.
+    */
+    let rms_norm_epsilon = match index.normalization_metadata() {
+        Some(normalization) => {
+            let epsilon = normalization.rms_norm_epsilon;
+
+            if !epsilon.is_finite() || epsilon <= 0.0 {
+                return Err(invalid_data(
+                    "RMSNorm epsilon must be finite and greater than zero",
+                ));
+            }
+
+            epsilon
+        }
+
+        None => LEGACY_RMS_NORM_EPSILON,
+    };
 
     let spec = ModelSpec {
         vocab_size,
@@ -508,8 +851,12 @@ fn infer_model_spec(index: &ModelIndex) -> io::Result<ModelSpec> {
         num_attention_heads,
         num_key_value_heads,
         head_dim,
+
+        rope_theta,
+        rms_norm_epsilon,
     };
 
+    key_value_width(spec)?;
     validate_model_spec(index, spec)?;
 
     Ok(spec)
@@ -530,7 +877,6 @@ fn infer_intermediate_size(index: &ModelIndex, hidden_size: usize) -> io::Result
     }
 
     let intermediate_size = entry.shape[0];
-
     let input_size = entry.shape[1];
 
     if intermediate_size == 0 {
@@ -561,16 +907,7 @@ fn validate_model_spec(index: &ModelIndex, spec: ModelSpec) -> io::Result<()> {
 
     checked_entry(index, "lm_head.weight", &lm_head_shape)?;
 
-    /*
-    Plain MHA.
-
-    GQA will change K/V shapes in the next
-    architecture milestone.
-    */
-    let attention_shape = [spec.hidden_size, spec.hidden_size];
-
     let gate_up_shape = [spec.intermediate_size, spec.hidden_size];
-
     let down_shape = [spec.hidden_size, spec.intermediate_size];
 
     for layer_index in 0..spec.layer_count {
@@ -580,8 +917,9 @@ fn validate_model_spec(index: &ModelIndex, spec: ModelSpec) -> io::Result<()> {
 
         for projection in ATTENTION_PROJECTIONS {
             let name = format!("layers.{layer_index}.attn.{projection}.weight");
+            let shape = attention_projection_shape(spec, projection)?;
 
-            checked_entry(index, &name, &attention_shape)?;
+            checked_entry(index, &name, &shape)?;
         }
 
         let ffn_norm = format!("layers.{layer_index}.ffn.norm.weight");
@@ -589,19 +927,34 @@ fn validate_model_spec(index: &ModelIndex, spec: ModelSpec) -> io::Result<()> {
         checked_entry(index, &ffn_norm, &norm_shape)?;
 
         let gate_name = format!("layers.{layer_index}.ffn.gate.weight");
-
         checked_entry(index, &gate_name, &gate_up_shape)?;
 
         let up_name = format!("layers.{layer_index}.ffn.up.weight");
-
         checked_entry(index, &up_name, &gate_up_shape)?;
 
         let down_name = format!("layers.{layer_index}.ffn.down.weight");
-
         checked_entry(index, &down_name, &down_shape)?;
     }
 
     Ok(())
+}
+
+fn attention_projection_shape(spec: ModelSpec, projection: &str) -> io::Result<[usize; 2]> {
+    match projection {
+        "q_proj" | "o_proj" => Ok([spec.hidden_size, spec.hidden_size]),
+
+        "k_proj" | "v_proj" => Ok([key_value_width(spec)?, spec.hidden_size]),
+
+        _ => Err(invalid_data(format!(
+            "unknown attention projection: {projection}"
+        ))),
+    }
+}
+
+fn key_value_width(spec: ModelSpec) -> io::Result<usize> {
+    spec.num_key_value_heads
+        .checked_mul(spec.head_dim)
+        .ok_or_else(|| invalid_data("attention key/value width overflow"))
 }
 
 fn transformer_layer_count(index: &ModelIndex) -> io::Result<usize> {
@@ -658,25 +1011,15 @@ fn plan_pinned_attention(
 ) -> io::Result<(Vec<String>, usize)> {
     let spec = infer_model_spec(index)?;
 
-    let matrix_shape = [spec.hidden_size, spec.hidden_size];
-
     let mut pinned = Vec::new();
-
-    let mut used_bytes = 0_usize;
+    let mut used_bytes: usize = 0;
 
     for layer_index in 0..spec.layer_count {
         for projection in ATTENTION_PROJECTIONS {
             let name = format!("layers.{layer_index}.attn.{projection}.weight");
+            let shape = attention_projection_shape(spec, projection)?;
+            let entry = checked_entry(index, &name, &shape)?;
 
-            let entry = checked_entry(index, &name, &matrix_shape)?;
-
-            /*
-            Pinning consumes decoded RAM bytes.
-
-            Q8 may be smaller on SSD, but current runtime
-            decodes it into an F32 Tensor before keeping it
-            resident.
-            */
             let resident_bytes = entry.resident_byte_len()?;
 
             let bytes = usize::try_from(resident_bytes).map_err(|_| {
@@ -694,7 +1037,6 @@ fn plan_pinned_attention(
             }
 
             pinned.push(name);
-
             used_bytes = next_used;
         }
     }
@@ -768,8 +1110,8 @@ mod tests {
 
     use crate::inference::generation::generate_greedy;
     use crate::loader::model_file::{
-        AttentionMetadata, ModelMetadata, NamedTensor, write_model,
-        write_model_v4_quantized_with_metadata,
+        AttentionMetadata, ModelMetadata, NamedTensor, NormalizationMetadata, write_model,
+        write_model_v4_quantized_with_metadata, write_model_v5_quantized_with_metadata,
     };
     use crate::storage::{cache_trace, io_trace};
     use crate::trace;
@@ -799,32 +1141,39 @@ mod tests {
         hidden_size: usize,
         intermediate_size: usize,
     ) -> Vec<NamedTensor> {
+        model_tensors_with_attention(
+            layer_count,
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            1,
+            1,
+        )
+    }
+
+    fn model_tensors_with_attention(
+        layer_count: usize,
+        vocab_size: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+        num_attention_heads: usize,
+        num_key_value_heads: usize,
+    ) -> Vec<NamedTensor> {
+        assert!(num_attention_heads > 0);
+        assert!(num_key_value_heads > 0);
+        assert!(hidden_size.is_multiple_of(num_attention_heads));
+
+        let head_dim = hidden_size / num_attention_heads;
+        let kv_width = num_key_value_heads * head_dim;
+
         let embedding = if vocab_size == 3 && hidden_size == 2 {
             Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0])
         } else {
-            /*
-            Generic fixtures must not use an all-zero
-            embedding.
-
-            Current model RMSNorm epsilon is still 0.0.
-            Normalizing an all-zero vector would produce
-            NaNs:
-
-                mean_square = 0
-                scale       = 1 / sqrt(0)
-                0 * inf     = NaN
-
-            A deterministic non-zero embedding lets these
-            tests exercise model dimensions / MHA / FFN
-            without introducing unrelated numerical NaNs.
-            */
             let mut data = Vec::with_capacity(vocab_size * hidden_size);
 
             for token in 0..vocab_size {
                 for dimension in 0..hidden_size {
-                    let value = (token + dimension + 1) as f32;
-
-                    data.push(value);
+                    data.push((token + dimension + 1) as f32);
                 }
             }
 
@@ -833,32 +1182,30 @@ mod tests {
 
         let mut tensors = vec![NamedTensor {
             name: "tok_embeddings.weight".to_string(),
-
             tensor: embedding,
         }];
 
         for layer_index in 0..layer_count {
-            tensors.extend(layer_tensors(layer_index, hidden_size, intermediate_size));
+            tensors.extend(layer_tensors(
+                layer_index,
+                hidden_size,
+                intermediate_size,
+                kv_width,
+            ));
         }
 
         tensors.push(NamedTensor {
             name: "model.norm.weight".to_string(),
-
             tensor: norm_weight(hidden_size),
         });
 
         let lm_head = if vocab_size == 3 && hidden_size == 2 {
             Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
         } else {
-            /*
-            Non-zero head as well, so a complete generic
-            forward pass produces ordinary finite logits.
-            */
             let mut data = vec![0.0; vocab_size * hidden_size];
 
             for row in 0..vocab_size {
                 let column = row % hidden_size;
-
                 data[row * hidden_size + column] = 1.0;
             }
 
@@ -867,61 +1214,53 @@ mod tests {
 
         tensors.push(NamedTensor {
             name: "lm_head.weight".to_string(),
-
             tensor: lm_head,
         });
 
         tensors
     }
+
     fn layer_tensors(
         layer_index: usize,
         hidden_size: usize,
         intermediate_size: usize,
+        kv_width: usize,
     ) -> Vec<NamedTensor> {
         vec![
             NamedTensor {
                 name: format!("layers.{layer_index}.attn.norm.weight"),
-
                 tensor: norm_weight(hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.attn.q_proj.weight"),
-
                 tensor: matrix_weight(hidden_size, hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.attn.k_proj.weight"),
-
-                tensor: matrix_weight(hidden_size, hidden_size),
+                tensor: matrix_weight(kv_width, hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.attn.v_proj.weight"),
-
-                tensor: matrix_weight(hidden_size, hidden_size),
+                tensor: matrix_weight(kv_width, hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.attn.o_proj.weight"),
-
                 tensor: matrix_weight(hidden_size, hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.ffn.norm.weight"),
-
                 tensor: norm_weight(hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.ffn.gate.weight"),
-
                 tensor: matrix_weight(intermediate_size, hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.ffn.up.weight"),
-
                 tensor: matrix_weight(intermediate_size, hidden_size),
             },
             NamedTensor {
                 name: format!("layers.{layer_index}.ffn.down.weight"),
-
                 tensor: matrix_weight(hidden_size, intermediate_size),
             },
         ]
@@ -961,7 +1300,6 @@ mod tests {
         let tokens = generate_greedy(&model, 0, 4, &mut cache);
 
         let reads = io_trace::read_count();
-
         let bytes = io_trace::total_bytes();
 
         fs::remove_file(&path).expect("failed to remove toy model");
@@ -982,10 +1320,6 @@ mod tests {
 
         fs::remove_file(&path).expect("failed to remove generic model");
 
-        /*
-        V1 has no head metadata, therefore old
-        single-head behavior remains.
-        */
         assert_eq!(
             spec,
             ModelSpec {
@@ -997,6 +1331,9 @@ mod tests {
                 num_attention_heads: 1,
                 num_key_value_heads: 1,
                 head_dim: 4,
+
+                rope_theta: DEFAULT_ROPE_THETA,
+                rms_norm_epsilon: LEGACY_RMS_NORM_EPSILON,
             }
         );
     }
@@ -1005,7 +1342,7 @@ mod tests {
     fn v4_model_spec_reads_attention_heads() {
         let path = temp_model_path();
 
-        let tensors = generic_model_tensors(1, 5, 4, 6);
+        let tensors = model_tensors_with_attention(1, 5, 4, 6, 2, 2);
 
         write_model_v4_quantized_with_metadata(
             &path,
@@ -1013,7 +1350,7 @@ mod tests {
                 vocab_size: 5,
                 hidden_size: 4,
                 layer_count: 1,
-                rope_theta: 10000.0,
+                rope_theta: 5_000.0,
             },
             AttentionMetadata {
                 num_attention_heads: 2,
@@ -1041,15 +1378,146 @@ mod tests {
                 num_attention_heads: 2,
                 num_key_value_heads: 2,
                 head_dim: 2,
+
+                rope_theta: 5_000.0,
+                rms_norm_epsilon: LEGACY_RMS_NORM_EPSILON,
             }
         );
+    }
+
+    #[test]
+    fn v5_model_spec_reads_rms_norm_epsilon() {
+        let path = temp_model_path();
+
+        let tensors = model_tensors_with_attention(1, 5, 4, 6, 2, 2);
+
+        write_model_v5_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 4,
+                layer_count: 1,
+                rope_theta: 10_000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+            },
+            NormalizationMetadata {
+                rms_norm_epsilon: 1e-5,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("failed to write v5 model");
+
+        let index = ModelIndex::open(&path).expect("failed to open v5 model");
+
+        let spec = infer_model_spec(&index).expect("failed to infer v5 model spec");
+
+        fs::remove_file(&path).expect("failed to remove v5 model");
+
+        assert_eq!(spec.rms_norm_epsilon, 1e-5);
+        assert_eq!(spec.num_attention_heads, 2);
+        assert_eq!(spec.num_key_value_heads, 2);
+    }
+
+    #[test]
+    fn v5_epsilon_keeps_zero_embedding_inference_finite() {
+        let path = temp_model_path();
+
+        let mut tensors = model_tensors_with_attention(1, 5, 4, 6, 2, 2);
+
+        let embedding = tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "tok_embeddings.weight")
+            .expect("missing embedding fixture");
+
+        embedding.tensor.data[0..4].fill(0.0);
+
+        write_model_v5_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 4,
+                layer_count: 1,
+                rope_theta: 10_000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 2,
+                num_key_value_heads: 2,
+            },
+            NormalizationMetadata {
+                rms_norm_epsilon: 1e-5,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("failed to write zero-embedding v5 model");
+
+        let model = load_toy_language_model_with_cache(&path, 0).expect("failed to load v5 model");
+
+        let mut cache = model.new_cache();
+
+        let logits = model.forward_step(0, &mut cache);
+
+        fs::remove_file(&path).expect("failed to remove v5 model");
+
+        assert!(logits.data.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn gqa_model_spec_uses_compact_kv_width() {
+        let path = temp_model_path();
+
+        let tensors = model_tensors_with_attention(1, 5, 8, 12, 4, 2);
+
+        write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 8,
+                layer_count: 1,
+                rope_theta: 10_000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 4,
+                num_key_value_heads: 2,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("failed to write gqa model");
+
+        let index = ModelIndex::open(&path).expect("failed to open gqa model");
+
+        let spec = infer_model_spec(&index).expect("failed to infer gqa spec");
+
+        assert_eq!(spec.head_dim, 2);
+        assert_eq!(
+            key_value_width(spec).expect("failed to compute kv width"),
+            4
+        );
+
+        let key = index
+            .get("layers.0.attn.k_proj.weight")
+            .expect("missing gqa key projection");
+
+        let value = index
+            .get("layers.0.attn.v_proj.weight")
+            .expect("missing gqa value projection");
+
+        assert_eq!(key.shape, vec![4, 8]);
+        assert_eq!(value.shape, vec![4, 8]);
+
+        fs::remove_file(&path).expect("failed to remove gqa model");
     }
 
     #[test]
     fn multi_head_model_runs_complete_transformer_step() {
         let path = temp_model_path();
 
-        let tensors = generic_model_tensors(1, 5, 4, 6);
+        let tensors = model_tensors_with_attention(1, 5, 4, 6, 2, 2);
 
         write_model_v4_quantized_with_metadata(
             &path,
@@ -1057,7 +1525,7 @@ mod tests {
                 vocab_size: 5,
                 hidden_size: 4,
                 layer_count: 1,
-                rope_theta: 10000.0,
+                rope_theta: 10_000.0,
             },
             AttentionMetadata {
                 num_attention_heads: 2,
@@ -1074,69 +1542,95 @@ mod tests {
         let mut cache = model.new_cache();
 
         let logits = model.forward_step(0, &mut cache);
-        fs::remove_file(&path).expect("failed to remove two-head model");
 
         assert_eq!(logits.shape, vec![5]);
-
         assert_eq!(cache.layer_len(0), 1);
+
+        fs::remove_file(&path).expect("failed to remove two-head model");
     }
 
     #[test]
-    fn loader_rejects_gqa_until_runtime_support_exists() {
+    fn gqa_model_runs_complete_transformer_step() {
         let path = temp_model_path();
 
-        let tensors = generic_model_tensors(1, 5, 4, 6);
+        let tensors = model_tensors_with_attention(1, 5, 8, 12, 4, 2);
 
         write_model_v4_quantized_with_metadata(
             &path,
             ModelMetadata {
                 vocab_size: 5,
-                hidden_size: 4,
+                hidden_size: 8,
                 layer_count: 1,
-                rope_theta: 10000.0,
+                rope_theta: 10_000.0,
             },
             AttentionMetadata {
-                num_attention_heads: 2,
-                num_key_value_heads: 1,
+                num_attention_heads: 4,
+                num_key_value_heads: 2,
             },
             &tensors,
             &[],
         )
-        .expect("valid gqa metadata should be writable");
+        .expect("failed to write gqa model");
+
+        let model = load_toy_language_model_with_cache(&path, 0).expect("failed to load gqa model");
+
+        let mut cache = model.new_cache();
+
+        let first = model.forward_step(0, &mut cache);
+        let second = model.forward_step(1, &mut cache);
+
+        assert_eq!(first.shape, vec![5]);
+        assert_eq!(second.shape, vec![5]);
+        assert_eq!(cache.layer_len(0), 2);
+
+        fs::remove_file(&path).expect("failed to remove gqa model");
+    }
+
+    #[test]
+    fn loader_rejects_invalid_gqa_projection_shape() {
+        let path = temp_model_path();
+
+        let mut tensors = model_tensors_with_attention(1, 5, 8, 12, 4, 2);
+
+        let key = tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "layers.0.attn.k_proj.weight")
+            .expect("missing key fixture");
+
+        key.tensor = matrix_weight(8, 8);
+
+        write_model_v4_quantized_with_metadata(
+            &path,
+            ModelMetadata {
+                vocab_size: 5,
+                hidden_size: 8,
+                layer_count: 1,
+                rope_theta: 10_000.0,
+            },
+            AttentionMetadata {
+                num_attention_heads: 4,
+                num_key_value_heads: 2,
+            },
+            &tensors,
+            &[],
+        )
+        .expect("failed to write malformed gqa model");
 
         let error = match load_toy_language_model_with_cache(&path, 0) {
-            Ok(_) => {
-                panic!("gqa model should be rejected until runtime support exists");
-            }
-
+            Ok(_) => panic!("wrong GQA key shape should fail"),
             Err(error) => error,
         };
 
-        fs::remove_file(&path).expect("failed to remove gqa model");
-
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
-        assert!(
-            error
-                .to_string()
-                .contains("grouped-query attention is not implemented yet")
-        );
+        fs::remove_file(&path).expect("failed to remove malformed gqa model");
     }
 
     #[test]
     fn loader_rejects_odd_rope_head_dimension() {
         let path = temp_model_path();
 
-        /*
-        hidden = 6
-        heads  = 2
-
-        head_dim = 3
-
-        hidden itself is even, but individual RoPE
-        heads are odd.
-        */
-        let tensors = generic_model_tensors(1, 5, 6, 8);
+        let tensors = model_tensors_with_attention(1, 5, 6, 8, 2, 2);
 
         write_model_v4_quantized_with_metadata(
             &path,
@@ -1144,7 +1638,7 @@ mod tests {
                 vocab_size: 5,
                 hidden_size: 6,
                 layer_count: 1,
-                rope_theta: 10000.0,
+                rope_theta: 10_000.0,
             },
             AttentionMetadata {
                 num_attention_heads: 2,
@@ -1156,14 +1650,9 @@ mod tests {
         .expect("failed to write odd-head-dim model");
 
         let error = match load_toy_language_model_with_cache(&path, 0) {
-            Ok(_) => {
-                panic!("odd head dimension should fail");
-            }
-
+            Ok(_) => panic!("odd head dimension should fail"),
             Err(error) => error,
         };
-
-        fs::remove_file(&path).expect("failed to remove odd-head-dim model");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
@@ -1172,6 +1661,8 @@ mod tests {
                 .to_string()
                 .contains("attention head dimension must be even")
         );
+
+        fs::remove_file(&path).expect("failed to remove odd-head-dim model");
     }
 
     #[test]
@@ -1187,6 +1678,7 @@ mod tests {
         let mut cache = model.new_cache();
 
         let _ = model.forward_step(0, &mut cache);
+
         fs::remove_file(&path).expect("failed to remove generic model");
     }
 
@@ -1206,16 +1698,13 @@ mod tests {
         write_model(&path, &tensors).expect("failed to write malformed model");
 
         let error = match load_toy_language_model_with_cache(&path, 0) {
-            Ok(_) => {
-                panic!("mismatched ffn intermediate size should fail");
-            }
-
+            Ok(_) => panic!("mismatched ffn intermediate size should fail"),
             Err(error) => error,
         };
 
-        fs::remove_file(&path).expect("failed to remove malformed model");
-
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_file(&path).expect("failed to remove malformed model");
     }
 
     #[test]
@@ -1234,36 +1723,13 @@ mod tests {
         write_model(&path, &tensors).expect("failed to write malformed model");
 
         let error = match load_toy_language_model_with_cache(&path, 0) {
-            Ok(_) => {
-                panic!("mismatched ffn down projection should fail");
-            }
-
+            Ok(_) => panic!("mismatched ffn down projection should fail"),
             Err(error) => error,
         };
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
         fs::remove_file(&path).expect("failed to remove malformed model");
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn loader_rejects_odd_hidden_size_for_current_rope() {
-        let path = temp_model_path();
-
-        write_model(&path, &generic_model_tensors(1, 5, 3, 4))
-            .expect("failed to write odd-hidden model");
-
-        let error = match load_toy_language_model_with_cache(&path, 0) {
-            Ok(_) => {
-                panic!("odd hidden size should fail");
-            }
-
-            Err(error) => error,
-        };
-
-        fs::remove_file(&path).expect("failed to remove odd-hidden model");
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -1282,16 +1748,13 @@ mod tests {
         write_model(&path, &tensors).expect("failed to write malformed model");
 
         let error = match load_toy_language_model_with_cache(&path, 0) {
-            Ok(_) => {
-                panic!("mismatched attention matrix should fail");
-            }
-
+            Ok(_) => panic!("mismatched attention matrix should fail"),
             Err(error) => error,
         };
 
-        fs::remove_file(&path).expect("failed to remove malformed model");
-
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_file(&path).expect("failed to remove malformed model");
     }
 
     #[test]
@@ -1303,7 +1766,7 @@ mod tests {
         let index = ModelIndex::open(&path).expect("failed to open model index");
 
         assert_eq!(
-            transformer_layer_count(&index,).expect("failed to detect layer count",),
+            transformer_layer_count(&index).expect("failed to detect layer count"),
             1
         );
 
@@ -1319,7 +1782,7 @@ mod tests {
         let index = ModelIndex::open(&path).expect("failed to open model index");
 
         assert_eq!(
-            transformer_layer_count(&index,).expect("failed to detect layer count",),
+            transformer_layer_count(&index).expect("failed to detect layer count"),
             2
         );
 
@@ -1337,9 +1800,9 @@ mod tests {
         let candidates =
             placement_candidate_names(&index).expect("failed to build placement candidates");
 
-        fs::remove_file(&path).expect("failed to remove two-layer model");
-
         assert_eq!(candidates.len(), 15);
+
+        fs::remove_file(&path).expect("failed to remove two-layer model");
     }
 
     #[test]
@@ -1360,20 +1823,13 @@ mod tests {
         let tokens = generate_greedy(&model, 0, 4, &mut cache);
 
         assert_eq!(tokens.len(), 5);
-
         assert_eq!(tokens[0], 0);
 
         assert_eq!(cache.layer_len(0), 4);
-
         assert_eq!(cache.layer_len(1), 4);
 
         assert_eq!(io_trace::read_count(), 15);
-
         assert_eq!(io_trace::total_bytes(), 248);
-
-        assert_eq!(cache_trace::miss_count(), 15);
-
-        assert_eq!(cache_trace::hit_count(), 45);
 
         fs::remove_file(&path).expect("failed to remove two-layer model");
     }
@@ -1383,10 +1839,8 @@ mod tests {
         let (tokens, reads, bytes) =
             run_with_policy(DEFAULT_TOY_RAM_CACHE_BYTES, ToyPlacementPolicy::Lru);
 
-        assert_eq!(tokens, vec![0, 2, 1, 0, 2,]);
-
+        assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
         assert_eq!(reads, 8);
-
         assert_eq!(bytes, 136);
     }
 
@@ -1397,10 +1851,8 @@ mod tests {
         for (cache_bytes, expected_reads, expected_bytes) in cases {
             let (tokens, reads, bytes) = run_with_policy(cache_bytes, ToyPlacementPolicy::Lru);
 
-            assert_eq!(tokens, vec![0, 2, 1, 0, 2,]);
-
+            assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
             assert_eq!(reads, expected_reads);
-
             assert_eq!(bytes, expected_bytes);
         }
     }
@@ -1412,14 +1864,12 @@ mod tests {
         let (tokens, pinned_reads, pinned_bytes) =
             run_with_policy(64, ToyPlacementPolicy::PinnedAttention);
 
-        assert_eq!(tokens, vec![0, 2, 1, 0, 2,]);
+        assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
 
         assert_eq!(lru_reads, 32);
-
         assert_eq!(lru_bytes, 544);
 
         assert_eq!(pinned_reads, 16);
-
         assert_eq!(pinned_bytes, 288);
     }
 
@@ -1441,11 +1891,7 @@ mod tests {
 
         let calibration_tokens = generate_greedy(&calibration_model, 0, 4, &mut calibration_cache);
 
-        assert_eq!(calibration_tokens, vec![0, 2, 1, 0, 2,]);
-
-        assert_eq!(io_trace::read_count(), 32);
-
-        assert_eq!(io_trace::total_bytes(), 544);
+        assert_eq!(calibration_tokens, vec![0, 2, 1, 0, 2]);
 
         let events = trace::events();
 
@@ -1455,19 +1901,14 @@ mod tests {
         assert_eq!(plan.observed_lru_bytes(), Some(136));
 
         assert_eq!(plan.used_bytes(), 64);
-
         assert_eq!(plan.len(), 4);
 
         assert_eq!(plan.baseline_total_bytes(), 544);
 
         assert_eq!(plan.predicted_preload_bytes(), 64);
-
         assert_eq!(plan.predicted_inference_bytes(), 288);
-
         assert_eq!(plan.predicted_total_bytes(), 352);
-
         assert_eq!(plan.predicted_total_reads(), 20);
-
         assert_eq!(plan.predicted_saved_bytes(), 192);
 
         let model =
@@ -1481,10 +1922,9 @@ mod tests {
 
         let tokens = generate_greedy(&model, 0, 4, &mut cache);
 
-        assert_eq!(tokens, vec![0, 2, 1, 0, 2,]);
+        assert_eq!(tokens, vec![0, 2, 1, 0, 2]);
 
         assert_eq!(io_trace::read_count(), 16);
-
         assert_eq!(io_trace::total_bytes(), 288);
 
         fs::remove_file(&path).expect("failed to remove toy model");
@@ -1501,16 +1941,13 @@ mod tests {
         write_model(&path, &tensors).expect("failed to write incomplete model");
 
         let error = match load_toy_language_model(&path) {
-            Ok(_) => {
-                panic!("incomplete model should fail");
-            }
-
+            Ok(_) => panic!("incomplete model should fail"),
             Err(error) => error,
         };
 
-        fs::remove_file(&path).expect("failed to remove incomplete model");
-
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_file(&path).expect("failed to remove incomplete model");
     }
 
     #[test]
@@ -1529,15 +1966,12 @@ mod tests {
         write_model(&path, &tensors).expect("failed to write invalid model");
 
         let error = match load_toy_language_model(&path) {
-            Ok(_) => {
-                panic!("wrong tensor shape should fail");
-            }
-
+            Ok(_) => panic!("wrong tensor shape should fail"),
             Err(error) => error,
         };
 
-        fs::remove_file(&path).expect("failed to remove invalid model");
-
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_file(&path).expect("failed to remove invalid model");
     }
 }

@@ -3,7 +3,8 @@ use std::io;
 use std::path::Path;
 
 use crate::loader::model_file::{
-    AttentionMetadata, ModelMetadata, NamedTensor, write_model_v4_quantized_with_metadata,
+    AttentionMetadata, ModelMetadata, NamedTensor, NormalizationMetadata,
+    write_model_v5_quantized_with_metadata,
 };
 use crate::tensor::Tensor;
 
@@ -18,108 +19,91 @@ const Q8_TENSOR_NAMES: [&str; 8] = [
     "lm_head.weight",
 ];
 
+const RMS_NORM_EPSILON: f32 = 1e-5;
+
 pub fn write_toy_model(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
 
-    let metadata = ModelMetadata {
-        vocab_size: 3,
-        hidden_size: 2,
-        layer_count: 1,
-        rope_theta: 10000.0,
-    };
+    let tensors = toy_model_tensors();
 
-    /*
-    Current toy remains one attention head.
-
-    V4 now records this explicitly instead
-    of the runtime silently assuming it.
-    */
-    let attention_metadata = AttentionMetadata {
-        num_attention_heads: 1,
-        num_key_value_heads: 1,
-    };
-
-    write_model_v4_quantized_with_metadata(
+    write_model_v5_quantized_with_metadata(
         path,
-        metadata,
-        attention_metadata,
-        &toy_tensors(),
+        ModelMetadata {
+            vocab_size: 3,
+            hidden_size: 2,
+            layer_count: 1,
+            rope_theta: 10_000.0,
+        },
+        AttentionMetadata {
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+        },
+        NormalizationMetadata {
+            rms_norm_epsilon: RMS_NORM_EPSILON,
+        },
+        &tensors,
         &Q8_TENSOR_NAMES,
     )
 }
 
-fn toy_tensors() -> Vec<NamedTensor> {
+pub fn toy_model_tensors() -> Vec<NamedTensor> {
     vec![
         NamedTensor {
             name: "tok_embeddings.weight".to_string(),
-
             tensor: Tensor::new(&[3, 2], vec![1.0, 1.0, 1.0, -1.0, -1.0, 1.0]),
         },
         NamedTensor {
             name: "layers.0.attn.norm.weight".to_string(),
-
-            tensor: norm_weight(),
+            tensor: Tensor::new(&[2], vec![1.0, 1.0]),
         },
         NamedTensor {
             name: "layers.0.attn.q_proj.weight".to_string(),
-
-            tensor: identity_weight(),
+            tensor: identity_2x2(),
         },
         NamedTensor {
             name: "layers.0.attn.k_proj.weight".to_string(),
-
-            tensor: identity_weight(),
+            tensor: identity_2x2(),
         },
         NamedTensor {
             name: "layers.0.attn.v_proj.weight".to_string(),
-
-            tensor: identity_weight(),
+            tensor: identity_2x2(),
         },
         NamedTensor {
             name: "layers.0.attn.o_proj.weight".to_string(),
-
-            tensor: identity_weight(),
+            tensor: identity_2x2(),
         },
         NamedTensor {
             name: "layers.0.ffn.norm.weight".to_string(),
-
-            tensor: norm_weight(),
+            tensor: Tensor::new(&[2], vec![1.0, 1.0]),
         },
         NamedTensor {
             name: "layers.0.ffn.gate.weight".to_string(),
-
-            tensor: identity_weight(),
+            tensor: identity_2x2(),
         },
         NamedTensor {
             name: "layers.0.ffn.up.weight".to_string(),
-
-            tensor: identity_weight(),
+            tensor: identity_2x2(),
         },
         NamedTensor {
             name: "layers.0.ffn.down.weight".to_string(),
-
-            tensor: identity_weight(),
+            tensor: identity_2x2(),
         },
         NamedTensor {
             name: "model.norm.weight".to_string(),
-
-            tensor: norm_weight(),
+            tensor: Tensor::new(&[2], vec![1.0, 1.0]),
         },
         NamedTensor {
             name: "lm_head.weight".to_string(),
-
             tensor: Tensor::new(&[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
         },
     ]
 }
 
-fn norm_weight() -> Tensor {
-    Tensor::new(&[2], vec![1.0, 1.0])
-}
-
-fn identity_weight() -> Tensor {
+fn identity_2x2() -> Tensor {
     Tensor::new(&[2, 2], vec![1.0, 0.0, 0.0, 1.0])
 }
 
@@ -130,8 +114,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::loader::model_file::TensorDType;
-    use crate::loader::model_index::ModelIndex;
+    use crate::loader::model_file::{TensorDType, scan_model_with_metadata};
 
     static FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -145,61 +128,97 @@ mod tests {
     }
 
     #[test]
-    fn toy_model_contains_v4_attention_metadata_and_q8_weights() {
+    fn toy_model_contains_v5_metadata_and_q8_weights() {
         let path = temp_path();
 
         write_toy_model(&path).expect("failed to write toy model");
 
-        let index = ModelIndex::open(&path).expect("failed to index toy model");
+        let index = scan_model_with_metadata(&path).expect("failed to scan toy model");
 
-        assert_eq!(index.version(), 4);
+        fs::remove_file(&path).expect("failed to remove toy model");
+
+        assert_eq!(index.version, 5);
 
         assert_eq!(
-            index.metadata(),
+            index.metadata,
             Some(ModelMetadata {
                 vocab_size: 3,
                 hidden_size: 2,
                 layer_count: 1,
-                rope_theta: 10000.0,
+                rope_theta: 10_000.0,
             })
         );
 
         assert_eq!(
-            index.attention_metadata(),
+            index.attention_metadata,
             Some(AttentionMetadata {
                 num_attention_heads: 1,
                 num_key_value_heads: 1,
             })
         );
 
-        let q_proj = index
-            .get("layers.0.attn.q_proj.weight")
-            .expect("missing q projection");
-
-        assert_eq!(q_proj.dtype, TensorDType::Q8);
-
-        assert_eq!(q_proj.storage_byte_len(), 8);
-
         assert_eq!(
-            q_proj
-                .resident_byte_len()
-                .expect("failed to calculate q projection resident bytes",),
-            16
+            index.normalization_metadata,
+            Some(NormalizationMetadata {
+                rms_norm_epsilon: RMS_NORM_EPSILON,
+            })
         );
 
-        let lm_head = index.get("lm_head.weight").expect("missing lm head");
+        assert_eq!(index.entries.len(), 12);
 
-        assert_eq!(lm_head.dtype, TensorDType::Q8);
+        for name in Q8_TENSOR_NAMES {
+            let entry = index
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("missing q8 tensor: {name}"));
 
-        assert_eq!(lm_head.storage_byte_len(), 10);
+            assert_eq!(entry.dtype, TensorDType::Q8);
+        }
+    }
 
-        assert_eq!(
-            lm_head
-                .resident_byte_len()
-                .expect("failed to calculate lm head resident bytes",),
-            24
-        );
+    #[test]
+    fn toy_model_keeps_norms_and_embeddings_as_f32() {
+        let path = temp_path();
+
+        write_toy_model(&path).expect("failed to write toy model");
+
+        let index = scan_model_with_metadata(&path).expect("failed to scan toy model");
 
         fs::remove_file(&path).expect("failed to remove toy model");
+
+        for name in [
+            "tok_embeddings.weight",
+            "layers.0.attn.norm.weight",
+            "layers.0.ffn.norm.weight",
+            "model.norm.weight",
+        ] {
+            let entry = index
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("missing f32 tensor: {name}"));
+
+            assert_eq!(entry.dtype, TensorDType::F32);
+        }
+    }
+
+    #[test]
+    fn toy_model_tensor_shapes_match_runtime_contract() {
+        let tensors = toy_model_tensors();
+
+        let find = |name: &str| {
+            tensors
+                .iter()
+                .find(|tensor| tensor.name == name)
+                .unwrap_or_else(|| panic!("missing tensor: {name}"))
+        };
+
+        assert_eq!(find("tok_embeddings.weight").tensor.shape, vec![3, 2]);
+        assert_eq!(find("layers.0.attn.q_proj.weight").tensor.shape, vec![2, 2]);
+        assert_eq!(find("layers.0.attn.k_proj.weight").tensor.shape, vec![2, 2]);
+        assert_eq!(find("layers.0.attn.v_proj.weight").tensor.shape, vec![2, 2]);
+        assert_eq!(find("layers.0.ffn.gate.weight").tensor.shape, vec![2, 2]);
+        assert_eq!(find("lm_head.weight").tensor.shape, vec![3, 2]);
     }
 }

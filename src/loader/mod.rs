@@ -1,6 +1,6 @@
+pub mod gguf;
 pub mod model_file;
 pub mod model_index;
-
 use std::path::Path;
 
 pub fn inspect(path: &Path) -> std::io::Result<()> {

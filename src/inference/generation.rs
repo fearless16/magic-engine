@@ -1,5 +1,6 @@
 use crate::model::language_model::TinyLanguageModel;
 use crate::model::tiny_transformer::TinyTransformerCache;
+use crate::trace::byte_trace;
 
 pub fn generate_greedy(
     model: &TinyLanguageModel,
@@ -13,8 +14,12 @@ pub fn generate_greedy(
 
     let mut current_token = start_token;
 
-    for _ in 0..max_new_tokens {
+    for token_index in 0..max_new_tokens {
+        byte_trace::begin_token(token_index, current_token);
+
         let next_token = model.next_token(current_token, cache);
+
+        byte_trace::end_token();
 
         tokens.push(next_token);
 

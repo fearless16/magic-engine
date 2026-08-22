@@ -12,6 +12,7 @@ const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
 const VERSION_V3: u32 = 3;
 const VERSION_V4: u32 = 4;
+const VERSION_V5: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorDType {
@@ -129,6 +130,17 @@ pub struct AttentionMetadata {
     pub num_key_value_heads: usize,
 }
 
+/*
+V5 normalization metadata.
+
+Kept separate from ModelMetadata and AttentionMetadata
+so V1-V4 callers remain source-compatible.
+*/
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormalizationMetadata {
+    pub rms_norm_epsilon: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelFileIndex {
     pub version: u32,
@@ -136,6 +148,8 @@ pub struct ModelFileIndex {
     pub metadata: Option<ModelMetadata>,
 
     pub attention_metadata: Option<AttentionMetadata>,
+
+    pub normalization_metadata: Option<NormalizationMetadata>,
 
     pub entries: Vec<TensorIndexEntry>,
 }
@@ -253,6 +267,44 @@ pub fn write_model_v4_quantized_with_metadata(
     write_tensors_with_q8(&mut file, tensors, VERSION_V4, &requested)
 }
 
+/*
+V5:
+
+- base metadata
+- attention architecture metadata
+- normalization metadata
+- explicit dtype
+- Q8 supported
+*/
+pub fn write_model_v5_quantized_with_metadata(
+    path: &Path,
+    metadata: ModelMetadata,
+    attention_metadata: AttentionMetadata,
+    normalization_metadata: NormalizationMetadata,
+    tensors: &[NamedTensor],
+    q8_tensor_names: &[&str],
+) -> io::Result<()> {
+    validate_metadata(metadata)?;
+
+    validate_attention_metadata(metadata, attention_metadata)?;
+
+    validate_normalization_metadata(normalization_metadata)?;
+
+    let requested = validate_q8_requests(tensors, q8_tensor_names)?;
+
+    let mut file = File::create(path)?;
+
+    write_header(&mut file, VERSION_V5, tensors.len())?;
+
+    write_metadata(&mut file, metadata)?;
+
+    write_attention_metadata(&mut file, attention_metadata)?;
+
+    write_normalization_metadata(&mut file, normalization_metadata)?;
+
+    write_tensors_with_q8(&mut file, tensors, VERSION_V5, &requested)
+}
+
 pub fn read_model(path: &Path) -> io::Result<Vec<NamedTensor>> {
     let index = scan_model(path)?;
 
@@ -292,7 +344,7 @@ pub fn scan_model_with_metadata(path: &Path) -> io::Result<ModelFileIndex> {
     let metadata = match version {
         VERSION_V1 => None,
 
-        VERSION_V2 | VERSION_V3 | VERSION_V4 => Some(read_metadata(&mut file)?),
+        VERSION_V2 | VERSION_V3 | VERSION_V4 | VERSION_V5 => Some(read_metadata(&mut file)?),
 
         _ => {
             return Err(invalid_data(format!(
@@ -301,14 +353,24 @@ pub fn scan_model_with_metadata(path: &Path) -> io::Result<ModelFileIndex> {
         }
     };
 
-    let attention_metadata = if version == VERSION_V4 {
-        let model_metadata = metadata.expect("v4 must contain model metadata");
+    let attention_metadata = if matches!(version, VERSION_V4 | VERSION_V5) {
+        let model_metadata = metadata.expect("v4/v5 must contain model metadata");
 
         let attention_metadata = read_attention_metadata(&mut file)?;
 
         validate_attention_metadata(model_metadata, attention_metadata)?;
 
         Some(attention_metadata)
+    } else {
+        None
+    };
+
+    let normalization_metadata = if version == VERSION_V5 {
+        let normalization_metadata = read_normalization_metadata(&mut file)?;
+
+        validate_normalization_metadata(normalization_metadata)?;
+
+        Some(normalization_metadata)
     } else {
         None
     };
@@ -326,6 +388,7 @@ pub fn scan_model_with_metadata(path: &Path) -> io::Result<ModelFileIndex> {
         version,
         metadata,
         attention_metadata,
+        normalization_metadata,
         entries,
     })
 }
@@ -496,6 +559,19 @@ fn read_attention_metadata(file: &mut File) -> io::Result<AttentionMetadata> {
     })
 }
 
+fn write_normalization_metadata(
+    file: &mut File,
+    metadata: NormalizationMetadata,
+) -> io::Result<()> {
+    write_f32(file, metadata.rms_norm_epsilon)
+}
+
+fn read_normalization_metadata(file: &mut File) -> io::Result<NormalizationMetadata> {
+    Ok(NormalizationMetadata {
+        rms_norm_epsilon: read_f32(file)?,
+    })
+}
+
 fn validate_metadata(metadata: ModelMetadata) -> io::Result<()> {
     if metadata.vocab_size == 0 {
         return Err(invalid_data(
@@ -563,6 +639,16 @@ fn validate_attention_metadata(
     Ok(())
 }
 
+fn validate_normalization_metadata(metadata: NormalizationMetadata) -> io::Result<()> {
+    if !metadata.rms_norm_epsilon.is_finite() || metadata.rms_norm_epsilon <= 0.0 {
+        return Err(invalid_data(
+            "RMSNorm epsilon must be finite and greater than zero",
+        ));
+    }
+
+    Ok(())
+}
+
 fn write_tensors(file: &mut File, tensors: &[NamedTensor], version: u32) -> io::Result<()> {
     let q8_tensor_names = HashSet::new();
 
@@ -576,7 +662,7 @@ fn write_tensors_with_q8(
     q8_tensor_names: &HashSet<&str>,
 ) -> io::Result<()> {
     for named in tensors {
-        let dtype = if matches!(version, VERSION_V3 | VERSION_V4)
+        let dtype = if matches!(version, VERSION_V3 | VERSION_V4 | VERSION_V5)
             && q8_tensor_names.contains(named.name.as_str())
         {
             TensorDType::Q8
@@ -628,7 +714,7 @@ fn write_tensor(
         )));
     }
 
-    if matches!(version, VERSION_V3 | VERSION_V4) {
+    if matches!(version, VERSION_V3 | VERSION_V4 | VERSION_V5) {
         write_u32(file, dtype.code())?;
     } else if dtype != TensorDType::F32 {
         return Err(invalid_data(
@@ -696,7 +782,7 @@ fn scan_tensor_entry(file: &mut File, version: u32) -> io::Result<TensorIndexEnt
         );
     }
 
-    let dtype = if matches!(version, VERSION_V3 | VERSION_V4) {
+    let dtype = if matches!(version, VERSION_V3 | VERSION_V4 | VERSION_V5) {
         TensorDType::from_code(read_u32(file)?)?
     } else {
         TensorDType::F32
@@ -856,6 +942,12 @@ mod tests {
         }
     }
 
+    fn normalization_metadata() -> NormalizationMetadata {
+        NormalizationMetadata {
+            rms_norm_epsilon: 1e-5,
+        }
+    }
+
     #[test]
     fn version_one_model_has_no_metadata() {
         let path = temp_path();
@@ -871,6 +963,8 @@ mod tests {
         assert_eq!(index.metadata, None);
 
         assert_eq!(index.attention_metadata, None);
+
+        assert_eq!(index.normalization_metadata, None);
     }
 
     #[test]
@@ -888,6 +982,8 @@ mod tests {
         assert_eq!(index.metadata, Some(metadata(),));
 
         assert_eq!(index.attention_metadata, None);
+
+        assert_eq!(index.normalization_metadata, None);
     }
 
     #[test]
@@ -906,6 +1002,8 @@ mod tests {
         assert_eq!(index.attention_metadata, None);
 
         assert_eq!(index.entries[1].dtype, TensorDType::Q8);
+
+        assert_eq!(index.normalization_metadata, None);
     }
 
     #[test]
@@ -931,7 +1029,60 @@ mod tests {
 
         assert_eq!(index.attention_metadata, Some(attention_metadata(),));
 
+        assert_eq!(index.normalization_metadata, None);
+
         assert_eq!(index.entries[1].dtype, TensorDType::Q8);
+    }
+
+    #[test]
+    fn version_five_normalization_metadata_round_trips() {
+        let path = temp_path();
+
+        write_model_v5_quantized_with_metadata(
+            &path,
+            metadata(),
+            attention_metadata(),
+            normalization_metadata(),
+            &tensors(),
+            &["b.weight"],
+        )
+        .expect("failed to write v5 model");
+
+        let index = scan_model_with_metadata(&path).expect("failed to scan v5 model");
+
+        fs::remove_file(&path).expect("failed to remove v5 model");
+
+        assert_eq!(index.version, VERSION_V5);
+
+        assert_eq!(index.metadata, Some(metadata(),));
+
+        assert_eq!(index.attention_metadata, Some(attention_metadata(),));
+
+        assert_eq!(
+            index.normalization_metadata,
+            Some(normalization_metadata(),)
+        );
+
+        assert_eq!(index.entries[1].dtype, TensorDType::Q8);
+    }
+
+    #[test]
+    fn rejects_invalid_rms_norm_epsilon() {
+        let path = temp_path();
+
+        let error = write_model_v5_quantized_with_metadata(
+            &path,
+            metadata(),
+            attention_metadata(),
+            NormalizationMetadata {
+                rms_norm_epsilon: 0.0,
+            },
+            &tensors(),
+            &[],
+        )
+        .expect_err("invalid RMSNorm epsilon should fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

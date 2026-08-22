@@ -1,3 +1,7 @@
+pub mod byte_trace;
+pub mod file_byte_trace;
+pub mod predictability;
+pub mod requirements;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
