@@ -1,795 +1,839 @@
 # magic-engine
 
-A small experimental storage-aware LLM inference engine written in Rust.
+A Rust-first experimental language-model runtime focused on understanding and optimizing how model weights move through CPU, RAM, and storage during inference.
 
-`magic-engine` is being built from the lowest useful level: tensors, scalar CPU operations, neural-network layers, and weight-access tracing.
-
-The long-term goal is to understand exactly which model weights are required during inference and eventually use that information to intelligently place model data across:
+The project follows one core principle:
 
 ```text
-SSD -> RAM -> VRAM
+Observe first.
+Place second.
+Optimize last.
 ```
 
-The project deliberately prioritizes correctness and observability before performance.
-
-## Current Goal
-
-The current development path is:
+The intended user-facing direction is deliberately simple:
 
 ```text
-correct computation
-        ↓
-observable weight usage
-        ↓
-understand execution patterns
-        ↓
-load only what is required
-        ↓
-optimize placement
+MODEL WEIGHTS
+     ↓
+ magic-engine
+     ↓
+    RUN
 ```
 
-No performance optimization is being attempted yet.
+No Python runtime, PyTorch runtime, Transformers runtime, llama.cpp runtime, or user-facing standalone converter.
 
 ---
 
 ## Current Status
 
-`magic-engine` can currently:
+`magic-engine` can now execute a complete forward step using a real GGUF language model.
 
-* Create simple `f32` tensors
-* Validate tensor shapes and sizes
-* Report tensor memory size
-* Perform scalar CPU dot products
-* Perform CPU matrix-vector multiplication
-* Perform element-wise addition
-* Perform element-wise multiplication
-* Apply ReLU
-* Apply SiLU
-* Apply RMSNorm
-* Execute `Linear` layers
-* Support optional linear-layer bias
-* Execute a gated FFN
-* Execute an RMSNorm + FFN + residual block
-* Trace model-weight accesses
-* Count logical tensor accesses
-* Track total bytes touched
-* Print aggregated trace summaries
-* Isolate trace state between parallel unit tests
-* Run unit and integration tests
+First validated real model:
 
-The current engine still operates entirely on CPU with tensors stored in RAM.
+```text
+SmolLM2-135M-Instruct-f16.gguf
+```
+
+Observed metadata:
+
+```text
+architecture       : llama
+vocab size         : 49152
+hidden size        : 576
+transformer layers : 30
+attention heads    : 9
+KV heads           : 3
+FFN size           : 1536
+context length     : 8192
+RoPE theta         : 100000
+RMSNorm epsilon    : 0.00001
+BOS token          : 1
+EOS token          : 2
+```
+
+A real full-model inference step completed successfully:
+
+```text
+start token           : 1
+first predicted token : 28
+layer 0 cache entries : 1
+tensor accesses       : 273
+```
+
+The 273 model accesses correspond to:
+
+```text
+30 transformer layers × 9 tensors/layer = 270
++ token embeddings
++ final RMSNorm
++ LM head
+= 273
+```
+
+This proves the real 30-layer model path is executing through the Rust runtime.
 
 ---
 
-## Current Execution Building Blocks
+## Runtime Architecture
 
-The engine has progressed from a simple linear path to transformer-style primitives.
-
-### Basic Linear Path
+The project is being developed around this execution philosophy:
 
 ```text
-Input Tensor
-     |
-     v
-   Linear
-     |
-     +----> trace weight access
-     |
-     v
-   MatVec
-     |
-     v
-Optional Bias
-     |
-     v
-Output Tensor
+MODEL
+  ↓
+TRACE
+  ↓
+PATTERN
+  ↓
+REQUIREMENT
+  ↓
+ARCHITECTURE
 ```
 
-### Gated FFN
-
-The engine now supports an LLM-style gated feed-forward network:
+The engine does not only ask whether inference worked. It also asks:
 
 ```text
-                   +-> Gate Linear -> SiLU --+
-                   |                         |
-Input Tensor ------+                         * ---> Down Linear
-                   |                         |
-                   +-> Up Linear ------------+
-```
-
-Conceptually:
-
-```text
-gate = SiLU(W_gate * x)
-up   = W_up * x
-
-hidden = gate * up
-
-output = W_down * hidden
-```
-
-### FFN Residual Block
-
-The current highest-level transformer-style block is:
-
-```text
-Input
-  |
-  v
-RMSNorm
-  |
-  v
-Gated FFN
-  |
-  v
-Residual Add <---- Input
-  |
-  v
-Output
-```
-
-Conceptually:
-
-```text
-normalized = RMSNorm(input)
-
-ffn_output = FFN(normalized)
-
-output = input + ffn_output
-```
-
-Attention has not been implemented yet.
-
----
-
-## Project Structure
-
-```text
-magic-engine/
-├── Cargo.toml
-├── rust-toolchain.toml
-│
-├── src/
-│   ├── main.rs
-│   │
-│   ├── tensor/
-│   │   └── mod.rs
-│   │
-│   ├── ops/
-│   │   ├── mod.rs
-│   │   ├── matvec.rs
-│   │   ├── relu.rs
-│   │   ├── silu.rs
-│   │   ├── mul.rs
-│   │   ├── add.rs
-│   │   └── rmsnorm.rs
-│   │
-│   ├── layers/
-│   │   ├── mod.rs
-│   │   ├── linear.rs
-│   │   ├── ffn.rs
-│   │   └── ffn_block.rs
-│   │
-│   ├── trace/
-│   │   └── mod.rs
-│   │
-│   ├── model/
-│   │   └── mod.rs
-│   │
-│   ├── loader/
-│   │   └── mod.rs
-│   │
-│   ├── inference/
-│   │   └── mod.rs
-│   │
-│   └── storage/
-│       └── mod.rs
-│
-├── tests/
-│   └── basic.rs
-│
-├── models/
-├── benches/
-└── scripts/
+Which model bytes were required?
+When were they required?
+How often were they reused?
+Which regions were stable?
+Which regions changed per token?
+What came from RAM?
+What came from storage?
+What should be pinned or cached?
 ```
 
 ---
 
-## Tensor
+## Implemented Runtime Components
 
-The tensor implementation is deliberately minimal.
+The runtime currently includes:
 
-```rust
-pub struct Tensor {
-    pub shape: Vec<usize>,
-    pub data: Vec<f32>,
-}
-```
-
-For now:
-
-```text
-dtype   = f32
-device  = CPU
-storage = RAM
-```
-
-There is currently no:
-
-* quantization
-* mmap-backed tensor
-* SSD-backed tensor
-* GPU tensor
-* device abstraction
-* SIMD-specific representation
-
-Those will be introduced only when required.
+- Tensor representation
+- Matrix-vector multiplication
+- Linear layers
+- SiLU
+- Element-wise multiplication and addition
+- RMSNorm
+- Configurable RMSNorm epsilon
+- Gated feed-forward network
+- Residual connections
+- Token embeddings
+- Q/K/V projections
+- Multi-head attention
+- Grouped-query attention (GQA)
+- RoPE with configurable base
+- KV cache
+- Transformer blocks
+- Multi-layer transformer execution
+- Final normalization
+- LM head
+- Greedy / argmax generation
+- Real-model forward execution
 
 ---
 
-## CPU Operations
+## Grouped-Query Attention
 
-All operations are currently straightforward scalar Rust implementations.
-
-### Dot Product
+For SmolLM2:
 
 ```text
-dot(a, b)
+query heads : 9
+KV heads    : 3
+head dim    : 64
 ```
 
-### Matrix-Vector Multiplication
+Compact K/V width:
 
 ```text
-matrix × vector -> vector
+3 × 64 = 192
 ```
 
-Example:
+Query width:
 
 ```text
-[1 2]   [5]   [17]
-[3 4] × [6] = [39]
+9 × 64 = 576
 ```
 
-The current implementation processes one matrix row at a time.
-
-Conceptually:
-
-```text
-for each row:
-    take row slice
-    multiply with input
-    sum products
-```
-
-There is currently no:
-
-* SIMD
-* AVX
-* threading
-* BLAS
-* GPU kernel
-* batching
-
-Correctness comes first.
+The runtime validates GQA head-count relationships and compact K/V projection shapes.
 
 ---
 
-## Element-Wise Operations
+## Native Model File Format
 
-### Add
-
-```text
-output[i] = a[i] + b[i]
-```
-
-Both tensors must have identical shapes.
-
-Used for residual connections.
-
-### Multiply
+`magic-engine` has an internal native model format. Current version:
 
 ```text
-output[i] = a[i] * b[i]
+V5
 ```
 
-Both tensors must have identical shapes.
+V5 includes:
 
-Used by the gated FFN.
+- Base model metadata
+- Attention architecture metadata
+- Normalization metadata
+- Explicit tensor dtype
+- Q8 tensor support
+- Indexed tensor storage
+
+Model metadata includes:
+
+```text
+vocab_size
+hidden_size
+layer_count
+rope_theta
+```
+
+Attention metadata includes:
+
+```text
+num_attention_heads
+num_key_value_heads
+```
+
+Normalization metadata includes:
+
+```text
+rms_norm_epsilon
+```
+
+The native `.mge` file is an internal execution/cache format. Users are not expected to create it manually.
 
 ---
 
-## Activations
+## GGUF Support
 
-### ReLU
+Implemented GGUF functionality includes:
+
+- GGUF magic validation
+- GGUF version validation
+- Metadata parsing
+- Tensor descriptor parsing
+- Alignment handling
+- F32 tensor loading
+- F16 tensor loading
+- F16 → F32 runtime conversion
+- Explicit rejection of unsupported tensor types
+- Architecture detection
+- Model metadata extraction
+- Special-token metadata extraction
+- Tensor-name mapping
+- GGML matrix-shape conversion
+- Tied embedding handling
+- Runtime shape validation
+
+The current real import path accepts:
 
 ```text
-ReLU(x) = max(0, x)
+llama
 ```
 
-ReLU was introduced as the first simple activation primitive.
-
-### SiLU
-
-The engine also implements SiLU:
-
-```text
-SiLU(x) = x / (1 + exp(-x))
-```
-
-SiLU is used by the gated FFN path.
+Unsupported architectures are intended to fail explicitly instead of being silently misinterpreted.
 
 ---
 
-## RMSNorm
-
-The engine implements RMSNorm for one-dimensional tensors.
-
-Conceptually:
+## GGUF Tensor Mapping
 
 ```text
-mean_square =
-    sum(x[i]²) / N
+token_embd.weight
+    → tok_embeddings.weight
 
-scale =
-    1 / sqrt(mean_square + epsilon)
+blk.N.attn_norm.weight
+    → layers.N.attn.norm.weight
 
-output[i] =
-    x[i] * scale * weight[i]
+blk.N.attn_q.weight
+    → layers.N.attn.q_proj.weight
+
+blk.N.attn_k.weight
+    → layers.N.attn.k_proj.weight
+
+blk.N.attn_v.weight
+    → layers.N.attn.v_proj.weight
+
+blk.N.attn_output.weight
+    → layers.N.attn.o_proj.weight
+
+blk.N.ffn_norm.weight
+    → layers.N.ffn.norm.weight
+
+blk.N.ffn_gate.weight
+    → layers.N.ffn.gate.weight
+
+blk.N.ffn_up.weight
+    → layers.N.ffn.up.weight
+
+blk.N.ffn_down.weight
+    → layers.N.ffn.down.weight
+
+output_norm.weight
+    → model.norm.weight
+
+output.weight
+    → lm_head.weight
 ```
 
-The RMSNorm weight is treated as model data and therefore participates in tracing.
+SmolLM2 does not contain a separate `output.weight`. Its token embeddings are tied, so the importer reuses the token embedding tensor as `lm_head.weight`.
 
-Example trace:
+---
+
+## GGML Shape Conversion
+
+GGUF stores matrix dimensions in GGML order. Runtime 2D shapes are reversed while underlying element order is preserved.
+
+Examples:
 
 ```text
-[trace] tensor=block.norm.weight bytes=8
+GGUF token_embd.weight [576, 49152]
+Runtime                 [49152, 576]
+
+GGUF attn_k             [576, 192]
+Runtime                 [192, 576]
+
+GGUF ffn_gate           [576, 1536]
+Runtime                 [1536, 576]
+
+GGUF ffn_down           [1536, 576]
+Runtime                 [576, 1536]
 ```
 
 ---
 
-## Linear Layer
+## Automatic GGUF Execution Cache
 
-The current linear abstraction is:
-
-```rust
-pub struct Linear {
-    pub name: String,
-    pub weight: Tensor,
-    pub bias: Option<Tensor>,
-}
-```
-
-Its forward path is:
+Current real-model execution path:
 
 ```text
-output = weight × input
-
-if bias exists:
-    output += bias
+GGUF
+  ↓
+Rust importer
+  ↓
+canonical runtime tensors
+  ↓
+automatic internal V5 cache
+  ↓
+TinyLanguageModel
+  ↓
+inference
 ```
 
-Every linear weight access is recorded by the tracing system.
+The cache is created automatically under:
+
+```text
+models/.magic-engine-cache/
+```
+
+The user does not manually create or manage it.
 
 ---
 
-## Gated FFN
+## First Real GGUF Run
 
-The FFN contains three linear projections:
+Command:
 
-```text
-gate
-up
-down
+```bash
+cargo run --release --bin magic-engine -- \
+  models/SmolLM2-135M-Instruct-f16.gguf
 ```
 
-Conceptually:
+The engine successfully:
+
+1. Detected the GGUF model.
+2. Imported architecture and model metadata.
+3. Imported 273 runtime tensors.
+4. Built an internal V5 execution cache.
+5. Loaded the model through the existing runtime.
+6. Started from BOS token `1`.
+7. Executed all 30 transformer layers.
+8. Produced a 49152-wide logits vector.
+9. Selected the next token using argmax.
+
+Observed result:
 
 ```text
-gate_output = gate(input)
+REAL MODEL FORWARD COMPLETE
 
-activated_gate =
-    SiLU(gate_output)
-
-up_output =
-    up(input)
-
-gated =
-    activated_gate * up_output
-
-output =
-    down(gated)
+generated tokens: [1, 28]
+first predicted token: 28
+layer 0 cache entries: 1
+tensor accesses: 273
+total bytes touched: 538062336
 ```
-
-This gives the engine its first real LLM-style feed-forward path.
 
 ---
 
-## FFN Block
+## Current Real-Model Storage Behavior
 
-The FFN block currently combines:
-
-```text
-RMSNorm
-+
-Gated FFN
-+
-Residual Connection
-```
-
-Execution:
+The current internal cache for the F16 SmolLM2 model is:
 
 ```text
-input
-  |
-  v
-RMSNorm
-  |
-  v
-FFN
-  |
-  v
-+ input
-  |
-  v
-output
+651322674 bytes
 ```
 
-A test block currently touches four model-weight tensors:
+The source GGUF is approximately 259 MiB.
+
+The native cache is larger because the first correctness implementation expands F16 tensors to F32 runtime tensors. This is intentional for the initial correctness milestone and is not the final storage architecture.
+
+---
+
+## Current RAM-Cache Behavior
+
+The first real-model run inherited the old toy-model RAM cache default:
 
 ```text
-block.norm.weight
-block.ffn.gate.weight
-block.ffn.up.weight
-block.ffn.down.weight
+136 bytes
 ```
 
-For the tiny test dimensions, this corresponds to:
+With that intentionally absurd budget, the real-model run observed:
 
 ```text
-norm = 8 bytes
-gate = 16 bytes
-up   = 16 bytes
-down = 16 bytes
-
-total = 56 bytes
+cache hits     : 0
+cache misses   : 211
+cache inserts  : 0
+cache bypasses : 211
 ```
+
+Inference storage traffic:
+
+```text
+disk reads      : 211
+disk bytes read : 537919488
+```
+
+This confirms the storage tracing correctly exposes the cost of an undersized RAM cache.
+
+A model-aware RAM budget is a near-term task.
 
 ---
 
 ## Tracing
 
-Tracing is a first-class part of `magic-engine`.
+Tracing is a first-class runtime feature.
 
-The important question is not only:
+The engine can record:
 
-```text
-Did inference work?
-```
+- Tensor name
+- Logical bytes touched
+- Access order
+- Token context
+- Model-file byte ranges
+- Storage reads
+- Cache hits and misses
+- Cache insertions
+- Cache evictions
+- Cache bypasses
 
-The engine also wants to answer:
-
-```text
-Which model weights were required?
-How often were they required?
-How many bytes were touched?
-```
-
-A weight access currently looks like:
-
-```text
-[trace] tensor=layer0.weight bytes=16
-```
-
-The trace system aggregates accesses.
-
-Example:
+Example real-model trace:
 
 ```text
-trace summary
-=============
-layer0.weight: calls=1 bytes_per_call=16 total_bytes=16
-layer1.weight: calls=1 bytes_per_call=16 total_bytes=16
-
-total accesses: 2
-total bytes touched: 32
-```
-
-Tracing currently records logical tensor accesses.
-
-It does not attempt to record every individual CPU memory load.
-
----
-
-## Trace State
-
-Normal engine execution uses shared trace state.
-
-Unit tests require isolation because Rust may execute tests concurrently.
-
-The tracing implementation therefore keeps test traces isolated between test threads so that one test cannot corrupt another test's access counts.
-
-This allows tests such as:
-
-```text
-expected accesses = 4
-```
-
-to remain deterministic even when the Rust test runner executes multiple tests in parallel.
-
----
-
-## Demo
-
-The current executable still demonstrates the earlier two-layer path:
-
-```text
-input
-  |
-  v
-Linear 0
-  |
-  v
-ReLU
-  |
-  v
-Linear 1
-  |
-  v
-output
-```
-
-Example:
-
-```text
-magic-engine
-============
-input: [1.0, -2.0]
-
-[trace] tensor=layer0.weight bytes=16
-after layer0: [-1.0, 4.0]
-
-after relu: [0.0, 4.0]
-
-[trace] tensor=layer1.weight bytes=16
-output: [2.0, 9.0]
-
-tensor accesses: 2
-total bytes touched: 32
-
-trace summary
-=============
-layer0.weight: calls=1 bytes_per_call=16 total_bytes=16
-layer1.weight: calls=1 bytes_per_call=16 total_bytes=16
-
-total accesses: 2
-total bytes touched: 32
-```
-
-The higher-level FFN and RMSNorm components are currently validated through unit tests rather than the main demo.
-
----
-
-## Tests
-
-The engine currently tests:
-
-* Tensor-backed computation
-* Dot product correctness
-* Matrix-vector multiplication
-* Identity matrix multiplication
-* Linear layer execution
-* ReLU
-* SiLU
-* Element-wise multiplication
-* Shape mismatch handling for multiplication
-* Element-wise addition
-* Shape mismatch handling for addition
-* RMSNorm normalization
-* RMSNorm weight application
-* RMSNorm tracing
-* Gated FFN execution
-* RMSNorm + FFN + residual execution
-* Trace access counting
-* Trace byte accounting
-* Binary startup and output
-
-Current development state passes:
-
-```text
-17 unit tests
-1 integration test
+[trace] tensor=layers.0.attn.q_proj.weight bytes=1327104
+[trace] tensor=layers.0.attn.k_proj.weight bytes=442368
+[trace] tensor=layers.0.attn.v_proj.weight bytes=442368
+[trace] tensor=layers.0.ffn.gate.weight bytes=3538944
 ```
 
 ---
 
-## Development
+## Byte Requirement Analysis
 
-Run formatting:
+The engine can classify model-byte requirements as:
+
+```text
+stable
+variable
+intermittent
+```
+
+Meaning:
+
+```text
+stable
+    same exact logical region whenever required
+
+variable
+    required every token but exact region changes
+
+intermittent
+    absent on one or more token steps
+```
+
+The toy-model analysis demonstrated:
+
+```text
+stable exact bytes required every token : 90
+variable bytes required every token     : 8
+```
+
+---
+
+## Predictability Analysis
+
+The runtime also experiments with predicting future model-byte requirements from previous token observations.
+
+Current experimental rules include:
+
+- Stable-region prediction after repeated observation
+- Token-specific reuse of previously observed regions
+
+In the toy sequence, observed prediction coverage reached:
+
+```text
+T2 coverage: 91.8%
+T3 coverage: 100.0%
+```
+
+This work feeds future storage-placement decisions.
+
+---
+
+## Storage Layer
+
+Implemented storage components include:
+
+- Indexed tensor loading
+- Resident weights
+- Disk-backed weights
+- Shared RAM cache
+- LRU behavior
+- Q8 storage
+- Storage read tracing
+- Cache tracing
+- Placement simulation
+- Pinned placement
+- Automatic placement planning
+- Encoded-size vs resident-size accounting
+
+---
+
+## Q8 Support
+
+The internal native model format supports Q8 tensors.
+
+Current Q8 work includes:
+
+- Quantization
+- Dequantization
+- Encoded payload accounting
+- Resident RAM accounting
+- Storage-vs-RAM size distinction
+- Placement planner integration
+
+The current real SmolLM2 correctness path keeps imported tensors as F32. Real GGUF quantized execution is not yet active.
+
+---
+
+## Placement Policies
+
+The native/toy path currently supports:
+
+```text
+lru
+pinned-attention
+auto
+```
+
+Environment variable:
+
+```bash
+MAGIC_PLACEMENT=lru
+MAGIC_PLACEMENT=pinned-attention
+MAGIC_PLACEMENT=auto
+```
+
+Automatic placement uses observed runtime traces to construct a placement plan.
+
+The current real GGUF bridge initially uses LRU while real-model correctness is being established.
+
+---
+
+## Testing
+
+Most recently verified full suite before the final real-model CLI wiring:
+
+```text
+257 unit tests passed
+3 integration tests passed
+0 failed
+```
+
+The suite covers areas including:
+
+- Tensor operations
+- Attention
+- GQA
+- RoPE
+- RMSNorm
+- FFN
+- KV cache
+- Embeddings
+- Logits
+- Generation
+- GGUF parsing
+- F16 conversion
+- Model-file versions
+- V5 normalization metadata
+- Q8 storage
+- Disk-backed weights
+- RAM caching
+- Placement
+- Trace analysis
+- Byte requirements
+- Predictability analysis
+
+After the later CLI/runtime wiring, the real SmolLM2 release run also completed successfully.
+
+A fresh full `cargo test` and strict Clippy pass should remain part of the normal development loop after each milestone.
+
+---
+
+## Development Commands
+
+Format:
 
 ```bash
 cargo fmt
 ```
 
-Run Clippy with warnings treated as errors:
+Check:
+
+```bash
+cargo check
+```
+
+Strict Clippy:
 
 ```bash
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-Run tests:
+Tests:
 
 ```bash
 cargo test
 ```
 
-Run the engine:
+Run the native/toy path:
 
 ```bash
-cargo run
+cargo run --bin magic-engine
 ```
 
-Build release mode:
+Run a GGUF model:
 
 ```bash
-cargo build --release
+cargo run --release --bin magic-engine -- \
+  models/SmolLM2-135M-Instruct-f16.gguf
 ```
 
-The repository also contains a development script that runs the project checks together.
+---
+
+## Environment Variables
+
+RAM cache budget:
 
 ```bash
-./scripts/start.sh
+MAGIC_RAM_CACHE_BYTES=<bytes>
 ```
+
+Placement policy:
+
+```bash
+MAGIC_PLACEMENT=lru
+MAGIC_PLACEMENT=pinned-attention
+MAGIC_PLACEMENT=auto
+```
+
+Number of generated tokens for the current raw-token real-model milestone:
+
+```bash
+MAGIC_MAX_NEW_TOKENS=1
+```
+
+Legacy/native model path:
+
+```bash
+MAGIC_MODEL_PATH=<path>
+```
+
+A CLI model argument takes precedence in the current executable.
 
 ---
 
-## Toolchain
+## Current Limitations
 
-The project currently targets:
+### Tokenizer
+
+The GGUF contains tokenizer metadata including:
 
 ```text
-Rust 1.97.1
-Edition 2024
+tokenizer.ggml.model = gpt2
+tokenizer.ggml.pre = smollm
+tokenizer.ggml.tokens
+tokenizer.ggml.merges
+tokenizer.chat_template
 ```
 
-The repository includes:
+The engine currently reads special-token IDs needed for the raw BOS-token forward milestone, but full text tokenization and decoding are not wired yet.
+
+Current real-model input is therefore still a raw token ID.
+
+### Text Generation
+
+Current verified boundary:
 
 ```text
-rust-toolchain.toml
-```
-
-so the expected Rust version remains explicit and reproducible.
-
----
-
-## What Is Not Implemented Yet
-
-The engine deliberately does not yet implement:
-
-* softmax
-* attention
-* Q/K/V projections
-* RoPE
-* KV cache
-* tokenizer
-* embeddings
-* logits
-* sampling
-* model-file parsing
-* GGUF loading
-* quantization
-* mmap
-* SSD streaming
-* RAM caching
-* GPU execution
-* VRAM placement
-* SIMD optimization
-* multithreaded kernels
-* batching
-
-These are intentionally being introduced one piece at a time.
-
----
-
-## Next Milestone
-
-The next development phase is attention primitives.
-
-The order is intentionally small:
-
-```text
-softmax
+BOS token
    ↓
-Q · K attention score
+model
    ↓
-scaled score
-   ↓
-weighted value sum
-   ↓
-tiny single-head attention
+next token ID
 ```
 
-Initially:
-
-* Q, K and V will be tiny hardcoded tensors
-* no QKV projection wiring
-* no RoPE
-* no KV cache
-* no multi-head attention
-
-The goal is simply to prove the mathematics of one tiny attention head.
-
-Only after that works will the engine combine attention with the existing:
+Target boundary:
 
 ```text
-RMSNorm
-+
-FFN
-+
-Residual
+"Hello"
+   ↓
+tokenizer
+   ↓
+token IDs
+   ↓
+model
+   ↓
+generated token IDs
+   ↓
+decoder
+   ↓
+text
 ```
 
-path.
+### Performance
+
+Current CPU kernels prioritize correctness and observability.
+
+Not yet optimized for:
+
+- SIMD
+- Multithreading
+- Fused kernels
+- mmap
+- Direct GGUF-backed execution
+- Efficient F16 execution
+- Quantized GGUF execution
+- Batching
+
+### Native Cache Size
+
+Current GGUF import expands F16 weights into F32 native tensors.
+
+Future directions include:
+
+- Direct GGUF-backed disk weights
+- F16-native storage
+- On-demand decoding
+- Quantized execution
+- Improved tied-weight representation
 
 ---
 
-## Long-Term Direction
+## Next Milestones
 
-Eventually the execution path should evolve into:
-
-```text
-Model File
-    |
-    v
-Model Scan
-    |
-    v
-Calibration / Profiling
-    |
-    v
-Placement Plan
-    |
-    +------> VRAM
-    |
-    +------> RAM
-    |
-    +------> SSD
-    |
-    v
-Inference
-```
-
-The engine should ultimately be able to observe model-weight usage and classify data approximately as:
+Immediate development sequence:
 
 ```text
-hot  -> VRAM
-
-warm -> RAM
-
-cold -> SSD
+1. Real-model RAM-budget handling
+        ↓
+2. GGUF tokenizer in Rust
+        ↓
+3. Text → token IDs
+        ↓
+4. Multi-token generation
+        ↓
+5. Token IDs → text
+        ↓
+6. Chat-template support
+        ↓
+7. Leaner/direct GGUF execution
+        ↓
+8. Storage and placement optimization
 ```
 
-But storage optimization is deliberately postponed until real model inference works correctly.
+The next major user-facing target is simple model execution from weights, followed by text input/output without any external runtime or manual conversion step.
 
 ---
 
-## Core Rule
+## Project Direction
 
-The project follows one progression:
+The long-term goal is not simply another model runner.
+
+The project is exploring a storage-aware inference architecture where observed execution behavior informs model-weight placement.
 
 ```text
-Can we compute it correctly?
-        ↓
-Can we observe what was used?
-        ↓
-Can we understand the pattern?
-        ↓
-Can we avoid loading unnecessary data?
-        ↓
-Can we place frequently used data closer?
-        ↓
-Can SSD, RAM, CPU and GPU cooperate efficiently?
+MODEL
+  ↓
+OBSERVE ACCESS
+  ↓
+DISCOVER PATTERN
+  ↓
+ESTIMATE REQUIREMENT
+  ↓
+CHOOSE PLACEMENT
+  ↓
+RAM / SSD
+  ↓
+INFERENCE
 ```
 
-That progression is `magic-engine`.
+Current hardware focus:
 
-No optimization before understanding the execution path.
+```text
+CPU
+RAM
+SSD
+```
+
+GPU/VRAM work is not part of the current milestone.
+
+---
+
+## Current Milestone Summary
+
+`magic-engine` has crossed the boundary from a toy transformer runtime to real-model execution:
+
+```text
+SmolLM2-135M-Instruct-f16.gguf
+             ↓
+        magic-engine
+             ↓
+       Rust GGUF import
+             ↓
+ internal native execution cache
+             ↓
+      TinyLanguageModel
+             ↓
+        BOS token 1
+             ↓
+   30 transformer layers
+             ↓
+      49152 logits
+             ↓
+       argmax token 28
+```
+
+That path has executed successfully.
+
+The next question is no longer:
+
+```text
+Can the engine run real model weights?
+```
+
+It is now:
+
+```text
+Can the engine turn text into tokens,
+run the model,
+and turn generated tokens back into text?
+```
+
+That is the next milestone.

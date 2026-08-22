@@ -1,8 +1,8 @@
-//! Storage hierarchy abstraction.
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageTier {
-    Disk,
-    Ram,
-    Vram,
-}
+pub mod cache_sim;
+pub mod cache_trace;
+pub mod io_trace;
+pub mod placement;
+pub mod q8;
+pub mod ram_cache;
+pub mod reuse;
+pub mod weight;
