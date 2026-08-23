@@ -328,10 +328,7 @@ pub fn read_tensor(path: &Path, info: &GgufTensorInfo) -> io::Result<Tensor> {
 
         GGML_TYPE_F16 => read_f16_tensor(path, info),
 
-        GGML_TYPE_Q8_0 => Err(unsupported(format!(
-            "GGUF Q8_0 tensor loading is not implemented yet: {}",
-            info.name
-        ))),
+        GGML_TYPE_Q8_0 => read_q8_0_tensor(path, info),
 
         ggml_type => Err(unsupported(format!(
             "unsupported GGUF tensor type {ggml_type}: {}",
@@ -391,6 +388,71 @@ fn read_f16_tensor(path: &Path, info: &GgufTensorInfo) -> io::Result<Tensor> {
         let bits = read_u16(&mut file)?;
 
         data.push(f16_to_f32(bits));
+    }
+
+    let shape = info.engine_shape()?;
+
+    Ok(Tensor::new(&shape, data))
+}
+
+fn read_q8_0_tensor(path: &Path, info: &GgufTensorInfo) -> io::Result<Tensor> {
+    const Q8_0_BLOCK_SIZE: u64 = 32;
+    const Q8_0_BLOCK_BYTES: u64 = 34;
+
+    let element_count = info.element_count()?;
+
+    if !element_count.is_multiple_of(Q8_0_BLOCK_SIZE) {
+        return Err(invalid_data(format!(
+            "GGUF Q8_0 tensor element count must be a multiple of {Q8_0_BLOCK_SIZE}: {}",
+            info.name
+        )));
+    }
+
+    let block_count = element_count / Q8_0_BLOCK_SIZE;
+
+    let byte_len = block_count.checked_mul(Q8_0_BLOCK_BYTES).ok_or_else(|| {
+        invalid_data(format!(
+            "GGUF Q8_0 tensor byte size overflow: {}",
+            info.name
+        ))
+    })?;
+
+    let element_count = usize::try_from(element_count).map_err(|_| {
+        invalid_data(format!(
+            "GGUF Q8_0 tensor element count does not fit usize: {}",
+            info.name
+        ))
+    })?;
+
+    let block_count = usize::try_from(block_count).map_err(|_| {
+        invalid_data(format!(
+            "GGUF Q8_0 tensor block count does not fit usize: {}",
+            info.name
+        ))
+    })?;
+
+    let mut file = open_tensor_payload(path, info, byte_len)?;
+
+    let mut data = Vec::new();
+
+    data.try_reserve_exact(element_count).map_err(|_| {
+        invalid_data(format!(
+            "failed to allocate GGUF Q8_0 tensor: {}",
+            info.name
+        ))
+    })?;
+
+    let mut quantized = [0_u8; Q8_0_BLOCK_SIZE as usize];
+
+    for _ in 0..block_count {
+        let scale = f16_to_f32(read_u16(&mut file)?);
+
+        file.read_exact(&mut quantized)?;
+
+        for byte in quantized {
+            let value = i8::from_le_bytes([byte]);
+            data.push(scale * f32::from(value));
+        }
     }
 
     let shape = info.engine_shape()?;
@@ -1265,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn q8_0_is_not_silently_misread() {
+    fn reads_q8_0_tensor_into_f32() {
         let path = temp_path();
 
         let mut bytes = Vec::new();
@@ -1273,10 +1335,16 @@ mod tests {
         push_single_tensor_header(&mut bytes, GGML_TYPE_Q8_0, &[32]);
 
         /*
-        Placeholder bytes are sufficient because the
-        decoder must reject before interpreting them.
+        Q8_0 block:
+
+            f16 scale = 0.5
+            32 signed i8 values
         */
-        bytes.extend_from_slice(&[0_u8; 34]);
+        bytes.extend_from_slice(&0x3800_u16.to_le_bytes());
+
+        for value in -16_i8..16_i8 {
+            bytes.push(value.to_le_bytes()[0]);
+        }
 
         write_bytes(&path, &bytes);
 
@@ -1296,17 +1364,40 @@ mod tests {
             index.tensor_data_offset..index.tensor_data_offset + 34,
         );
 
-        let error = match read_tensor(&path, info) {
-            Ok(_) => {
-                panic!("Q8_0 must remain unsupported until its decoder exists");
-            }
-
-            Err(error) => error,
-        };
+        let tensor = read_tensor(&path, info).expect("failed to decode Q8_0 tensor");
 
         fs::remove_file(&path).expect("failed to remove GGUF");
 
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported,);
+        assert_eq!(tensor.shape, vec![32]);
+        assert_eq!(tensor.data.len(), 32);
+
+        for (index, value) in (-16_i8..16_i8).enumerate() {
+            assert_eq!(tensor.data[index], 0.5 * f32::from(value));
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_q8_0_tensor_payload() {
+        let path = temp_path();
+
+        let mut bytes = Vec::new();
+
+        push_single_tensor_header(&mut bytes, GGML_TYPE_Q8_0, &[32]);
+
+        bytes.extend_from_slice(&[0_u8; 33]);
+
+        write_bytes(&path, &bytes);
+
+        let index = scan_gguf(&path).expect("index should still scan");
+
+        let info = index.tensor("test.weight").expect("missing Q8_0 tensor");
+
+        let error = read_tensor(&path, info).expect_err("truncated Q8_0 tensor should fail");
+
+        fs::remove_file(&path).expect("failed to remove GGUF");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("tensor data is truncated"));
     }
 
     #[test]

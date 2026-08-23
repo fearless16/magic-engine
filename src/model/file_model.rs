@@ -8,7 +8,11 @@ use crate::layers::ffn::Ffn;
 use crate::layers::ffn_block::FfnBlock;
 use crate::layers::linear::Linear;
 use crate::layers::transformer_block::TransformerBlock;
-use crate::loader::gguf::{GgufFileIndex, GgufTensorInfo, read_tensor as read_gguf_tensor};
+use crate::loader::gguf::{
+    GGML_TYPE_F16, GGML_TYPE_Q8_0, GgufFileIndex, GgufTensorInfo, read_tensor as read_gguf_tensor,
+};
+use crate::loader::gguf_f16::read_f16_matrix;
+use crate::loader::gguf_q8_0::read_q8_0_matrix;
 use crate::loader::model_file::TensorIndexEntry;
 use crate::loader::model_index::ModelIndex;
 use crate::model::language_model::TinyLanguageModel;
@@ -42,6 +46,12 @@ struct ModelSpec {
 
     rope_theta: f32,
     rms_norm_epsilon: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedGgufPlan {
+    enabled: bool,
+    cache_budget_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,20 +100,22 @@ pub fn load_toy_language_model_with_placement(
 }
 
 /*
-Minimal original-GGUF execution path.
+Original-GGUF execution path.
 
-This deliberately supports the currently verified llama-family
-F16/F32 model shape only. It does not create an intermediate .mge
-file and does not introduce a generic storage abstraction.
-
-Small always-used tensors are decoded once into RAM:
+Small always-used tensors remain on the certified f32 Tensor path:
 - token embeddings
 - per-layer RMSNorm weights
 - final RMSNorm weight
 
-Large projection matrices and the LM head stay disk-backed and are
-decoded from the original GGUF file when Weight::with_tensor() asks
-for them. The existing RamCache remains the only cache mechanism.
+Large 2D matrices use packed execution when their physical F16/Q8_0
+storage fits inside the configured GGUF RAM budget. In that mode the
+weights are read once during model construction and remain packed in RAM.
+F32 matrices continue to use the existing RamCache with the remaining
+budget.
+
+If packed F16 matrices do not fit, the engine preserves the previous
+cached-f32 GGUF path. Q8_0 has no legacy f32 decoder, so a Q8_0 model
+requires enough budget for its packed matrices.
 */
 pub fn load_gguf_language_model_direct(
     path: &Path,
@@ -112,7 +124,8 @@ pub fn load_gguf_language_model_direct(
 ) -> io::Result<TinyLanguageModel> {
     let spec = infer_gguf_model_spec(index)?;
 
-    let cache = RamCache::new(ram_budget_bytes);
+    let packed_plan = plan_gguf_packed_matrices(index, spec, ram_budget_bytes)?;
+    let cache = RamCache::new(packed_plan.cache_budget_bytes);
 
     let embedding_shape = [spec.vocab_size, spec.hidden_size];
     let embedding_weight = load_gguf_resident_tensor(
@@ -139,6 +152,7 @@ pub fn load_gguf_language_model_direct(
             path,
             index,
             &cache,
+            packed_plan.enabled,
             layer_index,
             &spec,
         )?);
@@ -162,6 +176,7 @@ pub fn load_gguf_language_model_direct(
         "lm_head.weight",
         lm_head_source,
         &lm_head_shape,
+        packed_plan.enabled,
     )?;
 
     let lm_head = Linear::new("lm_head", lm_head_weight, None);
@@ -352,6 +367,7 @@ fn build_gguf_transformer_block(
     path: &Path,
     index: &GgufFileIndex,
     cache: &RamCache,
+    packed_matrices: bool,
     layer_index: usize,
     spec: &ModelSpec,
 ) -> io::Result<TransformerBlock> {
@@ -380,6 +396,7 @@ fn build_gguf_transformer_block(
         &format!("{attention_prefix}.q_proj.weight"),
         &format!("blk.{layer_index}.attn_q.weight"),
         &q_shape,
+        packed_matrices,
     )?;
 
     let k_proj = gguf_disk_weight(
@@ -389,6 +406,7 @@ fn build_gguf_transformer_block(
         &format!("{attention_prefix}.k_proj.weight"),
         &format!("blk.{layer_index}.attn_k.weight"),
         &k_shape,
+        packed_matrices,
     )?;
 
     let v_proj = gguf_disk_weight(
@@ -398,6 +416,7 @@ fn build_gguf_transformer_block(
         &format!("{attention_prefix}.v_proj.weight"),
         &format!("blk.{layer_index}.attn_v.weight"),
         &v_shape,
+        packed_matrices,
     )?;
 
     let o_proj = gguf_disk_weight(
@@ -407,6 +426,7 @@ fn build_gguf_transformer_block(
         &format!("{attention_prefix}.o_proj.weight"),
         &format!("blk.{layer_index}.attn_output.weight"),
         &o_shape,
+        packed_matrices,
     )?;
 
     let attention = Attention::with_gqa(
@@ -444,6 +464,7 @@ fn build_gguf_transformer_block(
         &format!("{ffn_prefix}.gate.weight"),
         &format!("blk.{layer_index}.ffn_gate.weight"),
         &gate_up_shape,
+        packed_matrices,
     )?;
 
     let up_proj = gguf_disk_weight(
@@ -453,6 +474,7 @@ fn build_gguf_transformer_block(
         &format!("{ffn_prefix}.up.weight"),
         &format!("blk.{layer_index}.ffn_up.weight"),
         &gate_up_shape,
+        packed_matrices,
     )?;
 
     let down_proj = gguf_disk_weight(
@@ -462,6 +484,7 @@ fn build_gguf_transformer_block(
         &format!("{ffn_prefix}.down.weight"),
         &format!("blk.{layer_index}.ffn_down.weight"),
         &down_shape,
+        packed_matrices,
     )?;
 
     let ffn = Ffn::new(
@@ -637,6 +660,102 @@ fn validate_gguf_model_spec(index: &GgufFileIndex, spec: ModelSpec) -> io::Resul
     Ok(())
 }
 
+fn plan_gguf_packed_matrices(
+    index: &GgufFileIndex,
+    spec: ModelSpec,
+    ram_budget_bytes: usize,
+) -> io::Result<PackedGgufPlan> {
+    let (packed_bytes, contains_q8_0) = packed_gguf_matrix_requirements(index, spec)?;
+
+    if packed_bytes <= ram_budget_bytes {
+        return Ok(PackedGgufPlan {
+            enabled: true,
+            cache_budget_bytes: ram_budget_bytes - packed_bytes,
+        });
+    }
+
+    if contains_q8_0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "GGUF Q8_0 packed matrices require {packed_bytes} RAM bytes, budget is {ram_budget_bytes}"
+            ),
+        ));
+    }
+
+    Ok(PackedGgufPlan {
+        enabled: false,
+        cache_budget_bytes: ram_budget_bytes,
+    })
+}
+
+fn packed_gguf_matrix_requirements(
+    index: &GgufFileIndex,
+    spec: ModelSpec,
+) -> io::Result<(usize, bool)> {
+    let mut packed_bytes = 0_usize;
+    let mut contains_q8_0 = false;
+
+    let mut account = |source_name: &str, expected_shape: &[usize]| -> io::Result<()> {
+        let info = checked_gguf_tensor(index, source_name, expected_shape)?;
+
+        if matches!(info.ggml_type, GGML_TYPE_F16 | GGML_TYPE_Q8_0) {
+            let storage_bytes = usize::try_from(info.storage_byte_len()?).map_err(|_| {
+                invalid_data(format!(
+                    "GGUF packed matrix byte length does not fit usize: {source_name}"
+                ))
+            })?;
+
+            packed_bytes = packed_bytes
+                .checked_add(storage_bytes)
+                .ok_or_else(|| invalid_data("GGUF packed matrix RAM requirement overflow"))?;
+        }
+
+        contains_q8_0 |= info.ggml_type == GGML_TYPE_Q8_0;
+
+        Ok(())
+    };
+
+    let embedding_shape = [spec.vocab_size, spec.hidden_size];
+    let lm_head_source = if index.tensor("output.weight").is_some() {
+        "output.weight"
+    } else {
+        "token_embd.weight"
+    };
+
+    account(lm_head_source, &embedding_shape)?;
+
+    let gate_up_shape = [spec.intermediate_size, spec.hidden_size];
+    let down_shape = [spec.hidden_size, spec.intermediate_size];
+
+    for layer_index in 0..spec.layer_count {
+        account(
+            &format!("blk.{layer_index}.attn_q.weight"),
+            &attention_projection_shape(spec, "q_proj")?,
+        )?;
+        account(
+            &format!("blk.{layer_index}.attn_k.weight"),
+            &attention_projection_shape(spec, "k_proj")?,
+        )?;
+        account(
+            &format!("blk.{layer_index}.attn_v.weight"),
+            &attention_projection_shape(spec, "v_proj")?,
+        )?;
+        account(
+            &format!("blk.{layer_index}.attn_output.weight"),
+            &attention_projection_shape(spec, "o_proj")?,
+        )?;
+        account(
+            &format!("blk.{layer_index}.ffn_gate.weight"),
+            &gate_up_shape,
+        )?;
+        account(&format!("blk.{layer_index}.ffn_up.weight"), &gate_up_shape)?;
+        account(&format!("blk.{layer_index}.ffn_down.weight"), &down_shape)?;
+    }
+
+    Ok((packed_bytes, contains_q8_0))
+}
+
 fn gguf_disk_weight(
     path: &Path,
     index: &GgufFileIndex,
@@ -644,8 +763,31 @@ fn gguf_disk_weight(
     runtime_name: &str,
     source_name: &str,
     expected_shape: &[usize],
+    packed_matrices: bool,
 ) -> io::Result<Weight> {
     let info = checked_gguf_tensor(index, source_name, expected_shape)?;
+
+    if packed_matrices {
+        match info.ggml_type {
+            GGML_TYPE_F16 => {
+                let matrix = read_f16_matrix(path, &info)?;
+
+                io_trace::record_read(runtime_name, info.storage_byte_len()?);
+
+                return Ok(Weight::resident_f16(matrix));
+            }
+
+            GGML_TYPE_Q8_0 => {
+                let matrix = read_q8_0_matrix(path, &info)?;
+
+                io_trace::record_read(runtime_name, info.storage_byte_len()?);
+
+                return Ok(Weight::resident_q8_0(matrix));
+            }
+
+            _ => {}
+        }
+    }
 
     Weight::cached_gguf_disk(
         path.to_path_buf(),

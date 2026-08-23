@@ -8,6 +8,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+rayon = "1.12"
 
 [profile.dev]
 opt-level = 1

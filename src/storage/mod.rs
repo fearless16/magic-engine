@@ -6,3 +6,4 @@ pub mod q8;
 pub mod ram_cache;
 pub mod reuse;
 pub mod weight;
+pub mod weight_exec;
