@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::loader::gguf::{GgufTensorInfo, read_tensor as read_gguf_tensor};
 use crate::loader::model_file::{TensorIndexEntry, read_indexed_tensor};
+use crate::ops::f16_matvec::F16Matrix;
+use crate::ops::q8_0_matvec::Q8_0Matrix;
 use crate::storage::io_trace;
 use crate::storage::ram_cache::RamCache;
 use crate::tensor::Tensor;
@@ -10,6 +12,16 @@ use crate::tensor::Tensor;
 #[derive(Debug, Clone)]
 pub enum Weight {
     Resident(Tensor),
+
+    ResidentF16 {
+        matrix: F16Matrix,
+        shape: Vec<usize>,
+    },
+
+    ResidentQ8_0 {
+        matrix: Q8_0Matrix,
+        shape: Vec<usize>,
+    },
 
     Disk {
         path: PathBuf,
@@ -41,6 +53,18 @@ pub enum Weight {
 impl Weight {
     pub fn resident(tensor: Tensor) -> Self {
         Self::Resident(tensor)
+    }
+
+    pub fn resident_f16(matrix: F16Matrix) -> Self {
+        let shape = vec![matrix.rows(), matrix.columns()];
+
+        Self::ResidentF16 { matrix, shape }
+    }
+
+    pub fn resident_q8_0(matrix: Q8_0Matrix) -> Self {
+        let shape = vec![matrix.rows(), matrix.columns()];
+
+        Self::ResidentQ8_0 { matrix, shape }
     }
 
     pub fn disk(path: impl Into<PathBuf>, entry: TensorIndexEntry) -> Self {
@@ -94,6 +118,8 @@ impl Weight {
         match self {
             Self::Resident(tensor) => &tensor.shape,
 
+            Self::ResidentF16 { shape, .. } | Self::ResidentQ8_0 { shape, .. } => shape,
+
             Self::Disk { entry, .. } | Self::CachedDisk { entry, .. } => &entry.shape,
 
             Self::GgufDisk { shape, .. } | Self::CachedGgufDisk { shape, .. } => shape,
@@ -101,7 +127,10 @@ impl Weight {
     }
 
     pub fn is_resident(&self) -> bool {
-        matches!(self, Self::Resident(_))
+        matches!(
+            self,
+            Self::Resident(_) | Self::ResidentF16 { .. } | Self::ResidentQ8_0 { .. }
+        )
     }
 
     pub fn is_disk_backed(&self) -> bool {
@@ -131,6 +160,11 @@ impl Weight {
     pub fn with_tensor<R>(&self, operation: impl FnOnce(&Tensor) -> R) -> io::Result<R> {
         match self {
             Self::Resident(tensor) => Ok(operation(tensor)),
+
+            Self::ResidentF16 { .. } | Self::ResidentQ8_0 { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "packed matrix weight requires WeightMatvec execution",
+            )),
 
             Self::Disk { path, entry } => {
                 let tensor = load_disk_tensor(path, entry)?;
@@ -406,6 +440,42 @@ mod tests {
         assert!(weight.is_disk_backed());
         assert!(!weight.is_resident());
         assert!(!weight.is_cached());
+    }
+
+    #[test]
+    fn packed_f16_weight_is_resident_and_keeps_matrix_shape() {
+        let matrix = F16Matrix::new(2, 2, vec![0x3c00, 0x4000, 0x4200, 0x4400]);
+        let weight = Weight::resident_f16(matrix);
+
+        assert_eq!(weight.shape(), &[2, 2]);
+        assert!(weight.is_resident());
+        assert!(!weight.is_disk_backed());
+        assert!(!weight.is_cached());
+    }
+
+    #[test]
+    fn packed_q8_0_weight_is_resident_and_keeps_matrix_shape() {
+        use crate::ops::q8_0_matvec::Q8_0Block;
+
+        let block = Q8_0Block::new(0x3c00, [1; 32]);
+        let weight = Weight::resident_q8_0(Q8_0Matrix::new(1, 32, vec![block]));
+
+        assert_eq!(weight.shape(), &[1, 32]);
+        assert!(weight.is_resident());
+        assert!(!weight.is_disk_backed());
+        assert!(!weight.is_cached());
+    }
+
+    #[test]
+    fn packed_weight_refuses_generic_tensor_materialization() {
+        let matrix = F16Matrix::new(1, 2, vec![0x3c00, 0x4000]);
+        let weight = Weight::resident_f16(matrix);
+
+        let error = weight
+            .with_tensor(|_| ())
+            .expect_err("packed weight must stay out of generic f32 materialization");
+
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

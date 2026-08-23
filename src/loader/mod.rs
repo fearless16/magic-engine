@@ -1,4 +1,6 @@
 pub mod gguf;
+pub mod gguf_f16;
+pub mod gguf_q8_0;
 pub mod model_file;
 pub mod model_index;
 use std::path::Path;

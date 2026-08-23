@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+mod cpu_execution;
+mod cpu_executor;
 mod inference;
 mod layers;
 mod loader;
@@ -12,7 +14,9 @@ mod trace;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use cpu_executor::CpuExecutor;
 use inference::generation::generate_greedy;
 use model::file_model::{
     DEFAULT_TOY_RAM_CACHE_BYTES, ToyPlacementPolicy, build_toy_placement_plan,
@@ -53,21 +57,32 @@ impl PlacementMode {
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     println!("magic-engine");
     println!("============");
     println!();
 
+    let executor = CpuExecutor::detect()?;
+
+    println!("cpu execution");
+    println!("=============");
+    println!("logical threads : {}", executor.logical_threads());
+    println!("reserved threads: {}", executor.reserved_threads());
+    println!("engine workers  : {}", executor.worker_threads());
+    println!();
+
     let model_path = model_path();
 
-    if is_gguf(&model_path) {
-        return run_gguf_model(&model_path);
-    }
-
-    run_native_model(&model_path)
+    executor.install(|| {
+        if is_gguf(&model_path) {
+            run_gguf_model(&model_path)
+        } else {
+            run_native_model(&model_path)
+        }
+    })
 }
 
-fn run_gguf_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
+fn run_gguf_model(model_path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     if !model_path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -137,6 +152,17 @@ fn run_gguf_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
     println!("placement disk bytes: {placement_disk_bytes}");
     println!();
 
+    if cpu_bench_mode()? {
+        println!("cpu benchmark warm-up");
+        println!("=====================");
+        println!("running one untimed forward step");
+        println!("warm-up I/O is excluded from measured inference counters");
+        println!();
+
+        let mut warmup_cache = model.new_cache();
+        let _ = model.forward_step(start_token, &mut warmup_cache);
+    }
+
     trace::init();
     trace::byte_trace::init();
     storage::io_trace::init();
@@ -149,7 +175,9 @@ fn run_gguf_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
     println!("max new tokens: {max_new_tokens}");
     println!();
 
+    let inference_started = Instant::now();
     let tokens = generate_greedy(&model, start_token, max_new_tokens, &mut cache);
+    let inference_elapsed = inference_started.elapsed();
 
     let inference_disk_reads = storage::io_trace::read_count();
     let inference_disk_bytes = storage::io_trace::total_bytes();
@@ -169,6 +197,7 @@ fn run_gguf_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
 
     println!("GGUF execution: {}", execution.as_str());
     println!("generated tokens: {tokens:?}");
+    print_inference_timing(tokens.len().saturating_sub(1), inference_elapsed);
 
     if let Some(next_token) = tokens.get(1) {
         println!("first predicted token: {next_token}");
@@ -250,7 +279,7 @@ fn run_gguf_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_native_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
+fn run_native_model(model_path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     if !model_path.exists() {
         write_toy_model(model_path)?;
 
@@ -433,9 +462,20 @@ fn run_native_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
 
     println!();
 
+    if cpu_bench_mode()? {
+        println!("cpu benchmark warm-up");
+        println!("=====================");
+        println!("running one untimed forward step");
+        println!("warm-up I/O is excluded from measured inference counters");
+        println!();
+
+        let mut warmup_cache = model.new_cache();
+        let _ = model.forward_step(start_token, &mut warmup_cache);
+    }
+
     /*
-    Placement/model-construction traffic must not
-    leak into inference-only counters.
+    Placement/model-construction traffic and benchmark warm-up traffic
+    must not leak into inference-only counters.
     */
     trace::init();
     trace::byte_trace::init();
@@ -450,7 +490,9 @@ fn run_native_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
 
     println!();
 
+    let inference_started = Instant::now();
     let tokens = generate_greedy(&model, start_token, max_new_tokens, &mut cache);
+    let inference_elapsed = inference_started.elapsed();
 
     let inference_disk_reads = storage::io_trace::read_count();
 
@@ -463,6 +505,7 @@ fn run_native_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
     println!();
 
     println!("generated tokens: {tokens:?}");
+    print_inference_timing(tokens.len().saturating_sub(1), inference_elapsed);
 
     println!("layer 0 cache entries: {}", cache.layer_len(0));
 
@@ -512,6 +555,41 @@ fn run_native_model(model_path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn cpu_bench_mode() -> Result<bool, Box<dyn Error + Send + Sync>> {
+    match std::env::var("MAGIC_CPU_BENCH") {
+        Ok(value) => match value.as_str() {
+            "0" => Ok(false),
+            "1" => Ok(true),
+
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid MAGIC_CPU_BENCH: {value}; expected 0 or 1"),
+            )
+            .into()),
+        },
+
+        Err(std::env::VarError::NotPresent) => Ok(false),
+
+        Err(error) => Err(Box::new(error)),
+    }
+}
+
+fn print_inference_timing(generated_tokens: usize, elapsed: Duration) {
+    let seconds = elapsed.as_secs_f64();
+    let milliseconds = seconds * 1_000.0;
+
+    println!("inference elapsed ms: {milliseconds:.3}");
+
+    if generated_tokens == 0 || seconds == 0.0 {
+        println!("tokens/sec: n/a");
+        return;
+    }
+
+    let tokens_per_second = generated_tokens as f64 / seconds;
+
+    println!("tokens/sec: {tokens_per_second:.3}");
+}
+
 fn model_path() -> PathBuf {
     /*
     CLI argument wins.
@@ -541,7 +619,7 @@ fn is_gguf(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
 }
 
-fn gguf_execution_mode() -> Result<GgufExecutionMode, Box<dyn Error>> {
+fn gguf_execution_mode() -> Result<GgufExecutionMode, Box<dyn Error + Send + Sync>> {
     match std::env::var("MAGIC_GGUF_EXECUTION") {
         Ok(value) => match value.as_str() {
             "native" => Ok(GgufExecutionMode::NativeCache),
@@ -560,7 +638,7 @@ fn gguf_execution_mode() -> Result<GgufExecutionMode, Box<dyn Error>> {
     }
 }
 
-fn real_model_new_tokens() -> Result<usize, Box<dyn Error>> {
+fn real_model_new_tokens() -> Result<usize, Box<dyn Error + Send + Sync>> {
     match std::env::var("MAGIC_MAX_NEW_TOKENS") {
         Ok(value) => {
             let value = value.parse::<usize>()?;
@@ -582,7 +660,7 @@ fn real_model_new_tokens() -> Result<usize, Box<dyn Error>> {
     }
 }
 
-fn ram_cache_budget() -> Result<usize, Box<dyn Error>> {
+fn ram_cache_budget() -> Result<usize, Box<dyn Error + Send + Sync>> {
     match std::env::var("MAGIC_RAM_CACHE_BYTES") {
         Ok(value) => Ok(value.parse::<usize>()?),
 
@@ -592,7 +670,7 @@ fn ram_cache_budget() -> Result<usize, Box<dyn Error>> {
     }
 }
 
-fn placement_mode() -> Result<PlacementMode, Box<dyn Error>> {
+fn placement_mode() -> Result<PlacementMode, Box<dyn Error + Send + Sync>> {
     match std::env::var("MAGIC_PLACEMENT") {
         Ok(value) => match value.as_str() {
             "lru" => Ok(PlacementMode::Lru),
