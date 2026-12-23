@@ -1,0 +1,59 @@
+#version 460
+// MODE 0: the 8 best experts of a row and their shares.  One workgroup per row.
+// MODE 1: which experts the pass needs at all.  One workgroup.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "experts.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(push_constant, scalar) uniform P { F32 y; RwPlan plan; uint n; uint stride; uint rows; uint g1; uint g2; uint batches; uint batches2; } p;
+const uint K = 8;
+shared uint at[256];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    if (MODE == 0) {
+        const uint t = gl_WorkGroupID.x;
+        float v[4];
+        [[unroll]] for (uint i = 0; i < 4; i++) v[i] = lane + i * 64 < p.n ? p.y.v[t * p.stride + lane + i * 64] : -3.4e38;
+        float top[K];
+        precise float sum = 0.0;
+        [[unroll]] for (uint k = 0; k < K; k++) {
+            const float m = subgroupMax(max(max(v[0], v[1]), max(v[2], v[3])));
+            uint mine = 0xffffffffu;
+            [[unroll]] for (int i = 3; i >= 0; i--) if (v[i] == m) mine = lane + i * 64;
+            const uint id = subgroupMin(mine);
+            if (id % 64 == lane) v[id / 64] = -3.4e38;
+            if (lane == 0) p.plan.id[t * K + k] = id;
+            top[k] = m;
+        }
+        const float most = top[0];
+        [[unroll]] for (uint k = 0; k < K; k++) { top[k] = exp(top[k] - most); sum += top[k]; }
+        if (lane < K) p.plan.share[t * K + lane] = top[lane] / sum;
+        if (lane == 0) p.plan.common_[t] = 1.0 / (1.0 + exp(-p.y.v[t * p.stride + p.n]));
+        return;
+    }
+    [[unroll]] for (uint i = lane; i < 256; i += 64) at[i] = 0;
+    barrier();
+    for (uint i = lane; i < p.rows * K; i += 64) at[p.plan.id[i]] = 1;
+    barrier();
+    // number the experts that are needed, in order
+    uint n = 0;
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        const uint need = at[i * 64 + lane], mine = n + subgroupExclusiveAdd(need);
+        n += subgroupAdd(need);
+        if (need == 1) p.plan.experts[mine] = i * 64 + lane;
+        at[i * 64 + lane] = mine;
+    }
+    if (lane == 0) {
+        p.plan.args[0] = p.batches; p.plan.args[1] = p.g1; p.plan.args[2] = n;
+        p.plan.args[4] = p.batches2; p.plan.args[5] = p.g2; p.plan.args[6] = n;
+    }
+    for (uint i = lane; i < n * 64; i += 64) p.plan.rank[i] = 255;
+    memoryBarrierBuffer();
+    barrier();
+    for (uint i = lane; i < p.rows * K; i += 64) {
+        const uint z = at[p.plan.id[i]];
+        p.plan.rank[z * 64 + i / K] = i % K;
+        p.plan.place[i] = z;
+    }
+}

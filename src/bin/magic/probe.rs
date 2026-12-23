@@ -1,0 +1,175 @@
+//! `magic probe`: the physical limits every design decision is checked against.
+
+use std::io;
+use std::time::Instant;
+
+use rayon::prelude::*;
+
+use crate::mem;
+use crate::vk::{Buf, Cmd, Gpu, Pipe, Place};
+use crate::weights::{Kind, wide_bytes};
+
+const NB: u32 = 128; // 4096 columns
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Push {
+    p: [u64; 7],
+    nb: u32,
+    rows: u32,
+    stride: u32,
+    groups: u32,
+}
+
+/// Median time in ms of a full read of `w` against `t` activation rows.
+#[allow(clippy::too_many_arguments)]
+fn pass(g: &Gpu, c: &Cmd, pipe: Pipe, nt: u32, t: u32, w: &Buf, aux: &Buf, groups: u32) -> io::Result<f64> {
+    let a = aux.addr;
+    // scales, activations and outputs live in one small buffer
+    let push = Push { p: [w.addr, w.addr, a, a + (4 << 20), a + (8 << 20), a, a], nb: NB, rows: groups * 64, stride: 0, groups };
+    let mut v = Vec::new();
+    for _ in 0..5 {
+        g.begin(c)?;
+        g.reset_stamps(c);
+        g.stamp(c, 0);
+        g.dispatch(c, pipe, &push, [t.div_ceil(nt), groups, 1]);
+        g.barrier(c);
+        g.stamp(c, 1);
+        g.end(c)?;
+        g.run(c)?;
+        let s = g.stamps(2)?;
+        v.push((s[1] - s[0]) / 1e6);
+    }
+    v.sort_by(f64::total_cmp);
+    Ok(v[v.len() / 2])
+}
+
+fn cpu_read(data: &[u64], reps: usize) -> f64 {
+    let t = Instant::now();
+    for _ in 0..reps {
+        let s: u64 = data.par_chunks(1 << 17).map(|c| c.iter().fold(0u64, |a, b| a ^ b)).reduce(|| 0, |a, b| a ^ b);
+        std::hint::black_box(s);
+    }
+    (data.len() * 8 * reps) as f64 / t.elapsed().as_secs_f64() / 1e9
+}
+
+pub fn run() -> io::Result<()> {
+    let g = Gpu::open()?;
+    let (free, total) = g.vram_free();
+    println!("GPU: {} ({:.1} of {:.1} GB free)", g.name, free as f64 / 1e9, total as f64 / 1e9);
+    println!("matrix shapes: {:?}", g.matrix_shapes);
+    let c = g.cmd()?;
+    let spv = include_bytes!("shaders/matmul.spv");
+    let aux = g.buffer(64 << 20, Place::Vram)?;
+
+    // round trip of an empty submission
+    let mut rt = Vec::new();
+    for _ in 0..200 {
+        g.begin(&c)?;
+        g.end(&c)?;
+        let t = Instant::now();
+        g.run(&c)?;
+        rt.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+    rt.sort_by(f64::total_cmp);
+    println!("round trip CPU -> GPU -> CPU: {:.0} us median", rt[100]);
+
+    let group_bytes = NB as u64 * 2048;
+    let groups = (1_800_000_000 / group_bytes) as u32;
+    let bytes = groups as f64 * (group_bytes + NB as u64 * 128) as f64;
+    let weights = g.buffer(groups as u64 * group_bytes, Place::Vram)?;
+    let macs = groups as f64 * 64.0 * NB as f64 * 32.0;
+    println!("\nint8 weights in GPU memory, one pass over {:.2} GB:", bytes / 1e9);
+    let mut one = 0.0;
+    for (t, nt) in [(1u32, 1u32), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)] {
+        let p = g.pipeline(spv, 64, &[nt, 3])?;
+        let ms = pass(&g, &c, p, nt, t, &weights, &aux, groups)?;
+        if t == 1 {
+            one = ms;
+        }
+        println!("  {t:>2} rows: {ms:>6.2} ms  {:>5.0} GB/s  {:>5.1} T mult/s  {:.2}x the 1-row time", bytes / ms / 1e6, macs * t as f64 / ms / 1e9, ms / one);
+    }
+    let p1 = g.pipeline(spv, 64, &[1, 3])?;
+
+    let rgroups = groups / 2;
+    let rbytes = rgroups as f64 * (group_bytes + NB as u64 * 128) as f64;
+    let host = g.buffer(rgroups as u64 * group_bytes, Place::Ram)?;
+    let pcie = rbytes / pass(&g, &c, p1, 1, 1, &host, &aux, rgroups)? / 1e6;
+    println!("\nGPU reading weights straight from system RAM: {pcie:.1} GB/s");
+
+    let data = vec![1u64; 1 << 28]; // 2 GB
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(mem::threads()).build().map_err(io::Error::other)?;
+    let alone = pool.install(|| cpu_read(&data, 4));
+    println!("CPU reading RAM alone ({} threads): {alone:.1} GB/s", mem::threads());
+    for (name, w, n) in [("GPU memory", &weights, groups), ("system RAM", &host, rgroups)] {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (cpu, gpu) = std::thread::scope(|s| -> io::Result<(f64, f64)> {
+            let h = s.spawn(|| {
+                let r = pool.install(|| cpu_read(&data, 12));
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                r
+            });
+            let mut v = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                v.push(pass(&g, &c, p1, 1, 1, w, &aux, n)?);
+            }
+            v.sort_by(f64::total_cmp);
+            let b = n as f64 * (group_bytes + NB as u64 * 128) as f64;
+            Ok((h.join().expect("cpu reader"), b / v[v.len() / 2] / 1e6))
+        })?;
+        println!("both at once, GPU on {name}: CPU {cpu:.1} GB/s + GPU {gpu:.1} GB/s");
+    }
+    let (rf, rt) = mem::ram();
+    println!("\nsystem RAM: {:.1} of {:.1} GB free", rf as f64 / 1e9, rt as f64 / 1e9);
+    Ok(())
+}
+
+/// `magic probe <file.spv> [type] [sets,stretches ...]`: times a matmul_f16 shader on
+/// the matrix sizes of a 30B layer, without loading a model or building again.
+pub fn kernel(spv: &str, kind: Kind, splits: &[(u32, u32)]) -> io::Result<()> {
+    let g = Gpu::open()?;
+    let code = std::fs::read(spv)?;
+    let c = g.cmd()?;
+    const COPIES: usize = 4;
+    // columns, groups; the second half is a model with many small matrices
+    let shapes = [("heads", 6656u32, 136u32), ("attn out", 4096, 104), ("ffn in", 6656, 624), ("ffn out", 19968, 104), ("mix down", 8192, 5), ("mix up", 256, 128), ("memory in", 2048, 192), ("memory out", 4096, 32), ("expert in", 2048, 128), ("expert out", 512, 256), ("head", 2048, 3880)];
+    let x = g.buffer(64 * 19968 * 2, Place::Vram)?;
+    let y = g.buffer(64 * 3880 * 64 * 4, Place::Vram)?;
+    for (name, cols, groups) in shapes {
+        let stride = groups * 64;
+        let bytes = wide_bytes(kind, groups as usize * 64, cols as usize) as u64;
+        let mats = (0..COPIES).map(|_| g.buffer(bytes, Place::Vram)).collect::<io::Result<Vec<_>>>()?;
+        println!("{name}: {:.1} us at 630 GB/s", bytes as f64 / 630e3);
+        for &(sets, stretches) in splits {
+            print!("  {sets} sets {stretches} stretches ");
+            for (t, nt) in [(16u32, 16u32), (32, 16), (32, 32), (48, 48), (64, 16), (64, 32), (64, 64)] {
+                if stretches * 64 * nt * 4 > 32768 || 128 / sets * stretches > 1024 {
+                    print!("{:>14}", "-");
+                    continue;
+                }
+                let p = g.pipeline(&code, 32, &[nt, 0, sets, 32 * (4 / sets) * stretches, kind.code()])?;
+                let mut v = Vec::new();
+                for _ in 0..7 {
+                    g.begin(&c)?;
+                    g.reset_stamps(&c);
+                    g.stamp(&c, 0);
+                    for m in &mats {
+                        let push = Push { p: [m.addr, m.addr, x.addr, x.addr, y.addr, y.addr, y.addr], nb: cols / 32, rows: groups * 64, stride, groups };
+                        g.dispatch(&c, p, &push, [t.div_ceil(nt), groups, 1]);
+                        g.barrier(&c);
+                    }
+                    g.stamp(&c, 1);
+                    g.end(&c)?;
+                    g.run(&c)?;
+                    let s = g.stamps(2)?;
+                    v.push((s[1] - s[0]) / 1e6 * 1e3 / COPIES as f64);
+                }
+                v.sort_by(f64::total_cmp);
+                print!("  {t}/{nt}:{:>6.1}", v[3]);
+            }
+            println!();
+        }
+        mats.into_iter().for_each(|m| g.free(m));
+    }
+    Ok(())
+}

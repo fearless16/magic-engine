@@ -1,0 +1,69 @@
+#version 460
+// Gated delta net.  The state of a head is a 128 x 128 matrix whose rows never
+// touch each other, so a subgroup keeps R of them in registers and walks
+// through all rows of the pass: exactly the arithmetic of one token at a time,
+// for any tree of guesses, with the state read once.
+// One workgroup per (value head, R state rows).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "past.glsl"
+const uint R = 8;
+layout(push_constant, scalar) uniform P {
+    RwF32 state;  // [head][128][128]
+    F32 q;        // [row][queries]
+    F32 kv;       // [slot][keys, values, forget, beta]
+    RwF32 o;      // [row][values]
+    Past ps;
+    uint nk; uint nv; uint rows;
+} p;
+
+vec2 s[R];
+uint head, first;
+
+void take(uint slot) {
+    const uint at = slot * ((p.nk + p.nv) * 128 + 2 * p.nv);
+    const uint k0 = at + head % p.nk * 128 + gl_SubgroupInvocationID * 2, v0 = at + (p.nk + head) * 128 + first;
+    const uint gates = at + (p.nk + p.nv) * 128 + head;
+    const vec2 k = vec2(p.kv.v[k0], p.kv.v[k0 + 1]);
+    const float keep = p.kv.v[gates], beta = p.kv.v[gates + p.nv];
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        // precise: folding a row in later has to give the bits it gave as a guess
+        precise const vec2 old = s[r] * keep;
+        precise const float mine = old.x * k.x + old.y * k.y;
+        precise const float seen = subgroupAdd(mine);
+        precise const float d = (p.kv.v[v0 + r] - seen) * beta;
+        precise const vec2 new = old + d * k;
+        s[r] = new;
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    head = gl_WorkGroupID.x;
+    first = gl_WorkGroupID.y * R;
+    const uint at = (head * 128 + first) * 128 + lane * 2;
+    [[unroll]] for (uint r = 0; r < R; r++) s[r] = vec2(p.state.v[at + r * 128], p.state.v[at + r * 128 + 1]);
+    for (uint i = 0; i < p.ps.kept; i++) take(p.ps.keep[i]);
+    if (p.ps.kept > 0)
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            p.state.v[at + r * 128] = s[r].x;
+            p.state.v[at + r * 128 + 1] = s[r].y;
+        }
+    const vec2 text[R] = s;
+    for (uint t = 0; t < p.rows; t++) {
+        const uint parent = p.ps.parent[t];
+        if (t > 0 && parent != t - 1) {
+            // another branch: start again from the text
+            s = text;
+            for (uint i = 0; i < p.ps.depth[t]; i++) take(p.ps.own[p.ps.path[t * 64 + i]]);
+        }
+        take(p.ps.own[t]);
+        const uint q0 = (t * p.nk + head % p.nk) * 128 + lane * 2;
+        const vec2 q = vec2(p.q.v[q0], p.q.v[q0 + 1]);
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            precise const float mine = s[r].x * q.x + s[r].y * q.y;
+            precise const float a = subgroupAdd(mine);
+            if (lane == 0) p.o.v[(t * p.nv + head) * 128 + first + r] = a / sqrt(128.0);
+        }
+    }
+}

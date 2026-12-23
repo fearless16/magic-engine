@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 rayon = "1.12"
+unicode_categories = "0.1"
 
 [profile.dev]
 opt-level = 1

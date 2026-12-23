@@ -1,0 +1,58 @@
+#version 460
+// Adds what the model knows about the last 2 and 3 tokens to the 4 streams.
+// MODE 0: how much each stream wants of it, and the normed value.
+// MODE 1: a filter over every third token back, and the sum.
+// One workgroup per (row, stream).
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+#include "past.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(push_constant, scalar) uniform P {
+    RwF32 x;      // [row][stream][n]
+    F32 key;      // like x
+    F32 value;    // [row][n]
+    F32 w;        // [stream][n] for key, query and filter norm, then 4 numbers per channel
+    RwF32 slots;  // [slot][stream][n]: normed values
+    RwF32 gate;   // [row][stream]
+    Past ps;
+    uint n; float eps;
+} p;
+shared vec4 sums[WAVES_N];
+const uint S = 4;
+
+void main() {
+    const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y, me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
+    const uint at = (t * S + s) * p.n, own = (p.ps.own[t] * S + s) * p.n;
+    if (MODE == 1) {
+        const float g = p.gate.v[t * S + s];
+        for (uint i = me; i < p.n; i += LANES_ALL) {
+            const uint c = (3 * S * p.n) + (s * p.n + i) * 4;
+            precise float a = p.slots.v[own + i] * p.w.v[c + 3];
+            [[unroll]] for (uint j = 1; j < 4; j++) {
+                uint b = p.ps.back[t * 9 + j * 3 - 1];
+                if (b == NONE) continue;
+                if (b >= ROW) b = p.ps.own[b - ROW];
+                a = fma(p.slots.v[(b * S + s) * p.n + i], p.w.v[c + 3 - j], a);
+            }
+            p.x.v[at + i] += p.value.v[t * p.n + i] * g + a / (1.0 + exp(-a));
+        }
+        return;
+    }
+    precise vec4 a = vec4(0.0);
+    for (uint i = me; i < p.n; i += LANES_ALL) {
+        const float k = p.key.v[at + i], q = p.x.v[at + i], v = p.value.v[t * p.n + i];
+        a += vec4(k * k, q * q, v * v, k * p.w.v[s * p.n + i] * q * p.w.v[(S + s) * p.n + i]);
+    }
+    a = subgroupAdd(a);
+    if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = a;
+    barrier();
+    a = vec4(0.0);
+    [[unroll]] for (uint i = 0; i < WAVES_N; i++) a += sums[i];
+    const float n = float(p.n);
+    precise const float d = a.w * inversesqrt(a.x / n + p.eps) * inversesqrt(a.y / n + p.eps) / sqrt(n);
+    const float g = 1.0 / (1.0 + exp(-sign(d) * sqrt(max(abs(d), 1e-6))));
+    if (me == 0) p.gate.v[t * S + s] = g;
+    precise const float inv = g * inversesqrt(a.z / n * g * g + p.eps);
+    for (uint i = me; i < p.n; i += LANES_ALL) p.slots.v[own + i] = p.value.v[t * p.n + i] * inv * p.w.v[(2 * S + s) * p.n + i];
+}

@@ -1,0 +1,86 @@
+#version 460
+// Turns one activation row into int8 with a scale per 32 values, plus the
+// scaled sum of the 32 (weight types with an offset need it).
+// MODE 0: x.  1: rmsnorm(x) * gain.  2: silu(x[i]) * x[n + i].
+// 3: x * sigmoid(gate).  4: x += rmsnorm(y) * post, then as 1.
+// With HALF the values go out as f16 instead, 16 rows by 16 columns at a time,
+// which is what matmul_f16 reads.
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint HALF = 0;
+layout(push_constant, scalar) uniform P {
+    RwF32 x; F32 gain; OutU32 xq; OutF32x2 xs; F32 y; F32 post;
+    uint n; uint stride; uint stride2; uint ostride; float eps;
+} p;
+shared float sums[WAVES_N];
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint nb = p.n / 32;
+    const uint base = t * p.stride;
+    const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
+    precise float inv = 1.0, inv_y = 1.0;
+    if (MODE == 4) {
+        precise float s = 0.0;
+        for (uint b = me; b < nb; b += LANES_ALL)
+            for (uint i = 0; i < 32; i++) { const float v = p.y.v[t * p.stride2 + b * 32 + i]; s = fma(v, v, s); }
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = s;
+        barrier();
+        s = 0.0;
+        [[unroll]] for (uint w = 0; w < WAVES_N; w++) s += sums[w];
+        inv_y = inversesqrt(s / float(p.n) + 1e-8);
+        for (uint b = me; b < nb; b += LANES_ALL)
+            for (uint i = 0; i < 32; i++) {
+                const uint c = b * 32 + i;
+                p.x.v[base + c] += p.y.v[t * p.stride2 + c] * inv_y * p.post.v[c];
+            }
+        barrier();
+    }
+    if (MODE == 1 || MODE == 4) {
+        precise float s = 0.0;
+        for (uint b = me; b < nb; b += LANES_ALL)
+            for (uint i = 0; i < 32; i++) { const float v = p.x.v[base + b * 32 + i]; s = fma(v, v, s); }
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = s;
+        barrier();
+        s = 0.0;
+        [[unroll]] for (uint w = 0; w < WAVES_N; w++) s += sums[w];
+        inv = inversesqrt(s / float(p.n) + p.eps);
+    }
+    for (uint b = me; b < nb; b += LANES_ALL) {
+        precise float v[32];
+        float mx = 0.0;
+        for (uint i = 0; i < 32; i++) {
+            const uint c = b * 32 + i;
+            float a = p.x.v[base + c];
+            if (MODE == 1 || MODE == 4) a = a * inv * p.gain.v[c];
+            if (MODE == 2) a = a / (1.0 + exp(-a)) * p.x.v[base + p.n + c];
+            if (MODE == 3) a = a / (1.0 + exp(-p.y.v[t * p.stride2 + c]));
+            v[i] = a;
+            mx = max(mx, abs(a));
+        }
+        if (HALF == 1) {
+            const uint o = (t / 16 * (p.n / 16) + b * 2) * 128 + (t & 15) * 8;
+            [[unroll]] for (uint i = 0; i < 16; i++)
+                p.xq.v[o + i / 8 * 128 + i % 8] = packFloat2x16(f16vec2(v[i * 2], v[i * 2 + 1]));
+            continue;
+        }
+        const float d = mx / 127.0;
+        const float id = d > 0.0 ? 1.0 / d : 0.0;
+        const uint o = t * p.ostride + b;
+        int sum = 0;
+        for (uint k = 0; k < 8; k++) {
+            uint w = 0;
+            for (uint i = 0; i < 4; i++) {
+                const int q = clamp(int(roundEven(v[k * 4 + i] * id)), -127, 127);
+                sum += q;
+                w |= (uint(q) & 255u) << (8 * i);
+            }
+            p.xq.v[o * 8 + k] = w;
+        }
+        p.xs.v[o] = vec2(d, d * float(sum));
+    }
+}

@@ -1,0 +1,54 @@
+#version 460
+// One workgroup per (row, head): normalize and rotate queries and keys, then
+// store keys and values in this row's KV slot.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(push_constant, scalar) uniform P {
+    F32 y; F32 qnorm; F32 knorm; F32 rope; RwF32 q; OutF16x2 k; OutF16x2 v; Pass ps;
+    uint nh; uint nkv; uint hd; float eps; uint width;
+    uint turn; // 0: rotation pairs element i with i + hd/2, 1: neighbours, 2: no
+               // rotation, 3: as 0 among the first 64 elements, none after them
+} p;
+
+void main() {
+    const uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
+    const uint src = t * p.width + h * p.hd;
+    const uint half_ = p.hd / 2;
+    const uint slot = p.ps.slot[t];
+    if (h >= p.nh + p.nkv) { // values
+        const uint dst = (slot * p.nkv + (h - p.nh - p.nkv)) * half_;
+        for (uint i = gl_SubgroupInvocationID; i < half_; i += 64)
+            p.v.v[dst + i] = f16vec2(p.y.v[src + 2 * i], p.y.v[src + 2 * i + 1]);
+        return;
+    }
+    const bool isq = h < p.nh;
+    precise float s = 0.0;
+    for (uint i = gl_SubgroupInvocationID; i < p.hd; i += 64) { const float a = p.y.v[src + i]; s = fma(a, a, s); }
+    precise const float inv = inversesqrt(subgroupAdd(s) / float(p.hd) + p.eps);
+    // keys are stored two per word
+    for (uint w = gl_SubgroupInvocationID; w < half_; w += 64) {
+        precise vec2 o;
+        [[unroll]] for (uint e = 0; e < 2; e++) {
+            const uint i = 2 * w + e;
+            const bool near = p.turn == 1 || p.turn == 2;
+            const uint pair = p.turn == 3 ? 32 : half_;
+            if (p.turn == 3 && i >= 64) {
+                o[e] = p.y.v[src + i] * inv * (isq ? p.qnorm.v[i] : p.knorm.v[i]);
+                continue;
+            }
+            const uint f = near ? w : i % pair; // which rotation speed
+            const uint lo = near ? 2 * w : f, hi = near ? lo + 1 : f + pair;
+            const float a = p.y.v[src + lo] * inv * (isq ? p.qnorm.v[lo] : p.knorm.v[lo]);
+            const float b = p.y.v[src + hi] * inv * (isq ? p.qnorm.v[hi] : p.knorm.v[hi]);
+            const uint ra = (p.ps.pos[t] * half_ + f) * 2;
+            const float c = p.turn == 2 ? 1.0 : p.rope.v[ra], sn = p.turn == 2 ? 0.0 : p.rope.v[ra + 1];
+            o[e] = i == lo ? a * c - b * sn : a * sn + b * c;
+        }
+        if (isq) {
+            const uint dst = (t * p.nh + h) * p.hd + 2 * w;
+            p.q.v[dst] = o.x; p.q.v[dst + 1] = o.y;
+        } else {
+            p.k.v[(slot * p.nkv + (h - p.nh)) * half_ + w] = f16vec2(o);
+        }
+    }
+}

@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#define WAVES
+#include "common.glsl"
+// Which lane holds which element of a matrix?  The Vulkan spec leaves it to
+// the driver, so the engine asks once and compares with what matmul_f16 needs.
+layout(push_constant, scalar) uniform P { F16 idx; OutU32 o; } p;
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopMatLoad(a, p.idx.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    const uint n = a.length();
+    [[unroll]] for (uint e = 0; e < 8; e++) p.o.v[gl_SubgroupInvocationID * 8 + e] = e < n ? uint(a[e]) : 9999u;
+}

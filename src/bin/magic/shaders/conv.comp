@@ -1,0 +1,58 @@
+#version 460
+// First half of a delta-net layer: a filter over the last 4 tokens per
+// channel, silu, and unit length for queries and keys.
+// One workgroup per (row, 128 channels): queries, keys, then values.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "past.glsl"
+layout(push_constant, scalar) uniform P {
+    F32 y;        // [row][ystride]: queries, keys, values before the filter
+    RwF32 raw;    // the same per slot
+    F32 w;        // filter: 4 numbers per channel, then per value head the
+                  // forget bias and rate
+    F32 ba;       // [row][bstride]: beta and alpha per value head
+    RwF32 q;      // [row][queries]
+    RwF32 kv;     // [slot][keys, values, forget, beta]
+    Past ps;
+    uint nk; uint nv; uint ystride; uint bstride; float eps;
+} p;
+
+void main() {
+    const uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    const uint heads = 2 * p.nk + p.nv, channels = heads * 128, own = p.ps.own[t];
+    const uint kvs = (p.nk + p.nv) * 128 + 2 * p.nv;
+    precise vec2 a;
+    [[unroll]] for (uint e = 0; e < 2; e++) {
+        const uint c = h * 128 + lane * 2 + e;
+        const float now = p.y.v[t * p.ystride + c];
+        p.raw.v[own * channels + c] = now;
+        a[e] = now * p.w.v[c * 4 + 3];
+        [[unroll]] for (uint j = 1; j < 4; j++) {
+            const uint b = p.ps.back[t * 9 + j - 1];
+            if (b == NONE) continue;
+            const float v = b >= ROW ? p.y.v[(b - ROW) * p.ystride + c] : p.raw.v[b * channels + c];
+            a[e] = fma(v, p.w.v[c * 4 + 3 - j], a[e]);
+        }
+    }
+    a = a / (1.0 + exp(-a));
+    if (h < 2 * p.nk) {
+        precise const float sum = subgroupAdd(dot(a, a));
+        a *= inversesqrt(sum + p.eps);
+    }
+    const uint at = h * 128 + lane * 2;
+    if (h < p.nk) {
+        p.q.v[t * p.nk * 128 + at] = a.x;
+        p.q.v[t * p.nk * 128 + at + 1] = a.y;
+        return;
+    }
+    const uint to = own * kvs + at - p.nk * 128;
+    p.kv.v[to] = a.x;
+    p.kv.v[to + 1] = a.y;
+    if (h >= 2 * p.nk && lane == 0) {
+        const uint v = h - 2 * p.nk, gates = own * kvs + (p.nk + p.nv) * 128 + v;
+        const float x = p.ba.v[t * p.bstride + p.nv + v] + p.w.v[channels * 4 + v];
+        const float soft = x > 0.0 ? x + log(1.0 + exp(-x)) : log(1.0 + exp(x));
+        p.kv.v[gates] = exp(soft * p.w.v[channels * 4 + p.nv + v]);
+        p.kv.v[gates + p.nv] = 1.0 / (1.0 + exp(-p.ba.v[t * p.bstride + v]));
+    }
+}

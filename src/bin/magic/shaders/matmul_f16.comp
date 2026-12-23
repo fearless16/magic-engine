@@ -1,0 +1,211 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#define WAVES
+#include "common.glsl"
+// y[t][r] = W[r] . x[t] on the matrix cores: the weights are unpacked to f16
+// inside the registers, x is f16 as it is, sums are f32.  Subgroups have 32
+// lanes here.  A lane unpacks the 8 neighbouring weights it owns itself, which
+// only works if the driver spreads matrices the way owner.comp checks.
+//
+// One workgroup does 64 weight rows (4 sets of 16) times NT rows of x.  Its
+// subgroups share out the sets, SETS each, and then stretches of the columns.
+// The split is fixed per matrix, so a row's result does not depend on NT or
+// on which rows share the pass.
+layout(constant_id = 0) const uint NT = 16;  // 16, 32, 48 or 64
+// 0 write, 2 pick best row, 3 first and 4 second matrix of the chosen experts
+layout(constant_id = 1) const uint MODE = 0;
+layout(constant_id = 2) const uint SETS = 4; // 1, 2 or 4
+layout(constant_id = 4) const uint TYPE = 0; // see below
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict readonly buffer U32x4 { uvec4 v[]; };
+// Which experts this pass needs: `experts` in order, and for every expert and
+// row of x the rank the row gave it, or 255.
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer Plan {
+    uint args[8]; uint experts[256]; uint rank[256 * 64];
+};
+layout(push_constant, scalar) uniform P {
+    U32x4 w; Plan plan; F16 x; U32 unused2; RwF32 y; Best best; Pass ps;
+    uint nb; uint rows; uint stride; uint groups;
+    uint batch; // rows of x per expert, a multiple of 16
+} p;
+
+const uint BATCHES = NT / 16;
+const uint PARTS = 4 / SETS;                       // subgroups that share the 64 rows
+const uint STRETCHES = LANES_ALL / 32 / PARTS;     // of the columns
+const bool SHARE = STRETCHES > 1 || MODE == 2 || MODE == 4;
+shared float part[SHARE ? STRETCHES * 64 * NT : 1];
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#include "noise.glsl"
+
+// Weight types.  A super-block is 16 rows by 256 columns, in 16-byte words:
+// first HEAD words of scales, then the low 4 bits of every weight, then the
+// bits above (`interleave_wide` in weights.rs).
+const uint Q4K = 0, Q5K = 1, Q6K = 2, IQ4XS = 3, Q8 = 4;
+const uint HEAD = TYPE == Q6K ? 18 : TYPE == IQ4XS ? 8 : 16;
+const uint UNIT = TYPE == Q4K ? 144 : TYPE == Q5K ? 176 : TYPE == Q6K ? 210 : TYPE == IQ4XS ? 136 : 272;
+
+// The scales of this lane's row in every set, as they are in the file.
+// Global on purpose: handed to scale_of as an argument, the driver makes a
+// kernel for 64 rows that takes 3 times as long (`magic probe` shows it).
+uvec4 h[SETS];
+uint d[SETS];
+
+// Scale and offset of the 16 weights in columns 16 * c16.
+f16vec2 scale_of(uint i, uint c16) {
+    const uint block = c16 / 2, sh = (block & 3) * 8;
+    vec2 s = vec2(0.0);
+    if (TYPE == Q6K) {
+        s.x = unpackHalf2x16(d[i]).x * float(bitfieldExtract(int(h[i][c16 / 4]), int(c16 % 4 * 8), 8));
+    } else if (TYPE == Q8) {
+        s.x = unpackHalf2x16(h[i][block / 2])[block % 2];
+    } else if (TYPE == IQ4XS) {
+        const uint ls = ((h[i].y >> (block * 4)) & 15u) | (((h[i].x >> (16 + block * 2)) & 3u) << 4);
+        s.x = unpackHalf2x16(h[i].x).x * (float(ls) - 32.0);
+    } else {
+        uint sc, mn;
+        if (block < 4) {
+            sc = (h[i].x >> sh) & 63u;
+            mn = (h[i].y >> sh) & 63u;
+        } else {
+            sc = ((h[i].z >> sh) & 15u) | ((h[i].x >> (sh + 2)) & 48u);
+            mn = ((h[i].z >> (sh + 4)) & 15u) | ((h[i].y >> (sh + 2)) & 48u);
+        }
+        const vec2 f = unpackHalf2x16(h[i].w);
+        s = vec2(f.x * float(sc), -f.y * float(mn));
+    }
+    return f16vec2(s);
+}
+
+// The 16 values IQ4_XS weights stand for.
+int codebook(uint n) {
+    const uint w = n < 8 ? (n < 4 ? 0xBFAD9881u : 0xF6EADDCFu) : (n < 12 ? 0x26190D01u : 0x71594535u);
+    return bitfieldExtract(int(w), int((n & 3) * 8), 8);
+}
+
+// Bits of weight pair e of 4 (two at once, 16 bits apart) to numbers.
+f16vec2 pair_of(uint low, uvec4 more, uint q, uint k, uint e) {
+    uint n = (low >> (e * 4)) & 0x000f000fu;
+    if (TYPE == Q5K) n |= ((more[q] >> (k * 4 + e)) & 0x00010001u) << 4;
+    if (TYPE == Q6K) n |= ((more[(q & 1) * 2 + k / 2] >> ((k & 1) * 8 + e * 2)) & 0x00030003u) << 4;
+    // 0x6400 is 1024, whose last bits count in ones
+    f16vec2 v;
+    if (TYPE == IQ4XS) v = f16vec2(codebook(n & 15u), codebook(n >> 16));
+    else v = unpackFloat2x16(n | 0x64006400u) - f16vec2(TYPE == Q6K ? 1056.0 : 1024.0);
+    return v;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, row = lane & 15;
+    const uint z = gl_WorkGroupID.z;
+    const uint g = gl_WorkGroupID.y + (MODE >= 3 ? p.plan.experts[z] * p.groups : 0);
+    const uint t0 = gl_WorkGroupID.x * NT;
+    const uint xt = ((MODE == 4 ? z * p.batch : 0) + t0) / 16; // where the rows of x are
+    const uint set0 = gl_SubgroupID % PARTS * SETS, stretch = gl_SubgroupID / PARTS;
+    MC c[SETS * BATCHES];
+    [[unroll]] for (uint i = 0; i < SETS * BATCHES; i++) c[i] = MC(0.0);
+
+    const uint units = p.nb / 8; // super-blocks of 256 columns
+    const uint per = (units + STRETCHES - 1) / STRETCHES;
+    const uint last = min(units, (stretch + 1) * per);
+    for (uint u = stretch * per; u < last; u++) {
+        const uint at = (g * units + u) * 4 * UNIT + set0 * UNIT;
+        [[unroll]] for (uint i = 0; i < SETS; i++) {
+            d[i] = 0;
+            if (TYPE == IQ4XS) {
+                const uvec4 two = p.w.v[at + i * UNIT + row / 2];
+                h[i] = uvec4((row & 1) == 0 ? two.xy : two.zw, 0, 0);
+            } else {
+                h[i] = p.w.v[at + i * UNIT + row];
+            }
+            if (TYPE == Q6K) d[i] = p.w.v[at + i * UNIT + 16 + row / 8][row % 8 / 2] >> (row % 2 * 16);
+        }
+        [[unroll]] for (uint q = 0; q < 4; q++) {
+            uvec4 word[SETS], more[SETS];
+            [[unroll]] for (uint i = 0; i < SETS; i++) {
+                const uint from = at + i * UNIT + HEAD;
+                word[i] = p.w.v[from + (TYPE == Q8 ? q * 64 : q * 32) + lane];
+                more[i] = uvec4(0);
+                if (TYPE == Q8) more[i] = p.w.v[from + q * 64 + 32 + lane];
+                if (TYPE == Q5K) more[i] = p.w.v[from + 128 + lane];
+                if (TYPE == Q6K) more[i] = p.w.v[from + 128 + q / 2 * 32 + lane];
+            }
+            [[unroll]] for (uint k = 0; k < 4; k++) {
+                MB b[BATCHES];
+                [[unroll]] for (uint j = 0; j < BATCHES; j++)
+                    coopMatLoad(b[j], p.x.v, ((xt + j) * units * 16 + u * 16 + q * 4 + k) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0; i < SETS; i++) {
+                    const f16vec2 s = scale_of(i, q * 4 + k);
+                    MA a;
+                    if (TYPE == Q8) {
+                        const uvec4 all = k < 2 ? word[i] : more[i];
+                        const uvec2 two = (k & 1) == 0 ? all.xy : all.zw;
+                        [[unroll]] for (uint e = 0; e < 8; e++)
+                            a[e] = float16_t(bitfieldExtract(int(two[e / 4]), int(e % 4 * 8), 8)) * s.x;
+                    } else {
+                        [[unroll]] for (uint e = 0; e < 4; e++) {
+                            const f16vec2 v = fma(pair_of(word[i][k], more[i], q, k, e), s.xx, s.yy);
+                            a[e * 2] = v.x;
+                            a[e * 2 + 1] = v.y;
+                        }
+                    }
+                    [[unroll]] for (uint j = 0; j < BATCHES; j++) c[i * BATCHES + j] = coopMatMulAdd(a, b[j], c[i * BATCHES + j]);
+                }
+            }
+        }
+    }
+    if (SHARE) {
+        [[unroll]] for (uint i = 0; i < SETS; i++)
+            [[unroll]] for (uint j = 0; j < BATCHES; j++)
+                coopMatStore(c[i * BATCHES + j], part, (stretch * NT + j * 16) * 64 + (set0 + i) * 16, 64, gl_CooperativeMatrixLayoutColumnMajor);
+        barrier();
+    }
+    if (MODE == 4) {
+        // only rows that chose this expert get a result, sorted by rank
+        for (uint j = gl_SubgroupID * 32 + lane; j < NT; j += LANES_ALL) {
+            const uint rank = p.plan.rank[z * 64 + t0 + j];
+            if (rank > 254) continue;
+            for (uint i = 0; i < 64; i++) {
+                float v = part[j * 64 + i];
+                [[unroll]] for (uint s = 1; s < STRETCHES; s++) v += part[(s * NT + j) * 64 + i];
+                p.y.v[((t0 + j) * 8 + rank) * p.stride + gl_WorkGroupID.y * 64 + i] = v;
+            }
+        }
+        return;
+    }
+    if (MODE == 2) {
+        // every lane looks for the best of the 64 rows for its rows of x
+        for (uint j = gl_SubgroupID * 32 + lane; j < NT; j += LANES_ALL) {
+            const uint t = t0 + j;
+            vec2 best = vec2(-3.4e38, uintBitsToFloat(0xffffffffu));
+            for (uint i = 0; i < 64; i++) {
+                const uint r = g * 64 + i;
+                if (r >= p.rows) break;
+                float v = part[j * 64 + i];
+                [[unroll]] for (uint s = 1; s < STRETCHES; s++) v += part[(s * NT + j) * 64 + i];
+                v = noisy(p.ps, v, t, r);
+                if (v > best.x) best = vec2(v, uintBitsToFloat(r));
+            }
+            p.best.v[t * p.groups + g] = best;
+        }
+        return;
+    }
+    if (stretch != 0) return;
+    const uint yt = (MODE == 3 ? z * p.batch : 0) + t0;
+    [[unroll]] for (uint i = 0; i < SETS; i++)
+        [[unroll]] for (uint j = 0; j < BATCHES; j++) {
+            MC sum = c[i * BATCHES + j];
+            [[unroll]] for (uint s = 1; s < STRETCHES; s++) {
+                MC more;
+                coopMatLoad(more, part, (s * NT + j * 16) * 64 + (set0 + i) * 16, 64, gl_CooperativeMatrixLayoutColumnMajor);
+                sum = sum + more;
+            }
+            coopMatStore(sum, p.y.v, (yt + j * 16) * p.stride + gl_WorkGroupID.y * 64 + (set0 + i) * 16, p.stride, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+}

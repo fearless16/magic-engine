@@ -1,0 +1,41 @@
+#version 460
+// Small float steps of the block drafter, one workgroup per row.
+// MODE 0: o = rmsnorm(x) * gain.
+// MODE 1: per-channel filter over this row and the one before,
+//         o = sum over taps of (dyn[tap][i / 16] + base[tap][i]) * x[row - tap][i];
+//         ADD adds the result to o.
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint ADD = 0;
+layout(push_constant, scalar) uniform P {
+    F32 x; F32 gain; F32 dyn; RwF32 o;
+    uint n; uint group; uint taps; uint dstride; float eps;
+} p;
+shared float sums[WAVES_N];
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
+    const uint at = t * p.n;
+    if (MODE == 0) {
+        float s = 0.0;
+        for (uint i = me; i < p.n; i += LANES_ALL) s += p.x.v[at + i] * p.x.v[at + i];
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = s;
+        barrier();
+        s = 0.0;
+        [[unroll]] for (uint w = 0; w < WAVES_N; w++) s += sums[w];
+        const float inv = inversesqrt(s / float(p.n) + p.eps);
+        for (uint i = me; i < p.n; i += LANES_ALL) p.o.v[at + i] = p.x.v[at + i] * inv * p.gain.v[i];
+        return;
+    }
+    const uint groups = p.n / p.group;
+    for (uint i = me; i < p.n; i += LANES_ALL) {
+        float a = 0.0;
+        for (uint k = 0; k < p.taps && k <= t; k++)
+            a += (p.dyn.v[t * p.dstride + k * groups + i / p.group] + p.gain.v[k * p.n + i]) * p.x.v[at - k * p.n + i];
+        if (ADD == 1) p.o.v[at + i] += a; else p.o.v[at + i] = a;
+    }
+}

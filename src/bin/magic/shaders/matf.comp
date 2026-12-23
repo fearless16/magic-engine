@@ -1,0 +1,49 @@
+#version 460
+// y[t][r] = W[r] . x[t] with float weights as they are in the file, for the
+// few small matrices that come unquantized.  64 weight rows per workgroup,
+// one per lane, NT rows of x at a time.  These matrices are far smaller than
+// the caches, so what counts is to have many loads on the way at once.
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+layout(constant_id = 0) const uint NT = 1;
+layout(constant_id = 1) const uint BF16 = 0; // two bf16 per word instead of one f32
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict readonly buffer U32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict readonly buffer F32x4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    U32x4 w; F32x4 x; RwF32 y;
+    uint cols; uint rows; uint xstride; uint stride;
+} p;
+shared float part[WAVES_N * 64 * NT];
+const uint AHEAD = 8; // loads on the way
+const uint EACH = 1 + BF16; // fours of columns per load
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
+    const uint g = gl_WorkGroupID.y, t0 = gl_WorkGroupID.x * NT;
+    const uint loads = p.cols / (4 * EACH), per = loads / WAVES_N;
+    precise float a[NT];
+    [[unroll]] for (uint j = 0; j < NT; j++) a[j] = 0.0;
+    for (uint i = wave * per; i < (wave + 1) * per; i += AHEAD) {
+        uvec4 w[AHEAD];
+        vec4 x[AHEAD * EACH * NT];
+        [[unroll]] for (uint n = 0; n < AHEAD; n++) w[n] = p.w.v[(g * loads + i + n) * 64 + lane];
+        [[unroll]] for (uint n = 0; n < AHEAD * EACH; n++)
+            [[unroll]] for (uint j = 0; j < NT; j++) x[n * NT + j] = p.x.v[(t0 + j) * p.xstride / 4 + i * EACH + n];
+        [[unroll]] for (uint n = 0; n < AHEAD; n++)
+            [[unroll]] for (uint e = 0; e < EACH; e++) {
+                const uvec4 b = BF16 == 0 ? w[n] : uvec4(w[n][e * 2] << 16, w[n][e * 2] & 0xffff0000u, w[n][e * 2 + 1] << 16, w[n][e * 2 + 1] & 0xffff0000u);
+                const vec4 v = uintBitsToFloat(b);
+                [[unroll]] for (uint j = 0; j < NT; j++)
+                    [[unroll]] for (uint k = 0; k < 4; k++) a[j] = fma(v[k], x[(n * EACH + e) * NT + j][k], a[j]);
+            }
+    }
+    [[unroll]] for (uint j = 0; j < NT; j++) part[(wave * NT + j) * 64 + lane] = a[j];
+    barrier();
+    const uint r = g * 64 + lane;
+    if (wave != 0 || r >= p.rows) return;
+    [[unroll]] for (uint j = 0; j < NT; j++) {
+        [[unroll]] for (uint w = 1; w < WAVES_N; w++) a[j] += part[(w * NT + j) * 64 + lane];
+        p.y.v[(t0 + j) * p.stride + r] = a[j];
+    }
+}

@@ -1,0 +1,84 @@
+#version 460
+// Hyper-connections: the text runs through 4 parallel streams.  Before every
+// step they are mixed into one, afterwards each takes its share of the result.
+// MODE 0: add the last result to a stream (JOIN), then norm it.
+//         One workgroup per (row, stream).
+// MODE 1: silu of the 256 values in the middle of the gate.  One per row.
+// MODE 2: mean over the streams, each times its sigmoid gate.  One per row.
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+#include "half.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint JOIN = 0;
+layout(push_constant, scalar) uniform P {
+    RwF32 x;      // [row][stream][n]
+    F32 gain;     // [stream][n]
+    F32 low;      // [stream][row][lstride]: middle of the gate, then a share per
+                  // stream; the sum over the first index counts
+    F32 result;   // [row][n]
+    RwF32 normed; // like x
+    F32 gate;     // like x
+    OutF16x2 h;   // input of the next matmul; after MODE 0 one per stream
+    RwF32 mixed;  // [row][n]
+    uint n; uint lstride; uint share; float eps;
+} p;
+shared float sums[WAVES_N];
+const uint S = 4, ROWS = 64;
+
+float middle(uint t, uint i) {
+    precise float a = p.low.v[t * p.lstride + i];
+    [[unroll]] for (uint s = 1; s < S; s++) a += p.low.v[(s * ROWS + t) * p.lstride + i];
+    return a;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
+    if (MODE == 1) {
+        for (uint i = me * 2; i < p.share; i += LANES_ALL * 2) {
+            const vec2 v = vec2(middle(t, i), middle(t, i + 1)) / float(S);
+            p.h.v[tile(t, i, p.share)] = f16vec2(v / (1.0 + exp(-v)));
+        }
+        return;
+    }
+    if (MODE == 2) {
+        for (uint i = me * 2; i < p.n; i += LANES_ALL * 2) {
+            precise vec2 a = vec2(0.0);
+            [[unroll]] for (uint s = 0; s < S; s++) {
+                const uint at = (t * S + s) * p.n + i;
+                const vec2 g = vec2(p.gate.v[at], p.gate.v[at + 1]);
+                a += vec2(p.normed.v[at], p.normed.v[at + 1]) / (1.0 + exp(-g));
+            }
+            a /= float(S);
+            p.mixed.v[t * p.n + i] = a.x;
+            p.mixed.v[t * p.n + i + 1] = a.y;
+            p.h.v[tile(t, i, p.n)] = f16vec2(a);
+        }
+        return;
+    }
+    const uint s = gl_WorkGroupID.y, at = (t * S + s) * p.n;
+    const float w = JOIN == 0 ? 0.0 : 2.0 / (1.0 + exp(-middle(t, p.share + s) / float(S)));
+    precise float sum = 0.0;
+    for (uint i = me; i < p.n; i += LANES_ALL) {
+        precise float v = p.x.v[at + i];
+        if (JOIN == 1) {
+            v += p.result.v[t * p.n + i] * w;
+            p.x.v[at + i] = v;
+        }
+        sum = fma(v, v, sum);
+    }
+    if (p.eps == 0.0) return; // only the last result was to be added
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = sum;
+    barrier();
+    sum = 0.0;
+    [[unroll]] for (uint i = 0; i < WAVES_N; i++) sum += sums[i];
+    precise const float inv = inversesqrt(sum / float(p.n) + p.eps);
+    for (uint i = me * 2; i < p.n; i += LANES_ALL * 2) {
+        const vec2 v = vec2(p.x.v[at + i], p.x.v[at + i + 1]) * inv * vec2(p.gain.v[s * p.n + i], p.gain.v[s * p.n + i + 1]);
+        p.normed.v[at + i] = v.x;
+        p.normed.v[at + i + 1] = v.y;
+        p.h.v[s * ROWS * p.n / 2 + tile(t, i, p.n)] = f16vec2(v);
+    }
+}
