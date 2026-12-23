@@ -153,6 +153,8 @@ What limits it:
 | E30 | Read only the important columns | 30B: 16% of columns gives 0.43 agreement, 32% gives 0.76. At most about 1.4x | Closed (0.6B and 30B) |
 | E31 zip | Compress the weights losslessly | Saves 1–5% on Q4–Q8. F16 shrinks to 0.665, still 2.4x larger than Q4 | Closed as a replacement for quantization |
 | E33 | Ideal weight coding | About 1 bit per weight better than llama.cpp in the body, but only with an entropy code. Fast fixed-width tiles save nothing | Closed for 50 tok/s; the output head is open |
+| A1 (August 2026) | Skip blocks of 32 columns that add little to the result, ranked by size of the weights times size of the input | SmolLM2-135M Q8_0, 128 tokens. Share of all weight bytes that could be skipped: 0% at 0.1% error per matrix, 0.0006% at 0.5%, 0.002% at 1%. The gate was 5% at 0.1%. Even a perfect ranking, which has to read the weights first, reaches only 0.01% at 1% on the FFN down matrices | Closed (135M) |
+| A2 (August 2026) | Keep the last token's result of a matrix and calculate only the blocks whose input changed (attention output matrix, one layer at a time) | SmolLM2-135M Q8_0, 128 tokens, same text for all 30 layers. Layer 18 skips 16% of its own bytes, the other 29 at most 0.2%. That is about 0.04% of the model (calculated, not measured). It is an approximation, so the same text is luck and not a proof | Closed (135M) |
 
 ### More tokens per pass
 
@@ -289,6 +291,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
 | E33 | `target/research/e33/rd.py`, `eig.py`, `gain.py` | `target/research/e33/*.log` |
+| A1, A2 | Not kept: code for the first CPU engine, deleted on 2026-12-24 | Only the numbers in section 4 |
 
 ---
 

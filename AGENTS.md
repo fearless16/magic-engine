@@ -54,7 +54,7 @@ A new mistake that cost time becomes a row in `magic-antipatterns` in the same s
 | `src/bin/magic/` | **The engine.** New work goes here |
 | `DESIGN.md` | Its layers, its contracts, where new things go, and the mathematics of guessing |
 | `src/loader/gguf.rs`, `src/tokenizer.rs`, `src/tensor/` | GGUF reader and tokenizer, used by the engine |
-| `archive/cpu-storage-engine/` | Older CPU engine and the experiments E1-E33, a package of its own ([archive/README.md](archive/README.md)). The unfinished August edits of the old engine are in `git stash` |
+| `archive/cpu-storage-engine/` | Older CPU engine and the experiments E1-E33, a package of its own ([archive/README.md](archive/README.md)) |
 | `target/hybrid/` | Yardstick texts and test tools (not in git) |
 | `TODO.md` | The plan, in order |
 | `QUICKSTART.md` | Install, run, API |
