@@ -1,6 +1,6 @@
 # Quick start
 
-Needs a 64-bit Windows PC, Rust, and a GPU with a current Vulkan 1.3 driver. Nothing else.
+Needs a 64-bit Windows PC, Rust, and a GPU with a current Vulkan 1.3 driver. Nothing else. Qwen4 and its pictures also need a GPU with matrix cores (`VK_KHR_cooperative_matrix`, 16x16); measured so far on a Radeon AI PRO R9700 only.
 
 ```powershell
 cargo install --path . --bin magic --locked
@@ -16,33 +16,126 @@ That picks the first model it can run and starts a server at `http://127.0.0.1:8
 
 ```powershell
 magic models
+magic chat qwen3-0.6b
 magic run qwen3-0.6b "Why is the sky blue?"
 magic serve qwen3-0.6b --port 9000
 magic bench qwen3-0.6b
 ```
 
+In `magic chat` Enter sends, and Enter stops an answer that is being written. Several lines pasted at once are one message. `/new` starts over, `/bye` ends.
+
+## Settings that stay
+
+Every option can stand in a file `magic.ini`, so nobody has to type it again:
+
+```ini
+# lines like this one are remarks
+model  = glimmer
+models = D:\models
+port   = 8111
+ctx    = max
+```
+
+`magic help` lists all of them. `magic` uses the file in the current folder, otherwise the one in your home folder (`C:\Users\<you>\magic.ini`), and says which one it read. `--config <file>` names another. An option on the command line counts more than the file, and a mistake in the file is an error with its line number.
+
+`temp`, `max` and `think` also hold for the server, for requests that do not say anything else. `think` is `no`, `low`, `medium`, `high`, `xhigh`, or `yes` for what the model's makers use.
+
+## Coding with it
+
+```powershell
+magic serve qwen4
+```
+
+Give your editor or agent an "OpenAI compatible" provider with:
+
+| Setting | Value |
+|---|---|
+| Base URL | `http://127.0.0.1:8111/v1` |
+| API key | anything, e.g. `x` |
+| Model | any name; the loaded model answers |
+| Context | 32768 tokens: 25.8 GB of GPU memory, 1.2 GB of it for the vision file. `--ctx max` takes what fits on the GPU: 138752 tokens, 28.9 GB. A larger number, e.g. `--ctx 262144`, also starts; part of it then stays in system RAM (3.6 GB). Text quality was compared up to 27000 tokens |
+
+Tools (function calling), streaming and thoughts work. Leave the temperature alone: the server uses what the model's makers wrote into the file.
+
 ## API
 
 | Endpoint | Notes |
 |---|---|
-| `POST /v1/chat/completions` | `messages`, `stream`, `max_tokens`, `temperature`, `seed`, `stop` |
+| `POST /v1/chat/completions` | `messages`, `tools`, `tool_choice` (`auto` or `none`), `stream`, `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `reasoning_effort`, `parallel_tool_calls`, `stream_options`, `timings_per_token` |
 | `POST /v1/completions` | the same with `prompt` |
-| `GET /v1/models`, `GET /health` | |
+| `GET /v1/models`, `GET /health` | the model with its context length and its thinking efforts |
 
-- `temperature` defaults to 0 (most likely token). `top_p`, `top_k` and tools are ignored for now.
-- Turn thinking off with `"chat_template_kwargs": {"enable_thinking": false}`.
-- Every answer carries `timings`: tokens per second and tokens per GPU pass.
+- Sampling defaults come from the model file (Qwen4: temperature 1, `top_k` 20, `top_p` 0.95). A file without them gets temperature 0, the most likely token.
+- Describe your tools. Without a description the model may answer from memory instead of calling one.
 - Requests run one after another. The unchanged start of a chat is reused.
 - There is no password. The server listens on this PC only unless you pass `--host`.
-- Thoughts of the model come as `<think>...</think>` before the answer.
+- What the engine cannot do yet is refused with status 400 instead of being ignored: `response_format` other than text, `n` above 1, `logprobs`, `logit_bias`, the two penalties, and a `tool_choice` that forces a call.
+- A prompt that does not fit gets the error code `context_length_exceeded`, which many agents know: they then shorten the conversation.
+
+### Pictures
+
+Qwen4 can see. Its vision file (`*mmproj*.gguf`) goes into the same folder; `magic` finds it and says `it can see pictures`. Send pictures as OpenAI clients do, with the file inside the address:
+
+```python
+import base64
+picture = base64.b64encode(open("invoice.png", "rb").read()).decode()
+r = api.chat.completions.create(model="any", messages=[{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + picture}},
+    {"type": "text", "text": "What is the total?"}]}])
+```
+
+- PNG, JPEG, GIF, BMP and WebP. A file that is cut off or is not a picture gets the error code `invalid_image`.
+- Only `data:` addresses. The server fetches nothing from the web and opens no files.
+- A picture takes one token for each 32 x 32 pixels, 8 to 2116 in all; larger ones are made smaller. A picture that was in the chat before is not read again.
+- Pictures belong in messages of the user and in answers of tools. The other models cannot see yet and answer 400.
+
+### How long the model thinks
+
+`reasoning_effort` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. `"reasoning": {"effort": ...}` and `"chat_template_kwargs": {"enable_thinking": false}` work as well. Models know different steps, and a step they do not know becomes the next one up:
+
+| Asked for | Glimmer | Qwen4 | Qwen3 |
+|---|---|---|---|
+| `none`, `minimal` | no thoughts | no thoughts | no thoughts |
+| `low` | strength 8 | low | thinks |
+| `medium` | strength 32 | high | thinks |
+| `high` | strength 256 | high | thinks |
+| `xhigh`, `max` | strength 512 | xhigh | thinks |
+| nothing | strength 512 | high | thinks |
+
+The thoughts come in `reasoning_content`, apart from the answer in `content`. Send them back with the earlier messages: Glimmer and Qwen4 want to see them, and the engine then has less to read again.
+
+```python
+from openai import OpenAI
+api = OpenAI(base_url="http://127.0.0.1:8111/v1", api_key="x")
+r = api.chat.completions.create(model="any", reasoning_effort="low",
+                                messages=[{"role": "user", "content": "Why is the sky blue?"}])
+print(r.choices[0].message.reasoning_content)
+print(r.choices[0].message.content)
+print(r.usage.completion_tokens_details.reasoning_tokens, r.timings["predicted_per_second"])
+```
+
+### Speeds
+
+Every answer has `timings`, by the names llama.cpp uses. In a stream they come with the last event; with `"timings_per_token": true` every event has the speed so far.
+
+| Field | Meaning |
+|---|---|
+| `predicted_per_second` | tokens per second of the answer, thoughts included |
+| `prompt_per_second` | tokens per second of reading the prompt |
+| `prompt_ms`, `predicted_ms` | time of both |
+| `prompt_n`, `cache_n` | prompt tokens that were read, and those still known from before |
+| `predicted_n` | tokens made |
+| `tokens_per_pass` | tokens per GPU pass, only in this engine |
+
+`usage` has the counts by OpenAI's names, with `cached_tokens` and `reasoning_tokens`. A stream sends it when `"stream_options": {"include_usage": true}` is set.
 
 ## Works today
 
 | Architecture | Weights | Speed for one chat (measured) |
 |---|---|---|
-| `qwen3` | Q8_0 | 0.6B: 706 tok/s |
-| `qwen4exp` | Q4_K_M | Qwen4-35B-A3B: 172 tok/s free chat, 203 tok/s code edit, up to 2048 tokens of context |
-| `muse-glimmer` | Q4_K | 30B: 71 tok/s free chat, 178 tok/s code edit, with its DFlash file |
+| `qwen3` | Q8_0 | 0.6B: 774 tok/s free chat, 1584 tok/s code edit |
+| `qwen4exp` | Q4_K_M | Qwen4-35B-A3B: 187 tok/s free chat, 228 tok/s code edit. Reads a prompt at about 1400 tok/s |
+| `muse-glimmer` | Q4_K | 30B: 80 tok/s free chat, 213 tok/s code edit, with its DFlash file |
 
 Put a `dflash-*.gguf` file next to its model and it is used by itself. It changes the speed, never the text.
 

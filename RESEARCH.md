@@ -1,4 +1,4 @@
-# CPU / SSD research log (E1–E33)
+# CPU / SSD research log (E1–E37)
 
 **Status: paused on 2026-12-23.** This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
@@ -23,7 +23,7 @@ Every number below was measured unless it is marked *projected*.
 
 **Not reached:** 50 tok/s for a single free chat on a 27B model.
 
-**None of this is in the main engine.** It all lives in `src/bin/research/` and `target/research/`.
+**None of this is in the main engine.** It all lives in `archive/cpu-storage-engine/src/bin/research/` and `target/research/`.
 
 ---
 
@@ -110,9 +110,9 @@ How it works:
 
 | Part | Where |
 |---|---|
-| Tree drafter | [e10_hybrid.rs](src/bin/research/e10_hybrid.rs) |
-| Engine that checks a tree in one pass | [e8_engine.rs](src/bin/research/e8_engine.rs) |
-| Drafter training | [e11_ce.rs](src/bin/research/e11_ce.rs) |
+| Tree drafter | [e10_hybrid.rs](archive/cpu-storage-engine/src/bin/research/e10_hybrid.rs) |
+| Engine that checks a tree in one pass | [e8_engine.rs](archive/cpu-storage-engine/src/bin/research/e8_engine.rs) |
+| Drafter training | [e11_ce.rs](archive/cpu-storage-engine/src/bin/research/e11_ce.rs) |
 | Best trained drafter (40 MB) | `target/research-cache/e18_mlp_06b.bin` |
 
 Results with tree size K = 9, 12 prompts × 128 tokens:
@@ -174,6 +174,9 @@ What limits it:
 | E29 | A small model from another family as a text drafter | 0.6B for 30B: agreement 0.434, E 1.77. The 30B needs about 12.4 | Closed for 30B |
 | E32 | Low-bit copy of the same weights | See section 2. In llama.cpp today: 2.48 tok/s against 2.49, no gain | **Open**, needs our own engine |
 | E34 | Copy made of the top bits of 4-bit weights, on our GPU engine (Glimmer 30B Q4_K) | Same next token as the exact model: top 3 bits 75.4% (79.9% when refitted freely, the best case), top 2 bits 36.6% (54.6% refitted). Control with all 4 bits 98.8%. Drafter on the copy's state: 3.18 and 2.17 tokens per pass, against 3.52 on the exact one | Closed for 4-bit files. Open for Q6_K |
+| E35 | Guessing with the known draw: at temperature > 0 the noise that the exact model adds to each token is fixed by seed and position, so the drafter's candidates get the same noise | Glimmer 30B at T=1, top 20, 0.95, 4 prompts x 6 seeds: better on 6 of 6 seeds, 2.77 to 2.87 tokens per pass, 71.7 to 73.9 tok/s (+3%). Qwen4 with its MTP layer: about +4 to 6%. Nothing at temperature 0. Same text | **Works**, in the engine (`Lattice::new` and `chances` in `src/bin/magic/guess/`) |
+| E36 | Repair the low-bit copy: (a) with the 16-256 strongest directions of its error, found on other chats, (b) by reusing `Wlo x`, which the exact check computes anyway, for new inputs that are mixes of old ones | 0.6B, 1152 tokens of new text, extra bytes counted as 8-bit. Wrong tokens: 2 bits 57.6%, 3 bits 28.5%, 4 bits 16.2%, 5 bits 8.6%, so **each bit cuts them by 1.8 to 2.0**. (a) rank 16 for 0.16 bits: 57.6 to 36.5% and 28.5 to 17.1%, as good as almost one more bit. Rank 64 and 256 add little. (b) no better than (a) at equal size (67.8 against 69.4% right at 2.63 bits, 85.1 against 83.9% at 3.63). *Projected* for a 60 GB dense model with 24 GB of it on the GPU, if it behaves like the 0.6B: 3.4x with the plain copy, 5.1x with (a) | (b) closed. (a) open for models larger than the GPU, but **not new**: BitNest (arXiv 2610.02800) splits the bits, EoRA (arXiv 2410.21271) does the repair |
+| E37 | How many guesses to check. `old`: most tokens per ms, but by hand (1.35x the time, chance 0.02) without a drafter. `ratio`: most tokens per ms everywhere. `rate`: against the speed of the whole answer. `cal`: `ratio` with the guessers' chances corrected while running, because they are too sure of themselves (Qwen4 expects 2.57 tokens per pass and gets 2.20) | Replay (`magic guess`, modelled tok/s), old / ratio / rate / cal / rate and cal: Qwen4 181.8 / 181.7 / 178.0 / 184.7 / 184.0, Glimmer 97.0 / 97.1 / 97.7 / 98.7 / 99.2. Real `magic bench` on the 0.6B, three alternating rounds: ratio the same as old within 1.3%, cal 1 to 5% slower on greedy code edits, 3% on average | `ratio` is **in the engine**: same speed, no number chosen by hand. `rate` and `cal` closed in this form: at most 2% on replays, and the correction hurts copying |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -209,9 +212,9 @@ llama.cpp's drafting is not exactly equal to its own plain output: 3 of 27 runs 
 
 ---
 
-## 6. Greedy storage planner (main code, separate from the drafter)
+## 6. Greedy storage planner (archived engine, separate from the drafter)
 
-[placement.rs](src/storage/placement.rs) decides which weights stay in RAM and which stream. Each step pins the tensor that saves the most SSD reads.
+[placement.rs](archive/cpu-storage-engine/src/storage/placement.rs) decides which weights stay in RAM and which stream. Each step pins the tensor that saves the most SSD reads.
 
 - Its 8 tests pass on the last commit (`dac09a2`).
 - Toy model, 4 tokens, same output: SSD bytes 264 → 168 at a 64-byte budget and 264 → 96 at 128 bytes, against a plain LRU cache.
@@ -245,10 +248,11 @@ Our engine cannot yet run the Qwen3.8-27B architecture, a hybrid of attention an
 
 ## 8. Running it again
 
-Use Git Bash, from the repository root. The research tool builds on its own even while the main program does not:
+Use Git Bash, from the repository root. The code was moved to `archive/` on 2026-12-23 and builds there on its own:
 
 ```bash
-CARGO_TARGET_DIR=target/research cargo build --release --bin research
+CARGO_TARGET_DIR=target/research cargo build --release --bin research \
+  --manifest-path archive/cpu-storage-engine/Cargo.toml
 ```
 
 Drafter benchmark, about 1 minute:
@@ -277,10 +281,12 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 
 | Experiment | Code | Logs and data |
 |---|---|---|
-| E1–E24, M1, E31 | `src/bin/research/` | `target/research/*.log`, `target/research/e31/` |
+| E1–E24, M1, E31 | `archive/cpu-storage-engine/src/bin/research/` | `target/research/*.log`, `target/research/e31/` |
 | E25 | `target/research/scoreboard/scoreboard.py` | `target/research/scoreboard/all.jsonl` |
 | E26–E30 | `target/research/e26_agentic/src/` | `target/research/e26_agentic/` |
 | E32 | `target/research/e26_agentic/src/bin/tier.rs` | `target/research/e32/` |
+| E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
+| E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
 | E33 | `target/research/e33/rd.py`, `eig.py`, `gain.py` | `target/research/e33/*.log` |
 
@@ -288,10 +294,8 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 
 ## 9. Before touching anything
 
-- **Nothing here is safe in git yet.** `src/bin/research/` is not committed. It also needs `src/tokenizer.rs` and the `unicode_categories` line in `Cargo.toml`, which are not committed either.
 - **`cargo clean` would delete the trained drafters, all logs, and the code for E25–E30, E32 and E33.** Git ignores everything under `target/`.
-- **The main program does not compile** with the current uncommitted changes. [gguf_disk_matvec.rs](src/ops/gguf_disk_matvec.rs) lacks `file_offset` and `next_raw`; [q8_0_matvec.rs](src/ops/q8_0_matvec.rs) lacks `accumulate_i8x16` and `horizontal_sum_avx`. The last commit builds.
-- **Editing `README.md`, `arch.md`, `src/ops/softmax.rs` or `src/ops/rope.rs` changes the test text** for E1–E6, E21 and M1, so their numbers would shift slightly.
+- **Editing `README.md`, `arch.md`, `src/ops/softmax.rs` or `src/ops/rope.rs` in `archive/cpu-storage-engine/` changes the test text** for E1–E6, E21 and M1, so their numbers would shift slightly.
 
 Disk use is about 71 GB:
 

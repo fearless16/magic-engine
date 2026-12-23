@@ -29,10 +29,11 @@ The GPU reads its memory at 630 GB/s, and llama.cpp already uses about 95% of th
 4. **Rust only.** GPU kernels are GLSL compiled to committed `.spv` files, because the GPU needs them. No Python, no llama.cpp at run time. llama.cpp is only the yardstick.
 5. **Numbers before code.** Write the budget first (skill `magic-idea`). Say *measured* or *projected* next to every number.
 6. **Never answer "not possible".** Name the assumption that blocks the goal and the cheapest test that would break it. Equally, never present a projection as a result.
-7. **Read `RESEARCH.md` and the closed ideas in `TODO.md` before proposing an idea.** 34 experiments are done; do not repeat a closed one in the same form.
+7. **Read `RESEARCH.md` and the closed ideas in `TODO.md` before proposing an idea.** 37 experiments are done; do not repeat a closed one in the same form.
 8. **Easy to use.** `magic` with no arguments must start a working server. A new option needs a good default.
-9. `README.md`, `arch.md`, `src/ops/softmax.rs` and `src/ops/rope.rs` are test text for old experiments. Do not edit them casually.
+9. `archive/` holds older programs the engine does not use. Nothing in the engine may depend on it, and new work does not go there. Some of its files are test text for old experiments, so do not edit them casually.
 10. Never run `cargo clean`: `target/` holds trained files, logs and code that exist nowhere else.
+11. **Keep the layers of [DESIGN.md](DESIGN.md).** A module only uses the ones below it (a test checks this). One job has one place: extend it instead of writing a second one. Nothing outside `model/` asks which model it is; ask `facts()`.
 
 ## Skills: read before you act
 
@@ -40,7 +41,7 @@ The GPU reads its memory at 630 GB/s, and llama.cpp already uses about 95% of th
 |---|---|
 | Any speed-up idea, before code | `magic-idea` |
 | Any speed number | `magic-bench` |
-| Touching a shader, `gpu.rs` or `vk.rs` | `magic-kernel` |
+| Touching a shader or `src/bin/magic/gpu/` | `magic-kernel` |
 | A new model or weight type | `magic-model` |
 | Saying "done", reviewing, deleting, or trusting a surprising result | `magic-antipatterns` |
 
@@ -51,8 +52,10 @@ A new mistake that cost time becomes a row in `magic-antipatterns` in the same s
 | Path | What |
 |---|---|
 | `src/bin/magic/` | **The engine.** New work goes here |
-| `src/bin/research/` | CPU experiments E1-E33 (paused) |
-| `src/main.rs` and the rest of `src/` | Older storage engine. Does not compile with the current uncommitted edits |
+| `DESIGN.md` | Its layers, its contracts, where new things go, and the mathematics of guessing |
+| `src/loader/gguf.rs`, `src/tokenizer.rs`, `src/tensor/` | GGUF reader and tokenizer, used by the engine |
+| `archive/cpu-storage-engine/` | Older CPU engine and the experiments E1-E33, a package of its own ([archive/README.md](archive/README.md)). The unfinished August edits of the old engine are in `git stash` |
+| `target/hybrid/` | Yardstick texts and test tools (not in git) |
 | `TODO.md` | The plan, in order |
 | `QUICKSTART.md` | Install, run, API |
 
@@ -71,6 +74,7 @@ Ryzen 7 9700X (8C/16T), 64 GB DDR5-6000, Radeon AI PRO R9700 32 GB, WD SN7100. M
 | Path | Speed |
 |---|---|
 | GPU reading its own memory | 630 GB/s |
+| GPU reading what its 64 MB cache holds | about 1900 GB/s |
 | GPU reading system RAM over PCIe | 28.7 GB/s |
 | CPU reading RAM (7 threads) | 57 GB/s |
 | Both reading RAM at once | 42.6 + 28.7 = 71 GB/s |

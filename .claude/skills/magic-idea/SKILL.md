@@ -16,7 +16,8 @@ No engine code before step 5.
                   (parallel: the larger of the two instead of the sum)
    ```
 
-   - Speeds come from the machine table in `AGENTS.md`. For 5x the total must be 5.3 ms on Glimmer 30B and 7.5 ms on Qwen3.8-27B.
+   - Speeds come from the machine table in `AGENTS.md`. For 5x the total must be 5.3 ms on Glimmer 30B, 7.5 ms on Qwen3.8-27B and 1.67 ms on Qwen4-35B-A3B.
+   - Kernels are near memory speed, so a shorter pass has to come from fewer bytes. For Qwen4 count experts per pass on real text (table "What more rows cost" in `TODO.md`).
    - Say what the CPU and the GPU each do during that time. If one of them waits, say why.
    - Mark each input *measured* (on this model) or *projected* (everything else).
 4. **Name the one unknown** the idea depends on, and the value it needs. If even a perfect value misses the goal, say what it is worth and stop.

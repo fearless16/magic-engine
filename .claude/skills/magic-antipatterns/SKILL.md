@@ -15,6 +15,15 @@ Every table row happened here. Go through the tables that fit the change before 
 | `identical text 12/12` was taken as proof of quality | It only proves that guessing changes nothing. Both sides can be wrong together. Compare with another engine too: `magic check` |
 | Qwen4 used the general chat format. Its own one starts with a system message and keeps earlier thoughts. `magic check` could not see it | Read the chat template in the file for every new model |
 | First Glimmer run: 6.2% same next token (wrong rotation type), then 76.1% (some layers have no rotation) | Below 97% is a bug in our code. Never explain it away as rounding: only a measurement of the yardstick against itself may settle it (skill `magic-model`) |
+| llama.cpp uses the tanh form of GELU at a place where the model's own code uses the exact one. Our vectors "failed" against it by 1% | The yardstick can differ from the model too. When two engines differ by more than rounding, read the code of the model's makers |
+| The user was told that a yardstick file stores how sure llama.cpp was. It does not | Open the file before you say what is in it |
+| `magic check` printed "prompt tokens equal" for prompts with pictures after comparing them with themselves | A check compares with a value that came from somewhere else. Where there is none, it says so instead of "equal" |
+| "Context 6900" was told to the user as if the model ended there. The file says 1,048,576; the limit was our own shared memory | Read `<arch>.context_length` of the file first. A limit of ours is a bug with a line in `TODO.md`, not a property of the model |
+| A Glimmer file without its list of window layers was read as if no layer had a window, and stretched positions (`rope.scaling`) were ignored | What the engine does not understand in a file is an error with a name, never a silent default |
+| Glimmer got "Reasoning strength: 512" for `low`, `medium` and `high`, and never saw its earlier thoughts again. Every test asked only whether the request worked | For each setting a client can send, check that the prompt changes the way the model's own template says. Render the template and compare |
+| `matf.comp` shared the columns among its subgroups correctly only for the width of the one Qwen4 file here. Other widths that the loader allows were read twice or left out, and every gate was green | What the loader lets through is what a kernel is tested with: every size at the edges, against plain arithmetic. Or the loader refuses it (heads over 512 values) |
+| The first test of that kernel worked out its own push constants, so it could agree with a mistake | A kernel test starts the kernel through the engine's own function (`Extra::loose`) |
+| A temperature of 1e-45 passed `> 0`, 1/T became infinite, and the token with the lowest number won | A limit for "none" is one named place (`Sampling::draws`, `sharpness`), not a `> 0.0` at every use |
 
 ## Memory: no silent out-of-bounds
 
@@ -33,27 +42,55 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | What went wrong | Rule |
 |---|---|
 | The low-bit copy test was started without a control | Run the new code path once with settings that must change nothing. It has to reproduce the known number before any other result counts |
+| A Python copy of the 0.6B had the wrong rotation. Its control said 100%, because it was compared with itself, and the "discovery" (99.5% with a 3-bit copy) was measured on text that repeated itself | A control inside one program proves nothing about the program. First match another engine (95% or more), then check that the text does not repeat, and let the script stop when either fails |
+| An idea was presented to the user as new and untested. It stood in `TODO.md` section 2, half of it already measured (E34), and in a paper | Search `RESEARCH.md`, `TODO.md` and the web before the first sentence about an idea, also when the user only wants an answer |
 | That test was checked on random weights only | Measure on the real model too. Random numbers do not behave like weights |
 | Agreement measured on Qwen3.8-27B was put into the budget for Glimmer | A number belongs to its model, format and text. Moved to another one it is *projected* |
+| 670 tok/s was reported as our speed on the 0.6B. It was the plain column of `magic bench` | The first number of `magic bench` is plain, the second is ours |
 | Speeds printed for the copy were those of the full-size format | Say which printed numbers do not apply to the experiment |
 | A background read ran while the engine measured its pass times. It believed 8 rows cost more than 16 and always sent 15 guesses: 144 instead of 171 tok/s | Nothing else runs during `tune`. Print the cost curve when a tuned choice looks odd |
 | The first run after a restart read the n-gram table from disk: 136 instead of 154 tok/s | Say if the file cache was cold or warm, and compare like with like |
 | `tail` and `grep` hid the verdict of long runs, twice | Write the full output to a file, then search it |
+| An exact reference ran 3.5 minutes and then met a weight type it could not read | Check every tensor type and every input before a long run starts |
+| Speeds of the coding test were taken while a reference ran on the CPU: 72-131 instead of 112-172 tok/s | The guesser and the server need the CPU. Measure on a quiet machine |
+| Advice on Qwen4 came from the profile of a 1-row pass, then from the 16-row line of the cost curve. Real guessed passes have 4 rows, and the curve uses unrelated tokens, which need more experts than real text | Profile the passes that really happen, on real text, before saying what to speed up |
+| `magic probe` read four copies of a small matrix in turn. All fitted into the 64 MB cache of the GPU, so small matrices looked much faster than in a pass | A stopwatch reads as much memory between two visits as the real thing does |
+| A new formula for weights gave the right speed in the stopwatch and wrong weights. Only the test against plain arithmetic saw it | A stopwatch never looks at results. Run the arithmetic test before believing a time |
+| The baseline ran first, on a cold machine, so the new idea looked better than it was | Alternate: old, new, old, new |
 | An old binary was measured because `CARGO_TARGET_DIR` was set in one call only | Check the time stamp of the binary you run |
+| A test returned early when the GPU did not fit its needs. After a wrong change it "passed" in 0.08 s and the matrix cores were off for every model | A test may only skip when the hardware lacks the feature, and asserts that. Look at the time a test took |
+| `magic bench <model> fre` matched no prompt and ended with `identical text ... 0/0` and exit code 0 | A gate that compared nothing has failed |
+| `magic bench qwen4` printed 116 ms for 32 rows, because the n-gram table was being read in the background | Print the curve that `tune` measured before the background work began |
+| The AMD driver died inside `vkCreateComputePipelines`, twelve guesses at the cause were wrong | Halve the shader until the smallest failing piece is left (`long_attention_speed` with `SPV=a.spv,b.spv`, each in its own process). Causes and rules are in `magic-kernel` |
+| A new kernel gave garbage; an hour went into the kernel. The test's own `f32_to_f16` turned every negative number into 65504 | Print inputs, parts and result next to the reference before you touch the kernel. A helper with a "only used for ..." comment gets fixed before it gets a second user |
 
 ## Code
 
 | What went wrong | Rule |
 |---|---|
+| Pictures were decoded one at a time so that they could not fill the memory, but the lock ended with the decoder. The copies made after it, up to a gigabyte per picture, were free to pile up | A lock that limits memory is held until the memory is given back. Test it by counting how many run at once |
 | Two tree builders and two pipeline maps did the same job | Search for an existing one first. Extend it, or replace it and delete the old one in the same change |
+| `magic bench` never ran the sampling that the server uses, so its same-text gate did not cover it | When a new path becomes the default, it joins the gate in the same change |
+| A test used 0.3 of 20 equal values, an exact tie that f32 and f64 round apart | No ties in tests that compare two roundings |
 | Modes of closed experiments stayed in `bench.rs` | A closed idea leaves the engine the same day. Its number stays in `RESEARCH.md` |
 | A connection counter was lowered by hand, so a panic would leak it | Anything that must be undone goes into a `Drop` guard |
+| A tool call ended at the first `</tool_call>`, even inside a file the model was writing. Such a file could never be written | Marks can also be content. Look for where the whole thing ends, and test with text that talks about the format itself |
+| Optional texts (`anyOf` string or null) were read as JSON, so `12` or a JSON file became a number or an object | Test with the schemas that real clients send, not with the simplest one |
+| JSON numbers went through f64: a long id lost its last digits, `1.0` became `1` | What only passes through stays as it was written |
+| `top_p: 0` means "only the likeliest token" to a client and "no limit" to the engine, so the strictest request got the loosest draw | Where 0 or an empty value has a special meaning inside, translate it at the door (`server.rs`) |
+| Qwen4 files without the layer that guesses were refused, although the engine can do without it | An optional part is asked for once, and everything after that uses the answer |
+| Glimmer prompts turned `<|` into `< |` in the user's text, so code changed on its way to the model | Never edit what a person typed. Tokenize it as plain text (`Page::text`) |
+| The memory check counted the first file only of a model in several files | Ask `Source`, which knows all files, never the path |
+| A picture file that was cut off opened without an error, and the model described the missing part as a black bar | Decoders of the system are lenient. Check that a file is complete before it is opened, and test with half a file |
+| `README.md` said the CPU guesses while the GPU works. The code guesses first and checks after that | Before a commit, hold every sentence of the docs that describes the engine against the code, not against the plan |
 | Shader modules were never freed | Every Vulkan `create` has its `destroy`, in the same change |
+| `response_format`, `n` and `logprobs` were ignored, so the answer looked as if they had worked | What a request asks for is done or refused, never dropped (`MISSING` in `server.rs`) |
 
 ## Cleaning up
 
 - Look inside a file before deleting it. Delete without asking only what you made, or what the user named.
 - Unique code and anything untracked in git cannot come back: ask, and say what is in it.
+- Old programs that nobody runs go to `archive/` as a package that builds on its own, tests run before and after the move. Then search the docs and skills for the old paths.
 - `target/` is not junk: `target/research`, `target/research-cache` and `target/hybrid` hold files that exist nowhere else. Never `cargo clean`.
 
 ## Working and reporting
