@@ -1,78 +1,145 @@
 #version 460
 // One workgroup per (row, head).  A row sees every committed position and its
 // own ancestors in the guess tree, in position order: exactly what it would
-// see in plain decoding.
+// see in plain decoding.  Texts of any length go through in stretches of MAXP
+// positions, because the scores have to fit into shared memory.
 #extension GL_GOOGLE_include_directive : require
 #define WAVES
 #include "common.glsl"
-layout(constant_id = 0) const uint MAXP = 4224;
+#include "far.glsl"
+layout(constant_id = 0) const uint MAXP = 4096; // positions per stretch
+// 1: of a long text a row sees only the blocks that index.comp listed, and
+// the tokens after the last whole block
+layout(constant_id = 1) const uint PICKED = 0;
+// 1: attn_cm.comp has done the older part of the text, see far.glsl
+layout(constant_id = 2) const uint LONG = 0;
+const uint BLOCK = 4, BEST = 512;
 layout(push_constant, scalar) uniform P {
     F32 q; F16x4 k; F16x2 v; RwF32 o; Pass ps; uint nh; uint nkv; uint hd;
     uint window; // positions a row sees at most, 0 = all
+    U32 picks;   // [row][1 + BEST], or what attn_cm.comp wrote
+    uint segs;   // its parts per query
 } p;
 shared float s[MAXP];
 shared float tops[WAVES_N];
 shared float sums[WAVES_N];
 shared vec2 part[WAVES_N * 64];
+const uint HALVES = 4; // values per head / 128, at most
 
-uint slot_of(uint t, uint j) { return j < p.ps.past ? p.ps.slots[j] : p.ps.anc[t * 64 + j - p.ps.past]; }
+bool some = false; // not all of the text
+uint tail;         // position after the last whole block
+uvec2 far;         // positions attn_cm.comp has done
+
+uint slot_of(uint t, uint j) {
+    if (PICKED == 1 && some) j = j < BEST * BLOCK ? p.picks.v[t * (1 + BEST) + 1 + j / BLOCK] * BLOCK + j % BLOCK : tail + j - BEST * BLOCK;
+    if (LONG == 1 && j >= far.x) j += far.y - far.x;
+    return j < p.ps.past ? p.ps.slots[j] : p.ps.anc[t * 64 + j - p.ps.past];
+}
 
 void main() {
     const uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
     const uint me = wave * 64 + lane;
     const uint kh = h * p.nkv / p.nh;
-    const uint n = p.ps.past + p.ps.nanc[t];
+    uint n = p.ps.past + p.ps.nanc[t];
+    if (PICKED == 1) {
+        some = p.picks.v[t * (1 + BEST)] == 0;
+        tail = n / BLOCK * BLOCK;
+        if (some) n = BEST * BLOCK + n % BLOCK;
+    }
     const uint seen = p.ps.pos[t] + 1;
     const uint from = p.window != 0 && seen > p.window ? seen - p.window : 0;
+    if (LONG == 1) {
+        far = far_part(seen, p.window);
+        n -= far.y - far.x;
+    }
     const uint qb = (t * p.nh + h) * p.hd;
     const float scale = inversesqrt(float(p.hd));
-    float mx = -3.4e38;
-    for (uint j = from + me; j < n; j += LANES_ALL) {
-        const uint kb = (slot_of(t, j) * p.nkv + kh) * (p.hd / 4);
-        precise float a = 0.0;
-        for (uint i = 0; i < p.hd / 4; i++) {
-            const vec4 qv = vec4(p.q.v[qb + i * 4], p.q.v[qb + i * 4 + 1], p.q.v[qb + i * 4 + 2], p.q.v[qb + i * 4 + 3]);
-            a += dot(qv, vec4(p.k.v[kb + i]));
-        }
-        a *= scale;
-        s[j] = a;
-        mx = max(mx, a);
-    }
-    mx = subgroupMax(mx);
-    if (lane == 0) tops[wave] = mx;
-    barrier();
-    [[unroll]] for (uint w = 0; w < WAVES_N; w++) mx = max(mx, tops[w]);
-    precise float sum = 0.0;
-    for (uint j = from + me; j < n; j += LANES_ALL) { const float e = exp(s[j] - mx); s[j] = e; sum += e; }
-    sum = subgroupAdd(sum);
-    if (lane == 0) sums[wave] = sum;
-    barrier();
-    precise float all = 0.0;
-    [[unroll]] for (uint w = 0; w < WAVES_N; w++) all += sums[w];
-    precise const float inv = 1.0 / all;
-    // each subgroup adds up its own stretch of positions
-    const uint per = (n - from + WAVES_N - 1) / WAVES_N;
-    const uint first = min(n, from + wave * per), last = min(n, first + per);
-    for (uint base = 0; base < p.hd / 2; base += 64) {
-        const uint c = base + lane;
-        precise vec2 a = vec2(0.0);
-        if (c < p.hd / 2) {
-            uint j = first;
-            for (; j + 4 <= last; j += 4) { // four loads in flight
-                vec2 v[4];
-                [[unroll]] for (uint i = 0; i < 4; i++) v[i] = vec2(p.v.v[(slot_of(t, j + i) * p.nkv + kh) * (p.hd / 2) + c]);
-                [[unroll]] for (uint i = 0; i < 4; i++) a += s[j + i] * v[i];
+    // what the stretches so far add up to, as multiples of exp(best)
+    precise vec2 got[HALVES];
+    [[unroll]] for (uint i = 0; i < HALVES; i++) got[i] = vec2(0.0);
+    precise float total = 0.0;
+    float best = -3.4e38;
+    for (uint lo = from; lo < n; lo += MAXP) {
+        const uint hi = min(n, lo + MAXP);
+        float mx = best;
+        for (uint j = lo + me; j < hi; j += LANES_ALL) {
+            const uint kb = (slot_of(t, j) * p.nkv + kh) * (p.hd / 4);
+            precise float a = 0.0;
+            uint i = 0;
+            for (; i + 8 <= p.hd / 4; i += 8) { // eight loads in flight
+                vec4 qv[8], kv[8];
+                [[unroll]] for (uint l = 0; l < 8; l++) {
+                    const uint c = qb + (i + l) * 4;
+                    qv[l] = vec4(p.q.v[c], p.q.v[c + 1], p.q.v[c + 2], p.q.v[c + 3]);
+                    kv[l] = vec4(p.k.v[kb + i + l]);
+                }
+                [[unroll]] for (uint l = 0; l < 8; l++) a += dot(qv[l], kv[l]);
             }
-            for (; j < last; j++) a += s[j] * vec2(p.v.v[(slot_of(t, j) * p.nkv + kh) * (p.hd / 2) + c]);
+            for (; i < p.hd / 4; i++) {
+                const vec4 qv = vec4(p.q.v[qb + i * 4], p.q.v[qb + i * 4 + 1], p.q.v[qb + i * 4 + 2], p.q.v[qb + i * 4 + 3]);
+                a += dot(qv, vec4(p.k.v[kb + i]));
+            }
+            a *= scale;
+            s[j - lo] = a;
+            mx = max(mx, a);
         }
-        part[me] = a;
+        mx = subgroupMax(mx);
+        if (lane == 0) tops[wave] = mx;
         barrier();
-        if (wave == 0 && c < p.hd / 2) {
-            [[unroll]] for (uint w = 1; w < WAVES_N; w++) a += part[w * 64 + lane];
-            a *= inv;
-            p.o.v[qb + 2 * c] = a.x; p.o.v[qb + 2 * c + 1] = a.y;
+        [[unroll]] for (uint w = 0; w < WAVES_N; w++) mx = max(mx, tops[w]);
+        precise float sum = 0.0;
+        for (uint j = lo + me; j < hi; j += LANES_ALL) { const float e = exp(s[j - lo] - mx); s[j - lo] = e; sum += e; }
+        sum = subgroupAdd(sum);
+        if (lane == 0) sums[wave] = sum;
+        barrier();
+        precise float all = 0.0;
+        [[unroll]] for (uint w = 0; w < WAVES_N; w++) all += sums[w];
+        precise const float fade = exp(best - mx);
+        total = total * fade + all;
+        best = mx;
+        // each subgroup adds up its own stretch of positions
+        const uint per = (hi - lo + WAVES_N - 1) / WAVES_N;
+        const uint first = min(hi, lo + wave * per), last = min(hi, first + per);
+        for (uint base = 0; base < p.hd / 2; base += 64) {
+            const uint c = base + lane;
+            precise vec2 a = vec2(0.0);
+            if (c < p.hd / 2) {
+                uint j = first;
+                for (; j + 8 <= last; j += 8) { // eight loads in flight
+                    vec2 v[8];
+                    [[unroll]] for (uint i = 0; i < 8; i++) v[i] = vec2(p.v.v[(slot_of(t, j + i) * p.nkv + kh) * (p.hd / 2) + c]);
+                    [[unroll]] for (uint i = 0; i < 8; i++) a += s[j + i - lo] * v[i];
+                }
+                for (; j < last; j++) a += s[j - lo] * vec2(p.v.v[(slot_of(t, j) * p.nkv + kh) * (p.hd / 2) + c]);
+            }
+            part[me] = a;
+            barrier();
+            if (wave == 0 && c < p.hd / 2) {
+                [[unroll]] for (uint w = 1; w < WAVES_N; w++) a += part[w * 64 + lane];
+                got[base / 64] = got[base / 64] * fade + a;
+            }
+            barrier();
         }
-        barrier();
+    }
+    if (wave != 0) return;
+    if (LONG == 1 && far.y > far.x) {
+        const uint width = p.hd + 2;
+        for (uint g = far.x / SEG; g <= (far.y - 1) / SEG; g++) {
+            const uint at = ((t * p.nh + h) * p.segs + g) * width;
+            const float mx = max(best, uintBitsToFloat(p.picks.v[at]));
+            precise const float fade = exp(best - mx), more = exp(uintBitsToFloat(p.picks.v[at]) - mx);
+            total = total * fade + uintBitsToFloat(p.picks.v[at + 1]) * more;
+            [[unroll]] for (uint i = 0; i < HALVES; i++) {
+                const uint c = i * 64 + lane;
+                if (c < p.hd / 2) got[i] = got[i] * fade + vec2(uintBitsToFloat(p.picks.v[at + 2 + 2 * c]), uintBitsToFloat(p.picks.v[at + 3 + 2 * c])) * more;
+            }
+            best = mx;
+        }
+    }
+    precise const float inv = 1.0 / total;
+    for (uint c = lane; c < p.hd / 2; c += 64) {
+        precise const vec2 a = got[c / 64] * inv;
+        p.o.v[qb + 2 * c] = a.x; p.o.v[qb + 2 * c + 1] = a.y;
     }
 }

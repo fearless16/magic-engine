@@ -1,0 +1,156 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#pragma use_vulkan_memory_model
+#define WAVES
+#include "common.glsl"
+#include "far.glsl"
+// Attention over the older part of a long text on the matrix cores.  All heads
+// of all rows that share a key head read the same keys and values, so 16 of
+// them go at once.  One workgroup does SEG positions for 16 queries of one key
+// head and writes, per query, the highest score, the sum of the weights and
+// the weighted values; attn.comp puts the parts together.
+//
+// Sums are f32.  Where a row sees less than others in its 16, its weights are
+// zero, so its result does not depend on which rows share the pass.
+layout(push_constant, scalar) uniform P {
+    F32 q; F16x4 k; F16 v; RwF32 parts; Pass ps; uint nh; uint nkv; uint hd;
+    uint window; uint rows; uint segs;
+} p;
+const uint WAVES_CM = 16;             // subgroups of 32 lanes that share SEG
+const uint HD = 128;                 // values per head
+const uint DB = HD / 16;
+const uint TILES = SEG / WAVES_CM / 16;
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared float16_t qs[16 * HD];
+shared float16_t turned[WAVES_CM * 256];
+shared float acc[WAVES_CM * 256];
+shared uvec2 sees[16];
+shared float tops[WAVES_CM * 16];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID, me = wave * 32 + lane;
+    // What this lane owns: of the left factor 8 values of row `row` from `half8`,
+    // of the right factor and the result 8 values of column `row`.
+    const uint row = lane & 15, half8 = lane / 16 * 8;
+    const uint g = p.nh / p.nkv, kh = gl_WorkGroupID.z, q0 = gl_WorkGroupID.x * 16;
+    const uint past = p.ps.past;
+    const uint first = p.window != 0 && past + 1 > p.window ? (past + 1 - p.window + FINE - 1) / FINE * FINE / SEG : 0;
+    const uint seg = first + gl_WorkGroupID.y;
+
+    for (uint i = me; i < 16 * HD; i += LANES_ALL) {
+        const uint qi = q0 + i / HD;
+        qs[i] = qi < p.rows * g ? float16_t(p.q.v[(qi / g * p.nh + kh * g + qi % g) * HD + i % HD]) : float16_t(0.0);
+    }
+    if (me < 16) {
+        const uint t = (q0 + me) / g;
+        sees[me] = t < p.rows ? far_part(p.ps.pos[t] + 1, p.window) : uvec2(0);
+    }
+    barrier();
+    MA q[DB];
+    [[unroll]] for (uint d = 0; d < DB; d++) coopMatLoad(q[d], qs, d * 16, HD, gl_CooperativeMatrixLayoutRowMajor);
+    uvec2 see[8];
+    [[unroll]] for (uint e = 0; e < 8; e++) see[e] = sees[half8 + e];
+
+    // scores [query][position]: one position and 8 queries per lane
+    const float scale = inversesqrt(float(HD));
+    const uint base = seg * SEG + wave * TILES * 16;
+    MC s[TILES];
+    float mx[8], sc[TILES * 8];
+    [[unroll]] for (uint e = 0; e < 8; e++) mx[e] = -3.4e38;
+    [[unroll]] for (uint i = 0; i < TILES; i++) {
+        const uint j = base + i * 16 + row;
+        f16vec4 w[DB * 2];
+        [[unroll]] for (uint d = 0; d < DB * 2; d++) w[d] = f16vec4(0.0);
+        if (j < past) {
+            const uint at = (p.ps.slots[j] * p.nkv + kh) * (HD / 4) + half8 / 4;
+            [[unroll]] for (uint d = 0; d < DB * 2; d++) w[d] = p.k.v[at + d / 2 * 4 + d % 2];
+        }
+        s[i] = MC(0.0);
+        [[unroll]] for (uint d = 0; d < DB; d++) {
+            MB k;
+            [[unroll]] for (uint e = 0; e < 8; e++) k[e] = w[d * 2 + e / 4][e % 4];
+            s[i] = coopMatMulAdd(q[d], k, s[i]);
+        }
+        [[unroll]] for (uint e = 0; e < 8; e++) { sc[i * 8 + e] = s[i][e] * scale; if (j >= see[e].x && j < see[e].y) mx[e] = max(mx[e], sc[i * 8 + e]); }
+    }
+    [[unroll]] for (uint e = 0; e < 8; e++) {
+        const float m = subgroupClusteredMax(mx[e], 16);
+        if (row == 0) tops[wave * 16 + half8 + e] = m;
+    }
+    barrier();
+    [[unroll]] for (uint e = 0; e < 8; e++)
+        [[unroll]] for (uint w = 0; w < WAVES_CM; w++) mx[e] = max(mx[e], tops[w * 16 + half8 + e]);
+    barrier();
+
+    precise float sum[8];
+    [[unroll]] for (uint e = 0; e < 8; e++) sum[e] = 0.0;
+    MC o[DB];
+    [[unroll]] for (uint d = 0; d < DB; d++) o[d] = MC(0.0);
+    // The AMD driver crashes on this shader if this loop is unrolled, or if a
+    // matrix lives on across a barrier; hence the loop and `sc` and `fo`.
+    for (uint i = 0; i < TILES; i++) {
+        const uint j = base + i * 16;
+        // the weights as a left factor: one query and 8 positions per lane
+        [[unroll]] for (uint e = 0; e < 8; e++) {
+            const float16_t f = j + row >= see[e].x && j + row < see[e].y ? float16_t(exp(sc[i * 8 + e] - mx[e])) : float16_t(0.0);
+            turned[wave * 256 + (half8 + e) * 16 + row] = f;
+            sum[e] += float(f);
+        }
+        subgroupBarrier();
+        MA a;
+        [[unroll]] for (uint e = 0; e < 8; e++) a[e] = turned[wave * 256 + row * 16 + half8 + e];
+        subgroupBarrier();
+        uint at[8];
+        [[unroll]] for (uint e = 0; e < 8; e++) {
+            const uint k = j + half8 + e;
+            at[e] = k < past ? (p.ps.slots[k] * p.nkv + kh) * HD + row : 0xffffffffu;
+        }
+        float16_t w[DB * 8];
+        [[unroll]] for (uint d = 0; d < DB; d++)
+            [[unroll]] for (uint e = 0; e < 8; e++) w[d * 8 + e] = at[e] != 0xffffffffu ? p.v.v[at[e] + d * 16] : float16_t(0.0);
+        [[unroll]] for (uint d = 0; d < DB; d++) {
+            MB v;
+            [[unroll]] for (uint e = 0; e < 8; e++) v[e] = w[d * 8 + e];
+            o[d] = coopMatMulAdd(a, v, o[d]);
+        }
+    }
+
+    // [query][highest score, sum, values]
+    const uint width = HD + 2;
+    #define OUT(c) (((q0 + (c)) / g * p.nh + kh * g + (q0 + (c)) % g) * p.segs + seg) * width
+    [[unroll]] for (uint e = 0; e < 8; e++) {
+        const float m = subgroupClusteredAdd(sum[e], 16);
+        if (row == 0) tops[wave * 16 + half8 + e] = m;
+    }
+    barrier();
+    if (wave == 0 && row == 0) {
+        [[unroll]] for (uint e = 0; e < 8; e++) {
+            const uint c = half8 + e;
+            precise float all = 0.0;
+            [[unroll]] for (uint w = 0; w < WAVES_CM; w++) all += tops[w * 16 + c];
+            if (q0 + c < p.rows * g) {
+                p.parts.v[OUT(c)] = mx[e];
+                p.parts.v[OUT(c) + 1] = all;
+            }
+        }
+    }
+    float fo[HD / 2];
+    [[unroll]] for (uint d = 0; d < DB; d++) [[unroll]] for (uint e = 0; e < 8; e++) fo[d * 8 + e] = o[d][e];
+    [[unroll]] for (uint d = 0; d < DB; d++) {
+        [[unroll]] for (uint e = 0; e < 8; e++) acc[wave * 256 + (half8 + e) * 16 + row] = fo[d * 8 + e];
+        barrier();
+        for (uint i = me; i < 256; i += LANES_ALL) {
+            const uint c = i / 16;
+            precise float all = 0.0;
+            [[unroll]] for (uint w = 0; w < WAVES_CM; w++) all += acc[w * 256 + i];
+            if (q0 + c < p.rows * g) p.parts.v[OUT(c) + 2 + d * 16 + i % 16] = all;
+        }
+        barrier();
+    }
+}

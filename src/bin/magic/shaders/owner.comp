@@ -6,11 +6,20 @@
 #define WAVES
 #include "common.glsl"
 // Which lane holds which element of a matrix?  The Vulkan spec leaves it to
-// the driver, so the engine asks once and compares with what matmul_f16 needs.
-layout(push_constant, scalar) uniform P { F16 idx; OutU32 o; } p;
+// the driver, so the engine asks once and compares with what matmul_f16 and
+// attn_cm need: left factor, right factor, result.
+layout(push_constant, scalar) uniform P { F16 idx; OutU32 o; F32 wide; } p;
 void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c;
     coopMatLoad(a, p.idx.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-    const uint n = a.length();
-    [[unroll]] for (uint e = 0; e < 8; e++) p.o.v[gl_SubgroupInvocationID * 8 + e] = e < n ? uint(a[e]) : 9999u;
+    coopMatLoad(b, p.idx.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(c, p.wide.v, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    const uint at = gl_SubgroupInvocationID * 8;
+    [[unroll]] for (uint e = 0; e < 8; e++) {
+        p.o.v[at + e] = e < a.length() ? uint(a[e]) : 9999u;
+        p.o.v[256 + at + e] = e < b.length() ? uint(b[e]) : 9999u;
+        p.o.v[512 + at + e] = e < c.length() ? uint(c[e]) : 9999u;
+    }
 }

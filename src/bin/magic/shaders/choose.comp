@@ -1,0 +1,54 @@
+#version 460
+// Draws the next token from the likeliest ones only (top_k, top_p, min_p, in
+// that order and before the temperature, as llama.cpp does).  The draw depends
+// on the position and the seed alone, see noise.glsl.  One workgroup per row.
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+#include "noise.glsl"
+layout(push_constant, scalar) uniform P { F32 x; Pass ps; OutU32 o; uint n; uint stride; } p;
+const uint MOST = 64; // tokens to draw from, at most
+#include "best.glsl"
+shared vec2 best[MOST];
+shared float sums[WAVES_N];
+
+void main() {
+    const uint t = gl_WorkGroupID.x, at = t * p.stride;
+    const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
+    const uint want = p.ps.top_k == 0 ? MOST : min(p.ps.top_k, MOST);
+    scan(at, me, true, NONE);
+    for (uint k = 0; k < want; k++) { const vec2 b = take(at, me); if (me == 0) best[k] = b; }
+    barrier();
+    // what 100% is: the chosen ones, or everything
+    precise float all = 0.0;
+    if (p.ps.top_k == 0) {
+        const float most = scaled(p.ps, best[0].x);
+        uint i = me;
+        for (; i + 7 * LANES_ALL < p.n; i += 8 * LANES_ALL) {
+            float v[8];
+            [[unroll]] for (uint j = 0; j < 8; j++) v[j] = p.x.v[at + i + j * LANES_ALL];
+            [[unroll]] for (uint j = 0; j < 8; j++) all += exp(scaled(p.ps, v[j]) - most);
+        }
+        for (; i < p.n; i += LANES_ALL) all += exp(scaled(p.ps, p.x.v[at + i]) - most);
+        all = subgroupAdd(all);
+        if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = all;
+        barrier();
+        all = 0.0;
+        [[unroll]] for (uint w = 0; w < WAVES_N; w++) all += sums[w];
+    }
+    if (me != 0) return;
+    const float most = scaled(p.ps, best[0].x);
+    if (p.ps.top_k != 0) for (uint k = 0; k < want; k++) all += exp(scaled(p.ps, best[k].x) - most);
+    precise float mass = 0.0;
+    float win = -3.4e38;
+    uint id = floatBitsToUint(best[0].y);
+    for (uint k = 0; k < want; k++) {
+        const uint r = floatBitsToUint(best[k].y);
+        const float share = exp(scaled(p.ps, best[k].x) - most);
+        if (r == 0xffffffffu || k > 0 && (share < p.ps.min_p || p.ps.top_p > 0.0 && mass >= p.ps.top_p * all)) break;
+        mass += share;
+        const float v = noisy(p.ps, best[k].x, t, r);
+        if (v > win) { win = v; id = r; }
+    }
+    p.o.v[t] = id;
+}

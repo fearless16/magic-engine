@@ -1,0 +1,58 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "cores.glsl"
+// y[t] = act(W . x[t] + bias) for f16 weights of any size: RT x NT tiles of
+// the result per subgroup.
+layout(constant_id = 0) const uint RT = 4;
+layout(constant_id = 1) const uint NT = 4;
+layout(constant_id = 2) const uint HOW = 0;
+// what HOW says: 0 nothing, 1 gelu by tanh, 2 gelu by erf; then y is f16.
+// 3 writes f32, 4 adds to f32.
+layout(push_constant, scalar) uniform P {
+    F16 w; F32 bias; F16 x; RwF16 half_; RwF32 full;
+    uint cols;  // tiles of columns
+    uint xwide; uint ywide;
+} p;
+
+float act(float v) {
+    if (HOW == 1) {
+        // tanh of large numbers is no number on some GPUs
+        const float z = clamp(0.7978845608 * v * (1.0 + 0.044715 * v * v), -20.0, 20.0);
+        return 0.5 * v * (1.0 + tanh(z));
+    }
+    if (HOW == 2) {
+        // Abramowitz and Stegun 7.1.26, off by less than 1.5e-7
+        const float a = abs(v) * 0.7071067812, k = 1.0 / (1.0 + 0.3275911 * a);
+        const float e = 1.0 - ((((1.061405429 * k - 1.453152027) * k + 1.421413741) * k - 0.284496736) * k + 0.254829592) * k * exp(-a * a);
+        return 0.5 * v * (1.0 + sign(v) * e);
+    }
+    return v;
+}
+
+void main() {
+    const uint row = gl_SubgroupInvocationID & 15, half8 = gl_SubgroupInvocationID / 16 * 8;
+    const uint r0 = gl_WorkGroupID.y * RT, t0 = gl_WorkGroupID.x * NT;
+    MC s[RT * NT];
+    [[unroll]] for (uint i = 0; i < RT * NT; i++) s[i] = MC(0.0);
+    for (uint c = 0; c < p.cols; c++) {
+        MA a[RT];
+        MB b[NT];
+        [[unroll]] for (uint i = 0; i < RT; i++) coopMatLoad(a[i], p.w.v, ((r0 + i) * p.cols + c) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0; j < NT; j++) coopMatLoad(b[j], p.x.v, ((t0 + j) * p.xwide + c) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0; i < RT; i++)
+            [[unroll]] for (uint j = 0; j < NT; j++) s[i * NT + j] = coopMatMulAdd(a[i], b[j], s[i * NT + j]);
+    }
+    [[unroll]] for (uint i = 0; i < RT; i++) {
+        float bias[8];
+        [[unroll]] for (uint e = 0; e < 8; e++) bias[e] = p.bias.v[(r0 + i) * 16 + half8 + e];
+        [[unroll]] for (uint j = 0; j < NT; j++) {
+            const uint at = ((t0 + j) * p.ywide + r0 + i) * 256 + row * 16 + half8;
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                const float v = act(s[i * NT + j][e] + bias[e]);
+                if (HOW < 3) p.half_.v[at + e] = float16_t(v);
+                else if (HOW == 3) p.full.v[at + e] = v;
+                else p.full.v[at + e] += v;
+            }
+        }
+    }
+}

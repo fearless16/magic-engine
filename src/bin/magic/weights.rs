@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::loader::gguf::{GgufFileIndex, GgufTensorInfo, GgufValue, scan_gguf};
+use crate::mem;
 
 pub const LANES: usize = 64;
 
@@ -32,14 +33,15 @@ pub fn bf16_to_f32(h: u16) -> f32 {
 }
 
 pub fn f32_to_f16(v: f32) -> u16 {
-    // only used for small positive scales
-    let b = v.to_bits();
+    // too large becomes the largest number, not infinity
+    let b = v.abs().to_bits();
     let e = (b >> 23) as i32 - 127 + 15;
-    match e {
-        ..=0 => (v * 2f32.powi(24)).round() as u16,
+    let half = match e {
+        ..=0 => (v.abs() * 2f32.powi(24)).round() as u16,
         31.. => 0x7bff,
-        _ => (((e as u32) << 10) + ((b >> 12) & 0x7ff).div_ceil(2)) as u16,
-    }
+        _ => (((e as u32) << 10) + ((b >> 12) & 0x7ff).div_ceil(2)).min(0x7bff) as u16,
+    };
+    half | if v < 0.0 { 0x8000 } else { 0 }
 }
 
 /// How a matrix is stored: the exact types of the file format.
@@ -216,6 +218,13 @@ impl Raw {
     }
 }
 
+impl Raw {
+    /// The embedding of a token, if this is the matrix that holds them.
+    pub fn token(&self, tok: u32, out: &mut [f32]) -> io::Result<()> {
+        if self.read(tok as usize, out) { Ok(()) } else { Err(invalid("token outside the vocabulary")) }
+    }
+}
+
 /// All files of a model that comes in several, the first one first.
 pub fn parts(path: &Path) -> Vec<PathBuf> {
     let split = || {
@@ -240,11 +249,15 @@ pub struct Table {
 impl Table {
     const BLOCK: usize = 18; // f16 scale, 32 4-bit numbers
 
+    pub fn size(&self) -> u64 {
+        self.rows * (self.cols / 32 * Self::BLOCK) as u64
+    }
+
     /// Reads the whole table once in the background, so that Windows has it in
     /// memory that is free anyway; it gives it back when a program needs it.
     pub fn warm(&self) -> io::Result<()> {
-        let size = self.rows * (self.cols / 32 * Self::BLOCK) as u64;
-        let (free, total) = crate::mem::ram();
+        let size = self.size();
+        let (free, total) = mem::ram();
         if free < size + total / 4 {
             return Ok(()); // it would push out what other programs use
         }
@@ -299,6 +312,11 @@ impl Source {
             files.push((file.metadata()?.len(), file, tensors));
         }
         Ok(Source { files: files.into_iter().map(|(n, f, t)| (f, n, t)).collect(), idx })
+    }
+
+    /// Bytes of all files of the model.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.1).sum()
     }
 
     fn find(&self, name: &str) -> io::Result<(&File, u64, &GgufTensorInfo)> {
@@ -393,6 +411,31 @@ impl Source {
             return Err(invalid(format!("{name}: expected a matrix with rows of 32 values")));
         }
         Ok(Raw { kind: Kind::Q8, rows: dims[1], cols: dims[0], data: bf16_to_q8(&data) })
+    }
+
+    /// A matrix as f16, whatever its type is.  Exact for f16; scales times
+    /// whole numbers are rounded to 11 bits.
+    pub fn halves(&self, name: &str, rows: usize, cols: usize) -> io::Result<Vec<u16>> {
+        let (data, ty, dims) = self.bytes(name)?;
+        if dims.iter().product::<usize>() != rows * cols {
+            return Err(invalid(format!("{name}: is {dims:?}, but the model needs {rows} x {cols}")));
+        }
+        let two = |c: &[u8]| u16::from_le_bytes([c[0], c[1]]);
+        Ok(match ty {
+            0 => data.par_chunks_exact(4).map(|c| f32_to_f16(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect(),
+            1 => data.par_chunks_exact(2).map(two).collect(),
+            30 => data.par_chunks_exact(2).map(|c| f32_to_f16(bf16_to_f32(two(c)))).collect(),
+            _ => {
+                let raw = Raw { kind: Kind::of(ty).expect("`bytes` checked it"), rows, cols, data };
+                let mut out = vec![0u16; rows * cols];
+                out.par_chunks_mut(cols).enumerate().for_each(|(r, o)| {
+                    let mut row = vec![0f32; cols];
+                    raw.read(r, &mut row);
+                    o.iter_mut().zip(&row).for_each(|(o, v)| *o = f32_to_f16(*v));
+                });
+                out
+            }
+        })
     }
 
     /// `n` numbers.  The shaders trust the sizes, so a file that disagrees
@@ -660,8 +703,12 @@ mod tests {
 
     #[test]
     fn half_floats_survive_a_round_trip() {
-        for h in [0u16, 1, 0x03ff, 0x0400, 0x1234, 0x3c00, 0x3555, 0x7bff] {
+        for h in [0u16, 1, 0x03ff, 0x0400, 0x1234, 0x3c00, 0x3555, 0x7bff, 0x8001, 0xbc00, 0xfbff] {
             assert_eq!(f32_to_f16(f16_to_f32(h)), h);
+        }
+        // too large is the largest number, also just below the next power of two
+        for v in [65519.0, 65520.0, 65535.9, 65536.0, 1e9] {
+            assert_eq!((f32_to_f16(v), f32_to_f16(-v)), (0x7bff, 0xfbff), "{v}");
         }
     }
 

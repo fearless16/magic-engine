@@ -1,0 +1,137 @@
+#version 460
+// Long texts: a row does not look at everything any more, but at the 512
+// blocks of 4 tokens that fit it best, and at the tokens after the last whole
+// block.  A small query and key per token decide that.
+// MODE 0: keeps a row's key.  One workgroup per row.
+// MODE 1: normed and turned queries; and for a row that completes a block its
+//         key, the mean of its 4 tokens.  One per row.
+// MODE 2: scores all blocks and lists the best in text order.  One per row.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define WAVES
+#include "common.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint M = 1; // blocks per lane, at most
+layout(buffer_reference, scalar, buffer_reference_align = 2) restrict buffer RwF16 { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer Picks { uint v[]; };
+// Both have one key per slot.  Token keys are read once, so they may lie in
+// system memory; the keys of whole blocks are read by every row.
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Keys { RwF16 token; RwF16 block; };
+layout(push_constant, scalar) uniform P {
+    F32 y;      // [row][queries, key]
+    F32 norms;  // of the queries, of the keys
+    F32 rope;   // [position][turn][cos, sin]
+    Keys keys;  // of the token in a slot, and of the block it completes
+    RwF32 q;    // [row][head][D]
+    Picks picks; // [row][1 + BEST]: 0xffffffff for all blocks, else 0; the blocks
+    Pass ps;
+    uint turns; float eps;
+} p;
+const uint D = 128, HEADS = 4, BLOCK = 4, BEST = 512, FRONT = 32;
+shared uint part[WAVES_N];
+
+uint slot_of(uint t, uint j) { return j < p.ps.past ? p.ps.slots[j] : p.ps.anc[t * 64 + j - p.ps.past]; }
+
+// Sum over all lanes.
+uint total(uint v) {
+    v = subgroupAdd(v);
+    barrier();
+    if (gl_SubgroupInvocationID == 0) part[gl_SubgroupID] = v;
+    barrier();
+    v = 0;
+    [[unroll]] for (uint w = 0; w < WAVES_N; w++) v += part[w];
+    return v;
+}
+// Sum over the lanes before this one.
+uint before(uint v) {
+    const uint sum = subgroupAdd(v);
+    v = subgroupExclusiveAdd(v);
+    barrier();
+    if (gl_SubgroupInvocationID == 0) part[gl_SubgroupID] = sum;
+    barrier();
+    [[unroll]] for (uint w = 0; w < WAVES_N; w++) if (w < gl_SubgroupID) v += part[w];
+    return v;
+}
+
+// Unit size, gain, rotation of the first 64 values.  Two values per lane.
+vec2 turned(vec2 a, uint gain, uint pos) {
+    const uint i = gl_SubgroupInvocationID * 2;
+    precise const float sum = subgroupAdd(dot(a, a));
+    precise const vec2 v = a * inversesqrt(sum / float(D) + p.eps) * vec2(p.norms.v[gain + i], p.norms.v[gain + i + 1]);
+    // the partner of value i is i + 32 or i - 32, 16 lanes away
+    const vec2 other = subgroupShuffle(v, gl_SubgroupInvocationID ^ 16);
+    if (i >= 2 * FRONT) return v;
+    precise vec2 o;
+    [[unroll]] for (uint e = 0; e < 2; e++) {
+        const uint f = (i + e) % FRONT, r = (pos * p.turns + f) * 2;
+        o[e] = i < FRONT ? v[e] * p.rope.v[r] - other[e] * p.rope.v[r + 1] : other[e] * p.rope.v[r + 1] + v[e] * p.rope.v[r];
+    }
+    return o;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID, me = gl_SubgroupID * 64 + lane;
+    const uint width = (HEADS + 1) * D, own = p.ps.slot[t] * D, pos = p.ps.pos[t];
+    if (MODE == 0) {
+        if (me < 64) [[unroll]] for (uint e = 0; e < 2; e++) p.keys.token.v[own + lane * 2 + e] = float16_t(p.y.v[t * width + HEADS * D + lane * 2 + e]);
+        return;
+    }
+    if (MODE == 1) {
+        [[unroll]] for (uint h = 0; h < HEADS; h++) {
+            const uint at = t * width + h * D + lane * 2, to = (t * HEADS + h) * D + lane * 2;
+            const vec2 o = turned(vec2(p.y.v[at], p.y.v[at + 1]), 0, pos);
+            p.q.v[to] = o.x;
+            p.q.v[to + 1] = o.y;
+        }
+        if (pos % BLOCK != BLOCK - 1) return;
+        precise vec2 a = vec2(0.0);
+        [[unroll]] for (uint i = 0; i < BLOCK; i++) {
+            const uint at = slot_of(t, pos + 1 - BLOCK + i) * D + lane * 2;
+            a += vec2(p.keys.token.v[at], p.keys.token.v[at + 1]);
+        }
+        a = turned(a / float(BLOCK), D, pos + 1 - BLOCK);
+        p.keys.block.v[own + lane * 2] = float16_t(a.x);
+        p.keys.block.v[own + lane * 2 + 1] = float16_t(a.y);
+        return;
+    }
+    const uint blocks = (pos + 1) / BLOCK, list = t * (1 + BEST);
+    if (blocks <= BEST) {
+        if (me == 0) p.picks.v[list] = 0xffffffffu;
+        return;
+    }
+    // Every lane takes `mine` blocks that follow each other, so the lanes in
+    // order are the text in order.
+    const uint mine = (blocks + LANES_ALL - 1) / LANES_ALL, first = me * mine;
+    uint s[M]; // bits of the score + 1; 0 for no block.  Scores are never negative, so bits sort like numbers
+    for (uint r = 0; r < mine; r++) {
+        s[r] = 0;
+        const uint b = first + r;
+        if (b >= blocks) continue;
+        const uint at = slot_of(t, b * BLOCK + BLOCK - 1) * D;
+        precise vec4 a = vec4(0.0);
+        for (uint i = 0; i < D; i++) {
+            const float k = p.keys.block.v[at + i];
+            const uint q = t * HEADS * D + i;
+            a += k * vec4(p.q.v[q], p.q.v[q + D], p.q.v[q + 2 * D], p.q.v[q + 3 * D]);
+        }
+        a = max(a, vec4(0.0));
+        precise const float sum = a.x + a.y + a.z + a.w;
+        s[r] = floatBitsToUint(sum) + 1;
+    }
+    // the highest level that at least BEST blocks reach
+    uint cut = 0;
+    [[unroll]] for (int bit = 30; bit >= 0; bit--) {
+        uint n = 0;
+        for (uint r = 0; r < mine; r++) n += uint(s[r] >= (cut | 1u << bit));
+        if (total(n) >= BEST) cut |= 1u << bit;
+    }
+    uint more = 0, even = 0;
+    for (uint r = 0; r < mine; r++) { more += uint(s[r] > cut); even += uint(s[r] == cut); }
+    // blocks exactly at that level fill up what is left, the earliest first
+    const uint left = BEST - total(more), rank = before(even);
+    const uint take = rank < left ? min(even, left - rank) : 0;
+    uint to = list + 1 + before(more + take);
+    even = 0;
+    for (uint r = 0; r < mine; r++) if (s[r] > cut || s[r] == cut && even++ < take) p.picks.v[to++] = first + r;
+    if (me == 0) p.picks.v[list] = 0;
+}

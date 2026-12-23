@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "tiles.glsl"
+// x[t] += a mix of four rows of the position table.  Which ones and how much
+// of each comes from the CPU, so any way to stretch the table fits.
+struct Tap { uint at[4]; float share[4]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer Taps { Tap v[]; };
+layout(push_constant, scalar) uniform P { RwF32 x; F32 table; Taps taps; uint n; uint wide; } p;
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const Tap a = p.taps.v[t];
+    for (uint c = gl_LocalInvocationID.x; c < p.n; c += 64) {
+        float v = 0.0;
+        [[unroll]] for (uint i = 0; i < 4; i++) v = fma(p.table.v[a.at[i] * p.n + c], a.share[i], v);
+        p.x.v[place(t, c, p.wide)] += v;
+    }
+}

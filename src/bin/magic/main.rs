@@ -2,6 +2,7 @@
 //!
 //!   magic                      start the server with the first model that works
 //!   magic models               list models and whether the engine can run them
+//!   magic chat [model]         talk in the terminal
 //!   magic run <model> <text>   answer once in the terminal
 //!   magic serve [model]        OpenAI-compatible server on 127.0.0.1:8111
 //!   magic bench [model]        plain against guessed decoding, with a check
@@ -19,31 +20,39 @@ mod loader {
 #[path = "../../tokenizer.rs"]
 mod tokenizer;
 
-mod bench;
-mod draft;
-mod engine;
-mod flash;
-mod generate;
-mod gpu;
+// From the bottom up: a module only uses those in earlier lines.  The test at
+// the end of this file keeps it so.
+mod rows;
 mod json;
 mod mem;
-mod models;
-mod probe;
-mod qwen4;
-mod server;
-mod vk;
 mod weights;
+mod gpu;
+mod guess;
+mod image;
+mod vision;
+mod model;
+mod decode;
+mod chat;
+mod voice;
+mod session;
+mod settings;
+mod models;
+mod server;
+mod talk;
+mod bench;
+mod probe;
 
-use std::io::{self, Write};
+use std::io;
 
-use generate::{Message, Session};
-use gpu::Sampling;
+use session::Session;
+use settings::{Line, Settings};
 
 const HELP: &str = "\
 magic - CPU + GPU inference engine
 
   magic                      start the server with the first model that works
   magic models               list models and whether the engine can run them
+  magic chat [model]         talk in the terminal
   magic run <model> <text>   answer once in the terminal
   magic serve [model]        OpenAI-compatible server
   magic bench [model] [name] plain against guessed decoding, with a check;
@@ -56,116 +65,96 @@ magic - CPU + GPU inference engine
                              how good the drafter's guesses are on that text
   magic probe                memory and compute limits of this machine
 
-Options:
-  --port <n>     server port (8111)
-  --host <ip>    server address (127.0.0.1, this machine only)
-  --ctx <n>      context length in tokens (4096, at most 6900)
-  --temp <x>     temperature for `run` (0 = most likely token)
-  --max <n>      most tokens to generate for `run` (1024)
-  --no-think     ask the model to skip its thinking part
+Options, also as lines `name = value` in a file magic.ini:
+";
 
-<model> is part of a file name, or a path. Models are looked up in
-MAGIC_MODELS, ~/models and ./models.";
+const FILES: &str = "
+Without `--config <file>` it is the magic.ini in this folder, else the one in
+your home folder.
 
-pub struct Args {
-    words: Vec<String>,
-    port: u16,
-    host: String,
-    ctx: usize,
-    temp: f32,
-    max: usize,
-    think: bool,
+An option counts more than the file. <model> is part of a file name, or a path.
+Models are looked up in the folders of `models` or MAGIC_MODELS, then in
+~/models and ./models.";
+
+fn help() -> String {
+    format!("{HELP}{}{FILES}", settings::help())
 }
 
 fn bad(m: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, m)
 }
 
-fn args() -> io::Result<Args> {
-    let mut a = Args { words: Vec::new(), port: 8111, host: "127.0.0.1".into(), ctx: 4096, temp: 0.0, max: 1024, think: true };
-    let mut it = std::env::args().skip(1);
-    while let Some(w) = it.next() {
-        let mut val = || it.next().ok_or_else(|| bad(format!("{w} needs a value")));
-        fn num<T: std::str::FromStr>(w: &str, v: String) -> io::Result<T> {
-            v.parse().map_err(|_| bad(format!("{w}: '{v}' is not a valid number")))
-        }
-        match w.as_str() {
-            "--port" => a.port = num(&w, val()?)?,
-            "--host" => a.host = val()?,
-            "--ctx" => a.ctx = num::<usize>(&w, val()?)?.max(256),
-            "--temp" => a.temp = num(&w, val()?)?,
-            "--max" => a.max = num(&w, val()?)?,
-            "--no-think" => a.think = false,
-            "-h" | "--help" => a.words = vec!["help".into()],
-            o if o.starts_with("--") => return Err(bad(format!("unknown option {o}; see `magic help`"))),
-            _ => a.words.push(w),
-        }
-    }
-    Ok(a)
-}
-
-fn load(name: Option<&str>, ctx: usize) -> io::Result<(String, Session)> {
-    let m = models::find(name)?;
+fn load(set: &Settings, name: Option<&str>) -> io::Result<(String, Session)> {
+    let m = models::find(&set.folders(), name.or(set.model.as_deref()))?;
     eprintln!("loading {} ...", m.name);
     let t = std::time::Instant::now();
     let drafter = models::drafter(&m.path);
     if let Some(d) = &drafter {
         eprintln!("using the drafter {}", d.file_name().unwrap_or_default().to_string_lossy());
     }
-    let s = Session::load(&m.path, ctx, drafter.as_deref())?;
+    let mut vision = None;
+    if let Some((file, fine)) = models::vision(&m.path) {
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match fine {
+            Ok(()) => {
+                eprintln!("it can see pictures, with {name}");
+                vision = Some(file);
+            }
+            Err(e) => eprintln!("it cannot see pictures, {name}: {e}"),
+        }
+    }
+    let mut s = Session::load(&m.path, set.ctx, drafter.as_deref(), vision.as_deref())?;
     eprintln!(
         "ready in {:.1} s on {}: {:.2} GB of GPU memory, up to {} guesses per pass, context {} tokens",
         t.elapsed().as_secs_f64(),
-        s.eng.gpu_name(),
-        s.eng.vram_used() as f64 / 1e9,
-        s.guesses,
-        s.eng.ctx()
+        s.dec.model.gpu().name,
+        s.dec.model.gpu().vram_used() as f64 / 1e9,
+        s.dec.guesses,
+        s.dec.model.facts().ctx
     );
+    s.usual.sampling.temperature = set.temp.unwrap_or(s.usual.sampling.temperature);
+    s.usual.max = set.max.unwrap_or(s.usual.max);
+    s.usual.effort = set.think.unwrap_or(s.usual.effort);
     Ok((m.name, s))
 }
 
-/// "2,2 1,4" as numbers.
-fn pairs(w: &[&str]) -> Vec<(u32, u32)> {
-    w.iter().filter_map(|s| s.split_once(',')).filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect()
+/// "1 2 4" as numbers.
+fn numbers(w: &[&str]) -> io::Result<Vec<u32>> {
+    w.iter().map(|s| s.parse().map_err(|_| bad(format!("{s} is not a number")))).collect()
 }
 
 fn real_main() -> io::Result<()> {
-    let a = args()?;
+    let line = Line::read(std::env::args().skip(1))?;
+    let w: Vec<&str> = line.words.iter().map(String::as_str).collect();
+    if w == ["help"] {
+        println!("{}", help());
+        return Ok(());
+    }
+    let set = line.settings()?;
     rayon::ThreadPoolBuilder::new().num_threads(mem::threads()).build_global().map_err(io::Error::other)?;
-    let w: Vec<&str> = a.words.iter().map(String::as_str).collect();
+    let session = |name: Option<&str>| load(&set, name).map(|(_, s)| s);
     match w.as_slice() {
-        [] | ["serve"] => server::run(load(None, a.ctx)?, &a.host, a.port),
-        ["serve", m] => server::run(load(Some(m), a.ctx)?, &a.host, a.port),
-        ["models"] => models::print(),
-        ["probe"] => probe::run(),
-        ["probe", spv, kind, splits @ ..] if weights::Kind::named(kind).is_some() => probe::kernel(spv, weights::Kind::named(kind).expect("checked"), &pairs(splits)),
-        ["probe", spv, splits @ ..] => probe::kernel(spv, weights::Kind::Q4K, &pairs(splits)),
-        ["bench"] => bench::run(load(None, a.ctx)?.1, ""),
-        ["bench", m] | ["bench", m, "profile"] => bench::run(load(Some(m), a.ctx)?.1, ""),
-        ["bench", m, only] => bench::run(load(Some(m), a.ctx)?.1, only),
-        ["guess", m, file] => bench::guess(load(Some(m), a.ctx)?.1, file),
-        ["check", m, file] => bench::check_ids(load(Some(m), a.ctx)?.1, file),
-        ["check", m, file, text @ ..] if !text.is_empty() => bench::check(load(Some(m), a.ctx)?.1, &text.join(" "), file),
+        [] | ["serve"] => server::run(load(&set, None)?, &set.host, set.port),
+        ["serve", m] => server::run(load(&set, Some(m))?, &set.host, set.port),
+        ["chat"] => talk::chat(load(&set, None)?),
+        ["chat", m] => talk::chat(load(&set, Some(m))?),
         ["run", m, text @ ..] if !text.is_empty() => {
-            let (_, mut s) = load(Some(m), a.ctx)?;
-            let p = s.chat(&[Message { role: "user", content: &text.join(" ") }], a.think)?;
-            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-            let tok = s.tok.clone();
-            let mut u = s.voice(true, a.think);
-            let mut out = io::stdout();
-            let st = s.generate(&p, a.max, Sampling { temperature: a.temp, seed }, |t| {
-                let _ = write!(out, "{}", u.push(&tok, t));
-                out.flush().is_ok()
-            })?;
-            println!("{}", u.finish());
-            eprintln!("\n{} tokens, {:.0} tok/s, {:.2} tokens per GPU pass", st.new, st.speed(), st.per_pass());
-            Ok(())
+            // short and always the same, unless asked for otherwise
+            let mut set = set.clone();
+            set.temp.get_or_insert(0.0);
+            set.max.get_or_insert(1024);
+            talk::once(load(&set, Some(m))?.1, &text.join(" "))
         }
-        ["help"] => {
-            println!("{HELP}");
-            Ok(())
-        }
-        _ => Err(bad(format!("did not understand that\n\n{HELP}"))),
+        ["models"] => models::print(&set.folders()),
+        ["probe"] => probe::run(),
+        ["probe", spv, kind, parts @ ..] => probe::kernel(spv, weights::Kind::named(kind).ok_or_else(|| bad(format!("{kind} is not a weight type")))?, &numbers(parts)?),
+        ["bench"] => bench::run(session(None)?, ""),
+        ["bench", m] | ["bench", m, "profile"] => bench::run(session(Some(m))?, ""),
+        ["bench", m, only] => bench::run(session(Some(m))?, only),
+        ["guess", m, file] => bench::guess(session(Some(m))?, file),
+        ["check", m, file] => bench::check_ids(session(Some(m))?, file),
+        ["check", m, file, text @ ..] if !text.is_empty() => bench::check(session(Some(m))?, &text.join(" "), file),
+        _ => Err(bad(format!("did not understand that\n\n{}", help()))),
     }
 }
 
@@ -173,5 +162,54 @@ fn main() {
     if let Err(e) = real_main() {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// The modules in the order they are declared above.
+    fn layers() -> Vec<&'static str> {
+        let own = include_str!("main.rs").lines().take_while(|l| !l.starts_with("#[cfg(test)]"));
+        own.filter_map(|l| l.trim_start_matches("pub ").strip_prefix("mod ")?.strip_suffix(';')).collect()
+    }
+
+    fn sources(at: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(at).expect("folder").map(|e| e.expect("entry").path()) {
+            if e.is_dir() {
+                sources(&e, out);
+            } else if e.extension().is_some_and(|x| x == "rs") {
+                out.push(e);
+            }
+        }
+    }
+
+    /// Everything only knows what is below it, so any part can be changed or
+    /// tested without the ones above.
+    #[test]
+    fn modules_only_use_the_ones_below() {
+        let layers = layers();
+        assert!(layers.len() > 12, "{layers:?}");
+        let place = |name: &str| layers.iter().position(|l| *l == name);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/magic");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        let mut wrong = Vec::new();
+        for f in files {
+            let inside = f.strip_prefix(&root).expect("below the root");
+            let first = inside.components().next().expect("a name").as_os_str().to_string_lossy();
+            let Some(own) = place(first.trim_end_matches(".rs")) else { continue };
+            let text = std::fs::read_to_string(&f).expect("text");
+            // an import of several at once would hide from the search below
+            assert!(!text.contains(concat!("crate::", "{")), "{}: one `use` per module", inside.display());
+            for part in text.split("crate::").skip(1) {
+                let used: String = part.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if place(&used).is_some_and(|at| at > own) {
+                    wrong.push(format!("{} uses {used}", inside.display()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

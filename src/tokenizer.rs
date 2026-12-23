@@ -7,6 +7,8 @@ use unicode_categories::UnicodeCategories;
 use crate::loader::gguf::{GgufFileIndex, GgufValue};
 
 const TOKEN_TYPE_NORMAL: i64 = 1;
+#[cfg(test)]
+const TOKEN_TYPE_CONTROL: i64 = 3;
 const TOKEN_TYPE_BYTE: i64 = 6;
 
 #[derive(Debug, Clone)]
@@ -76,6 +78,16 @@ impl Gpt2BpeTokenizer {
             _ => {}
         }
         Ok(tokenizer)
+    }
+
+    /// For tests: a token per byte, then these control tokens.
+    #[cfg(test)]
+    pub fn of_bytes(control: &[&str]) -> Self {
+        let mut tokens: Vec<String> = gpt2_byte_encoder().iter().map(char::to_string).collect();
+        let mut types = vec![TOKEN_TYPE_NORMAL; tokens.len()];
+        tokens.extend(control.iter().map(|s| s.to_string()));
+        types.resize(tokens.len(), TOKEN_TYPE_CONTROL);
+        Self::new(tokens, Vec::new(), types, None, None, false).expect("a byte tokenizer")
     }
 
     fn new(
@@ -190,6 +202,25 @@ impl Gpt2BpeTokenizer {
     /// Like `encode`, but never adds a BOS token: for text inside a prompt.
     pub fn encode_part(&self, text: &str) -> io::Result<Vec<usize>> {
         let mut token_ids = Vec::new();
+        for (piece, special) in self.pieces(text) {
+            match special {
+                Some(token_id) => token_ids.push(token_id),
+                None => self.encode_ordinary(piece, &mut token_ids)?,
+            }
+        }
+        Ok(token_ids)
+    }
+
+    /// Text in which nothing is a control token, whatever it looks like.
+    pub fn encode_plain(&self, text: &str) -> io::Result<Vec<usize>> {
+        let mut token_ids = Vec::new();
+        self.encode_ordinary(text, &mut token_ids)?;
+        Ok(token_ids)
+    }
+
+    /// Cuts text at its control tokens, which come with their ID.
+    pub fn pieces<'a>(&self, text: &'a str) -> Vec<(&'a str, Option<usize>)> {
+        let mut pieces = Vec::new();
         let mut special_start = [false; 256];
         for (token, _) in &self.special_tokens {
             if let Some(&byte) = token.as_bytes().first() {
@@ -206,8 +237,8 @@ impl Gpt2BpeTokenizer {
                 .find(|(token, _)| !token.is_empty() && text[cursor..].starts_with(token.as_str()));
 
             if let Some((special, token_id)) = special {
-                self.encode_ordinary(&text[ordinary_start..cursor], &mut token_ids)?;
-                token_ids.push(*token_id);
+                pieces.push((&text[ordinary_start..cursor], None));
+                pieces.push((&text[cursor..cursor + special.len()], Some(*token_id)));
                 cursor += special.len();
                 ordinary_start = cursor;
             } else {
@@ -218,9 +249,8 @@ impl Gpt2BpeTokenizer {
                     .len_utf8();
             }
         }
-        self.encode_ordinary(&text[ordinary_start..], &mut token_ids)?;
-
-        Ok(token_ids)
+        pieces.push((&text[ordinary_start..], None));
+        pieces
     }
 
     pub fn decode(&self, token_ids: &[usize]) -> io::Result<String> {
@@ -269,7 +299,7 @@ impl Gpt2BpeTokenizer {
         if let Some(eos_token_id) = self.eos_token_id {
             stop_ids.push(eos_token_id);
         }
-        for name in ["<|im_end|>", "<|eot|>"] {
+        for name in ["<|im_end|>", "<|eot|>", "<|endoftext|>"] {
             if let Some(id) = self.token_id(name)
                 && !stop_ids.contains(&id)
             {
@@ -790,10 +820,10 @@ mod tests {
         let (mut tokens, mut types) = byte_vocabulary();
         let im_start = tokens.len();
         tokens.push("<|im_start|>".to_string());
-        types.push(3);
+        types.push(TOKEN_TYPE_CONTROL);
         let im_end = tokens.len();
         tokens.push("<|im_end|>".to_string());
-        types.push(3);
+        types.push(TOKEN_TYPE_CONTROL);
         let tokenizer = Gpt2BpeTokenizer::new(
             tokens,
             Vec::new(),

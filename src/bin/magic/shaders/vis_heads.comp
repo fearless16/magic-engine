@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+#include "tiles.glsl"
+// Cuts 16 rows of queries, keys and values into one head each and turns
+// queries and keys by the angles of their patch.  Every head gets whole tiles;
+// what is over stays zero.  Values lie on their side (value, patch), as the
+// left factor of attention wants them.
+layout(constant_id = 0) const uint BESIDE = 0; // pairs are neighbours, not halves
+layout(push_constant, scalar) uniform P {
+    F16 qkv; F32x2 turn; RwF16 q; RwF16 k; RwF16 v;
+    uint hd; uint heads; uint wide; uint tiles; // tiles of 16 patches
+} p;
+
+void main() {
+    const uint head = gl_WorkGroupID.y, r = gl_WorkGroupID.x, deep = (p.hd + 15) / 16;
+    const uint all = p.hd * p.heads, half_ = p.hd / 2;
+    const uint to = (head * p.tiles + r) * deep * 256;
+    for (uint i = gl_LocalInvocationIndex; i < deep * 256; i += LANES_ALL) {
+        const uint c = i / 16, row = i % 16, t = r * 16 + row;
+        const uint at = to + c / 16 * 256;
+        if (c >= p.hd) {
+            p.q.v[at + row * 16 + c % 16] = p.k.v[at + row * 16 + c % 16] = float16_t(0.0);
+            p.v.v[at + c % 16 * 16 + row] = float16_t(0.0);
+            continue;
+        }
+        const uint pair = BESIDE == 1 ? c / 2 : c % half_;
+        const bool second = BESIDE == 1 ? c % 2 == 1 : c >= half_;
+        const uint other = BESIDE == 1 ? c ^ 1 : (second ? c - half_ : c + half_);
+        const vec2 a = p.turn.v[t * half_ + pair]; // cos, sin
+        const vec2 by = second ? a : vec2(a.x, -a.y);
+        const uint b = head * p.hd;
+        p.q.v[at + row * 16 + c % 16] = float16_t(float(p.qkv.v[place(t, b + c, p.wide)]) * by.x + float(p.qkv.v[place(t, b + other, p.wide)]) * by.y);
+        p.k.v[at + row * 16 + c % 16] = float16_t(float(p.qkv.v[place(t, all + b + c, p.wide)]) * by.x + float(p.qkv.v[place(t, all + b + other, p.wide)]) * by.y);
+        p.v.v[at + c % 16 * 16 + row] = p.qkv.v[place(t, 2 * all + b + c, p.wide)];
+    }
+}

@@ -38,7 +38,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly b
     uint seed;
     float logit_scale;
     float logit_cap;  // soft limit of the logits, 0 = none
-    uint pad[3];
+    uint top_k;       // limits for choose.comp, 0 = none
+    float top_p;
+    float min_p;
     uint pos[64];     // position of each row
     uint slot[64];    // KV slot each row writes
     uint nanc[64];    // in-block ancestors, itself included

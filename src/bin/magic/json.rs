@@ -8,6 +8,8 @@ pub enum Value {
     Null,
     Bool(bool),
     Num(f64),
+    /// A number as it was written, if an f64 would change that.
+    Long(String),
     Str(String),
     Arr(Vec<Value>),
     Obj(Vec<(String, Value)>),
@@ -27,7 +29,11 @@ impl Value {
         if let Str(s) = self { Some(s) } else { None }
     }
     pub fn as_f64(&self) -> Option<f64> {
-        if let Num(n) = self { Some(*n) } else { None }
+        match self {
+            Num(n) => Some(*n),
+            Long(s) => s.parse().ok(),
+            _ => None,
+        }
     }
     pub fn as_u64(&self) -> Option<u64> {
         self.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u64)
@@ -83,6 +89,18 @@ fn quote(f: &mut fmt::Formatter, s: &str) -> fmt::Result {
     f.write_char('"')
 }
 
+impl Value {
+    /// With a space after every comma and colon, as models are used to it.
+    pub fn spaced(&self) -> String {
+        let list = |v: Vec<String>| v.join(", ");
+        match self {
+            Arr(a) => format!("[{}]", list(a.iter().map(Value::spaced).collect())),
+            Obj(o) => format!("{{{}}}", list(o.iter().map(|(k, v)| format!("{}: {}", Str(k.clone()), v.spaced())).collect())),
+            v => v.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -90,6 +108,7 @@ impl fmt::Display for Value {
             Bool(b) => write!(f, "{b}"),
             Num(n) if n.is_finite() => write!(f, "{n}"),
             Num(_) => f.write_str("null"),
+            Long(s) => f.write_str(s),
             Str(s) => quote(f, s),
             Arr(a) => {
                 f.write_str("[")?;
@@ -117,6 +136,15 @@ pub fn parse(s: &[u8]) -> Result<Value, String> {
     let v = p.value(0)?;
     p.space();
     if p.i < s.len() { Err(p.err("unexpected text after the value")) } else { Ok(v) }
+}
+
+/// The number rules of JSON are stricter than those of Rust.
+fn is_number(s: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (s, exp) = s.split_once(['e', 'E']).map_or((s, None), |(s, e)| (s, Some(e)));
+    let (whole, part) = s.split_once('.').map_or((s, None), |(w, p)| (w, Some(p)));
+    digits(whole) && (whole == "0" || !whole.starts_with('0')) && part.is_none_or(digits) && exp.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
 }
 
 struct Parser<'a> {
@@ -181,7 +209,9 @@ impl Parser<'_> {
                 while matches!(self.peek(), b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
                     self.i += 1;
                 }
-                self.s[from..self.i].parse().map(Num).map_err(|_| self.err("bad number"))
+                let s = &self.s[from..self.i];
+                let n = s.parse::<f64>().ok().filter(|_| is_number(s)).ok_or_else(|| self.err("bad number"))?;
+                Ok(if n.to_string() == s { Num(n) } else { Long(s.to_string()) })
             }
             _ => Err(self.err("unexpected character")),
         }
@@ -209,7 +239,7 @@ impl Parser<'_> {
         }
     }
     fn hex(&mut self) -> Result<u32, String> {
-        let h = self.s.get(self.i..self.i + 4).and_then(|h| u32::from_str_radix(h, 16).ok()).ok_or_else(|| self.err("bad \\u escape"))?;
+        let h = self.s.get(self.i..self.i + 4).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|h| u32::from_str_radix(h, 16).ok()).ok_or_else(|| self.err("bad \\u escape"))?;
         self.i += 4;
         Ok(h)
     }
@@ -242,9 +272,12 @@ impl Parser<'_> {
                         Some(b'u') => {
                             let mut c = self.hex()?;
                             if (0xd800..0xdc00).contains(&c) && self.s[self.i..].starts_with("\\u") {
+                                let back = self.i;
                                 self.i += 2;
-                                let lo = self.hex()?;
-                                c = 0x10000 + ((c - 0xd800) << 10) + (lo.wrapping_sub(0xdc00) & 0x3ff);
+                                match self.hex()? {
+                                    lo @ 0xdc00..0xe000 => c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00),
+                                    _ => self.i = back, // a character of its own
+                                }
                             }
                             out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
                         }
@@ -269,6 +302,18 @@ mod tests {
         let s = r#"{"a":[1,-2.5,true,null],"b":{"c":"x\"\\\n\u0001 ₹ 😀"}}"#;
         assert_eq!(parse(s.as_bytes()).unwrap().to_string(), s);
         assert_eq!(parse(br#" "\ud83d\ude00\u20b9" "#).unwrap(), Str("😀₹".into()));
+    }
+
+    #[test]
+    fn numbers_keep_every_digit() {
+        for s in ["12345678901234567890", "1.0", "-0.10", "1e5", "0.1234567890123456789", "7", "-3.25"] {
+            assert_eq!(parse(s.as_bytes()).unwrap().to_string(), s);
+        }
+        assert_eq!(parse(b"1.0").unwrap().as_u64(), Some(1));
+        for s in ["01", "1.", ".5", "+1", "1e", "--1", "1e+", "\"\\u+123\""] {
+            assert!(parse(s.as_bytes()).is_err(), "{s}");
+        }
+        assert_eq!(parse(br#""\ud83dx\ud83d\u0041""#).unwrap(), Str("\u{fffd}x\u{fffd}A".into()));
     }
 
     #[test]

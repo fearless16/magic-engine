@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "cores.glsl"
+// Attention in which every patch sees every patch, for QT * 16 queries of one
+// head per subgroup.  Scores never leave the registers: keys come 16 at a
+// time, and keys x queries gives every lane the scores of ONE query.  That is
+// also how a lane holds the right factor of values x weights, so the weights
+// go straight back into the matrix cores.  The highest score so far is only
+// known on the way; when it rises, what was added up is scaled down.
+layout(constant_id = 0) const uint QT = 2;
+layout(constant_id = 1) const uint DT = 5; // tiles per head
+layout(push_constant, scalar) uniform P {
+    F16 q; F16 k; F16 v; RwF16 y;
+    uint n;      // patches
+    uint tiles;  // of 16 patches
+    uint hd; uint ywide;
+} p;
+
+void main() {
+    const uint row = gl_SubgroupInvocationID & 15, half8 = gl_SubgroupInvocationID / 16 * 8;
+    const uint head = gl_WorkGroupID.y, q0 = gl_WorkGroupID.x * QT, base = head * p.tiles;
+    const float scale = inversesqrt(float(p.hd));
+    MB q[QT * DT];
+    MC o[QT * DT];
+    float top[QT], sum[QT];
+    [[unroll]] for (uint j = 0; j < QT; j++) {
+        top[j] = -3.0e38;
+        sum[j] = 0.0;
+        [[unroll]] for (uint d = 0; d < DT; d++) {
+            coopMatLoad(q[j * DT + d], p.q.v, ((base + q0 + j) * DT + d) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            o[j * DT + d] = MC(0.0);
+        }
+    }
+    const uint tiles = (p.n + 15) / 16;
+    for (uint i = 0; i < tiles; i++) {
+        MA k[DT], v[DT];
+        [[unroll]] for (uint d = 0; d < DT; d++) {
+            coopMatLoad(k[d], p.k.v, ((base + i) * DT + d) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(v[d], p.v.v, ((base + i) * DT + d) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        const uint seen = p.n - i * 16; // keys that are patches
+        [[unroll]] for (uint j = 0; j < QT; j++) {
+            MC s = MC(0.0);
+            [[unroll]] for (uint d = 0; d < DT; d++) s = coopMatMulAdd(k[d], q[j * DT + d], s);
+            float a[8], most = -3.0e38;
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                a[e] = half8 + e < seen ? s[e] * scale : -3.0e38;
+                most = max(most, a[e]);
+            }
+            most = max(top[j], max(most, subgroupShuffleXor(most, 16)));
+            const float less = exp(top[j] - most);
+            top[j] = most;
+            // rare after the first keys
+            if (subgroupAny(less < 1.0)) {
+                sum[j] *= less;
+                [[unroll]] for (uint d = 0; d < DT; d++) o[j * DT + d] = o[j * DT + d] * less;
+            }
+            MB w;
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                const float16_t f = float16_t(exp(a[e] - most));
+                w[e] = f;
+                sum[j] += float(f);
+            }
+            [[unroll]] for (uint d = 0; d < DT; d++) o[j * DT + d] = coopMatMulAdd(v[d], w, o[j * DT + d]);
+        }
+    }
+    [[unroll]] for (uint j = 0; j < QT; j++) {
+        const float all = 1.0 / (sum[j] + subgroupShuffleXor(sum[j], 16));
+        [[unroll]] for (uint d = 0; d < DT; d++)
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                const uint c = d * 16 + half8 + e;
+                if (c < p.hd) p.y.v[place((q0 + j) * 16 + row, head * p.hd + c, p.ywide)] = float16_t(o[j * DT + d][e] * all);
+            }
+    }
+}

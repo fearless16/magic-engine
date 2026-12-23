@@ -1,34 +1,15 @@
 #version 460
 // The K largest values of each row, largest first: (value, index) pairs.
-// Each of 1024 lanes scans its own stretch; the lane that wins a round looks
-// for its next best value.
 #extension GL_GOOGLE_include_directive : require
 #define WAVES
 #include "common.glsl"
 layout(constant_id = 0) const uint K = 16;
 layout(push_constant, scalar) uniform P { F32 x; Best o; uint n; uint stride; } p;
-shared vec2 top[WAVES_N];
+#include "best.glsl"
 
 void main() {
-    const uint t = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.x, at = t * p.stride;
     const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
-    float lim = 3.4e38; // values at or above this one are already out
-    float m = -3.4e38; uint id = 0;
-    for (uint i = me; i < p.n; i += LANES_ALL) { const float v = p.x.v[t * p.stride + i]; if (v > m) { m = v; id = i; } }
-    for (uint k = 0; k < K; k++) {
-        const float a = subgroupMax(m);
-        const uint w = subgroupMin(m == a ? gl_SubgroupInvocationID : 64u);
-        if (gl_SubgroupInvocationID == w) top[gl_SubgroupID] = vec2(m, uintBitsToFloat(id));
-        barrier();
-        uint best = 0;
-        [[unroll]] for (uint i = 1; i < WAVES_N; i++) if (top[i].x > top[best].x) best = i;
-        const vec2 b = top[best];
-        if (me == 0) p.o.v[t * K + k] = b;
-        if (floatBitsToUint(b.y) == id) {
-            lim = m; m = -3.4e38;
-           
-            for (uint i = me; i < p.n; i += LANES_ALL) { const float v = p.x.v[t * p.stride + i]; if (v < lim && v > m) { m = v; id = i; } }
-        }
-        barrier();
-    }
+    scan(at, me, true, NONE);
+    for (uint k = 0; k < K; k++) { const vec2 b = take(at, me); if (me == 0) p.o.v[t * K + k] = b; }
 }

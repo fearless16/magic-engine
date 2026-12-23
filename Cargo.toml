@@ -3,7 +3,7 @@ name = "magic-engine"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
-description = "Experimental storage-aware LLM inference engine"
+description = "Runs GGUF language models with the GPU and the CPU of one PC"
 license = "MIT"
 publish = false
 

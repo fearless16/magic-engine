@@ -204,7 +204,7 @@ pub struct Gpu {
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
-pub const PUSH_BYTES: u32 = 128;
+const PUSH_BYTES: u32 = 128;
 const N_QUERIES: u32 = 4096;
 const INDIRECT: u32 = 0x2;
 const COMPUTE: u32 = 0x800;
@@ -456,24 +456,29 @@ impl Gpu {
         unsafe { ck((self.f.begin)(c.cb, &b), "begin") }
     }
 
-    pub fn dispatch<T: Copy>(&self, c: &Cmd, p: Pipe, push: &T, n: [u32; 3]) {
-        const { assert!(size_of::<T>() <= PUSH_BYTES as usize) };
-        unsafe {
-            (self.f.c_bind)(c.cb, 1, p.0);
-            (self.f.c_push)(c.cb, self.layout, 0x20, 0, size_of::<T>() as u32, push as *const T as *const c_void);
-            (self.f.c_dispatch)(c.cb, n[0], n[1], n[2]);
-        }
+    /// Runs `n` workgroups.  Every shader here takes its arguments the same
+    /// way: addresses of buffers first, then numbers.
+    pub fn dispatch<const A: usize, const N: usize>(&self, c: &Cmd, p: Pipe, addrs: [u64; A], nums: [u32; N], n: [u32; 3]) {
+        self.bind(c, p, addrs, nums);
+        unsafe { (self.f.c_dispatch)(c.cb, n[0], n[1], n[2]) }
     }
 
     /// Like `dispatch`, with the three counts read from `args` at byte `at`
     /// when the GPU gets there.  Needs `barrier_args` after they are written.
-    pub fn dispatch_from<T: Copy>(&self, c: &Cmd, p: Pipe, push: &T, args: &Buf, at: u64) {
-        const { assert!(size_of::<T>() <= PUSH_BYTES as usize) };
+    pub fn dispatch_from<const A: usize, const N: usize>(&self, c: &Cmd, p: Pipe, addrs: [u64; A], nums: [u32; N], args: &Buf, at: u64) {
         assert!(at.is_multiple_of(4) && at + 12 <= args.size);
+        self.bind(c, p, addrs, nums);
+        unsafe { (self.f.c_indirect)(c.cb, args.buf, at) }
+    }
+
+    fn bind<const A: usize, const N: usize>(&self, c: &Cmd, p: Pipe, addrs: [u64; A], nums: [u32; N]) {
+        #[repr(C)]
+        struct Push<const A: usize, const N: usize>([u64; A], [u32; N]);
+        const { assert!(size_of::<Push<A, N>>() <= PUSH_BYTES as usize) };
+        let push = Push(addrs, nums);
         unsafe {
             (self.f.c_bind)(c.cb, 1, p.0);
-            (self.f.c_push)(c.cb, self.layout, 0x20, 0, size_of::<T>() as u32, push as *const T as *const c_void);
-            (self.f.c_indirect)(c.cb, args.buf, at);
+            (self.f.c_push)(c.cb, self.layout, 0x20, 0, size_of::<Push<A, N>>() as u32, &push as *const _ as *const c_void);
         }
     }
 

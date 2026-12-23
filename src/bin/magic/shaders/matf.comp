@@ -21,10 +21,12 @@ const uint EACH = 1 + BF16; // fours of columns per load
 void main() {
     const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
     const uint g = gl_WorkGroupID.y, t0 = gl_WorkGroupID.x * NT;
-    const uint loads = p.cols / (4 * EACH), per = loads / WAVES_N;
+    // every subgroup takes whole stretches of AHEAD loads, the last ones maybe none
+    const uint loads = p.cols / (4 * EACH), per = (loads / AHEAD + WAVES_N - 1) / WAVES_N * AHEAD;
+    const uint last = min(loads, (wave + 1) * per);
     precise float a[NT];
     [[unroll]] for (uint j = 0; j < NT; j++) a[j] = 0.0;
-    for (uint i = wave * per; i < (wave + 1) * per; i += AHEAD) {
+    for (uint i = wave * per; i < last; i += AHEAD) {
         uvec4 w[AHEAD];
         vec4 x[AHEAD * EACH * NT];
         [[unroll]] for (uint n = 0; n < AHEAD; n++) w[n] = p.w.v[(g * loads + i + n) * 64 + lane];

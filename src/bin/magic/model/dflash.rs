@@ -6,20 +6,39 @@
 use std::io;
 use std::path::Path;
 
-use crate::gpu::{Heads, Loader, MAX_ROWS, Mat, Pipes, Quant, Rec, Shape, Turn, WRITE, pass_bytes};
+use crate::gpu::{Acts, Buf, Cmd, Gpu, Heads, Input, Loader, Mat, Pass, Pipe, Pipes, Place, Quant, Tape, Turn, WRITE, spv};
+use crate::guess::{Step, TOP};
 use crate::loader::gguf::scan_gguf;
-use crate::vk::{Buf, Cmd, Pipe, Place};
+use crate::rows::MAX_ROWS;
 use crate::weights::{Source, bf16_to_f32, invalid, whole};
 
-/// Candidates per position; fixed in topk.comp.
-pub const TOP: usize = 16;
+/// What the drafter has to know about the model it was made for.
+pub struct Host<'a> {
+    pub layers: usize,
+    pub d: usize,
+    pub nh: usize,
+    pub hd: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub theta: f32,
+    pub head: &'a Mat,
+    pub kv_slots: usize,
+    /// Window of its layers that have one, and the slots of those.
+    pub near: (u32, usize),
+}
 
-/// The candidates of one position after the pending token.
-pub struct Step {
-    pub ids: [u32; TOP],
-    /// score[p][c]: candidate c after candidate p of the step before; the
-    /// first step only has row 0.
-    pub score: [[f32; TOP]; TOP],
+/// The places in GPU memory that the model and its drafter take turns in.
+#[derive(Clone, Copy)]
+pub struct Desk {
+    /// rows on their way through the layers
+    pub x: u64,
+    /// what a matrix made of them
+    pub y: u64,
+    /// what the next matrix gets
+    pub to: Input,
+    /// queries, and what attention makes of them
+    pub q: u64,
+    pub att: u64,
 }
 
 struct Conv {
@@ -41,11 +60,13 @@ struct Layer {
 }
 
 pub struct Flash {
+    /// Its cache uses the slots of the model's layers with a window.
+    pub near: bool,
     /// Rows of one block, the pending token included.
     pub block: usize,
     pub mask: u32,
-    pub pass: Buf,
-    pub cmd: Option<Cmd>,
+    pub pass: Pass,
+    cmd: Option<Cmd>,
     taps: Vec<usize>,
     d: usize,
     ffn: usize,
@@ -54,6 +75,8 @@ pub struct Flash {
     hd: usize,
     group: usize,
     rank: usize,
+    vocab: usize,
+    eps: f32,
     // reading the exact model
     fc: Mat,
     fc_norm: Buf,
@@ -77,29 +100,19 @@ pub struct Flash {
     top_pipe: Pipe,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DraftPush {
-    p: [u64; 4],
-    n: u32,
-    group: u32,
-    taps: u32,
-    dstride: u32,
-    eps: f32,
-    pad: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TopPush {
-    p: [u64; 2],
-    n: u32,
-    stride: u32,
-}
-
 const TAPS: usize = 2;
 
 impl Flash {
-    pub fn load(path: &Path, up: &mut Loader, p: &mut Pipes, s: &Shape, head: &Mat, kv_slots: usize) -> io::Result<Flash> {
+    /// The window of the drafter in this file, and the bytes that every
+    /// position leaves in its cache.
+    pub fn cache(path: &Path) -> io::Result<(usize, u64)> {
+        let src = Source::open(path, scan_gguf(path)?)?;
+        let bytes = src.int("block_count")? * src.int("attention.head_count_kv")? * src.int("attention.key_length")? * 4;
+        Ok((src.int("attention.sliding_window").unwrap_or(0), bytes as u64))
+    }
+
+    pub fn load(path: &Path, up: &mut Loader, p: &mut Pipes, s: &Host) -> io::Result<Flash> {
+        let (near_window, near_slots) = s.near;
         let src = Source::open(path, scan_gguf(path)?)?;
         let (d, nh, hd) = (src.int("embedding_length")?, src.int("attention.head_count")?, src.int("attention.key_length")?);
         let (nkv, ffn, n) = (src.int("attention.head_count_kv")?, src.int("feed_forward_length")?, src.int("block_count")?);
@@ -125,7 +138,9 @@ impl Flash {
         let mat = |name: &str, rows: usize, cols: usize| src.guesser_matrix(name)?.sized(name, rows, cols);
         let (qd, kd, dynamic) = (nh * hd, nkv * hd, d / group * TAPS * 2);
         let gpu = up.gpu;
-        let kv_bytes = (kv_slots * nkv * hd * 2) as u64;
+        // it can share the slots of the model's own layers with a window
+        let near = window > 0 && window <= near_window;
+        let kv_bytes = (if near { near_slots } else { s.kv_slots } * nkv * hd * 2) as u64;
         let mut kv = Vec::new();
         let mut layers = Vec::with_capacity(n);
         for l in 0..n {
@@ -157,12 +172,12 @@ impl Flash {
         let fc = up.mat(&[mat("fc.weight", d, taps.len() * d)?])?;
         let kv = up.mat(&kv)?;
         let hidden = up.mat(&[mat("selector_hidden.weight", rank, d)?])?;
-        for m in layers.iter().flat_map(|l| [&l.qkv, &l.wo, &l.gu, &l.wd, &l.around_attn.proj, &l.around_ffn.proj]).chain([&fc, &kv, &hidden, head]) {
+        for m in layers.iter().flat_map(|l| [&l.qkv, &l.wo, &l.gu, &l.wd, &l.around_attn.proj, &l.around_ffn.proj]).chain([&fc, &kv, &hidden, s.head]) {
             p.need(gpu, m, WRITE)?;
         }
-        for (mode, n) in [(0, d), (1, d), (0, nh * hd), (2, ffn)] {
-            p.need_quant(gpu, mode, n, false)?;
-            p.need_quant(gpu, mode, n, up.wide)?;
+        for (how, n) in [(Acts::Plain, d), (Acts::Normed, d), (Acts::Plain, nh * hd), (Acts::Silu, ffn)] {
+            p.need_quant(gpu, how, n, false)?;
+            p.need_quant(gpu, how, n, up.wide)?;
         }
         let (before, after) = (src.bf16("selector_predecessor.weight")?, src.bf16("selector_successor.weight")?);
         if before.len() != s.vocab * rank || after.len() != s.vocab * rank {
@@ -173,11 +188,12 @@ impl Flash {
         let floats = |n: usize| (block.next_multiple_of(16) * n * 4) as u64;
         let v = |n: u64| gpu.buffer(n, Place::Vram);
         let wide = (rows * (taps.len() * d) as u64, 256u32);
-        let spv = include_bytes!("shaders/draft.spv");
+        let steps = spv!("draft");
         Ok(Flash {
+            near,
             block,
             mask,
-            pass: gpu.buffer(pass_bytes(kv_slots), Place::VramMapped)?,
+            pass: Pass::new(gpu, s.kv_slots)?,
             cmd: None,
             fq: v(wide.0)?,
             fs: v(wide.0 / 4)?,
@@ -189,6 +205,8 @@ impl Flash {
             hd,
             group,
             rank,
+            vocab: s.vocab,
+            eps: s.eps,
             fc,
             fc_norm: up.floats(&src.vector("enc.output_norm.weight", d)?)?,
             kv,
@@ -203,9 +221,9 @@ impl Flash {
             logits: v(floats(s.vocab))?,
             top: gpu.buffer(floats(TOP * 2), Place::Readback)?,
             gate: gpu.buffer(floats(rank), Place::Readback)?,
-            norm_pipe: gpu.pipeline(spv, 64, &[0, 0, 0, wide.1])?,
-            conv_pipe: [gpu.pipeline(spv, 64, &[1, 0, 0, wide.1])?, gpu.pipeline(spv, 64, &[1, 1, 0, wide.1])?],
-            top_pipe: gpu.pipeline(include_bytes!("shaders/topk.spv"), 64, &[TOP as u32, 0, 0, 1024])?,
+            norm_pipe: gpu.pipeline(steps, 64, &[0, 0, 0, wide.1])?,
+            conv_pipe: [gpu.pipeline(steps, 64, &[1, 0, 0, wide.1])?, gpu.pipeline(steps, 64, &[1, 1, 0, wide.1])?],
+            top_pipe: gpu.pipeline(spv!("topk"), 64, &[TOP as u32, 0, 0, 1024])?,
         })
     }
 
@@ -216,102 +234,119 @@ impl Flash {
     }
 
     /// Notes what enters layer `l` of the exact model, if the drafter wants it.
-    pub fn tap(&self, r: &Rec, l: usize, x: u64) {
+    pub fn tap(&self, r: &Tape, l: usize, x: u64) {
         for k in (0..self.taps.len()).filter(|&k| self.taps[k] == l) {
             let at = (k * self.d) as u64;
-            r.quant_to(0, false, Quant { x, n: self.d, stride: self.d, ..Default::default() }, [self.fq.addr + at, self.fs.addr + at / 4], self.taps.len() * self.d);
+            let to = Input { half: 0, ints: self.fq.addr + at, scales: self.fs.addr + at / 4 };
+            r.quant(Acts::Plain, false, Quant { x, n: self.d, stride: self.d, ..Default::default() }, to, self.taps.len() * self.d);
         }
     }
 
-    fn heads(&self, l: &Layer, nh: usize) -> Heads {
-        Heads { nh, nkv: self.nkv, hd: self.hd, window: l.window, turn: Turn::Halves, qk_norm: l.norms.addr + 2 * self.d as u64 * 4, k: l.k.addr, v: l.v.addr }
+    fn heads(&self, l: &Layer, nh: usize, desk: Desk, ps: u64) -> Heads {
+        Heads { nh, nkv: self.nkv, hd: self.hd, window: l.window, turn: Turn::Halves, qk_norm: l.norms.addr + 2 * self.d as u64 * 4, q: desk.q, att: desk.att, k: l.k.addr, v: l.v.addr, ps }
     }
 
     /// Part of the exact pass: every row leaves its keys and values in the
     /// drafter's cache too, in the slots the exact model uses for it.
-    pub fn inject(&self, r: &mut Rec) {
-        let y = r.w.y.addr;
-        r.mul_from(WRITE, &self.fc, self.fq.addr, self.fs.addr, y, self.d);
+    pub fn inject(&self, r: &mut Tape, desk: Desk, ps: u64) {
+        let y = desk.y;
+        r.mul(WRITE, &self.fc, Input { half: 0, ints: self.fq.addr, scales: self.fs.addr }, y, self.d);
         r.mark("drafter input");
-        r.quant(1, Quant { x: y, n: self.d, stride: self.d, gain: self.fc_norm.addr, ..Default::default() });
+        r.input(&self.kv, Acts::Normed, Quant { x: y, n: self.d, stride: self.d, gain: self.fc_norm.addr, ..Default::default() }, desk.to);
         r.mark("drafter input");
         let each = 2 * self.nkv * self.hd;
         let all = each * self.layers.len();
-        r.mul(WRITE, &self.kv, y, all);
+        r.mul(WRITE, &self.kv, desk.to, y, all);
         r.mark("drafter input");
         for (i, l) in self.layers.iter().enumerate() {
-            r.split(y + (i * each * 4) as u64, all, self.heads(l, 0));
+            r.split(y + (i * each * 4) as u64, all, self.heads(l, 0, desk, ps));
         }
         r.mark("drafter input");
     }
 
-    /// The pass that guesses: `block` rows, the first one is the pending token.
-    pub fn record(&self, r: &mut Rec, head: &Mat, vocab: usize) -> io::Result<()> {
-        let (g, c, w, d, t) = (r.g, r.c, r.w, self.d, r.t);
+    /// Guesses the rows after `past` positions, which use these cache slots.
+    /// Row 0 of the desk is the pending token, the others are masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&mut self, g: &Gpu, p: &Pipes, head: &Mat, rope: u64, desk: Desk, past: usize, slots: &[u32]) -> io::Result<()> {
+        // every row of the block sees all of it
+        self.pass.after(past);
+        slots.iter().enumerate().for_each(|(i, &slot)| self.pass.row(i, past + i, slot, slots));
+        if self.cmd.is_none() {
+            let c = g.cmd()?;
+            self.record(&mut Tape { g, c: &c, p, rope, ps: self.pass.addr(), t: self.block as u32, eps: self.eps, stamps: None }, desk, head)?;
+            self.cmd = Some(c);
+        }
+        g.run(self.cmd.as_ref().expect("recorded above"))
+    }
+
+    fn record(&self, r: &mut Tape, desk: Desk, head: &Mat) -> io::Result<()> {
+        let (d, t) = (self.d, r.t);
         let (qd, kv) = (self.nh * self.hd, 2 * self.nkv * self.hd);
-        let (x, y) = (w.x.addr, w.y.addr);
+        let Desk { x, y, to, .. } = desk;
         let groups = d / self.group;
-        let push = |p: [u64; 4], eps: f32| DraftPush { p, n: d as u32, group: self.group as u32, taps: TAPS as u32, dstride: (groups * TAPS * 2) as u32, eps, pad: 0 };
+        let width = groups * TAPS * 2;
+        // one of the steps of draft.comp
+        let small = |r: &Tape, pipe: Pipe, p: [u64; 4], eps: f32| r.go(pipe, p, [d as u32, self.group as u32, TAPS as u32, width as u32, eps.to_bits()], [t, 1, 1]);
         // filter over this row and the one before; `side` 0 before a step, 1 after it
-        let conv = |c: &Cmd, k: &Conv, side: usize, from: u64, to: u64| {
+        let conv = |r: &Tape, k: &Conv, side: usize, from: u64, to: u64| {
             let base = k.base.addr + (side * TAPS * d * 4) as u64;
             let dynamic = self.dynamic.addr + (side * TAPS * groups * 4) as u64;
-            g.dispatch(c, self.conv_pipe[side], &push([from, base, dynamic, to], 0.0), [t, 1, 1]);
+            small(r, self.conv_pipe[side], [from, base, dynamic, to], 0.0);
         };
         let plain = |x: u64, n: usize| Quant { x, n, stride: n, ..Default::default() };
-        g.begin(c)?;
-        g.reset_stamps(c);
+        r.begin()?;
         for l in &self.layers {
-            for (k, gain) in [(&l.around_attn, l.norms.addr), (&l.around_ffn, l.norms.addr + d as u64 * 4)] {
-                g.dispatch(c, self.norm_pipe, &push([x, gain, 0, self.nn.addr], r.eps), [t, 1, 1]);
+            for (k, attends) in [(&l.around_attn, true), (&l.around_ffn, false)] {
+                let gain = l.norms.addr + if attends { 0 } else { d as u64 * 4 };
+                small(r, self.norm_pipe, [x, gain, 0, self.nn.addr], r.eps);
                 r.mark("draft");
-                r.quant(0, plain(self.nn.addr, d));
+                r.input(&k.proj, Acts::Plain, plain(self.nn.addr, d), to);
                 r.mark("draft");
-                r.mul(WRITE, &k.proj, self.dynamic.addr, groups * TAPS * 2);
+                r.mul(WRITE, &k.proj, to, self.dynamic.addr, width);
                 r.mark("draft");
-                conv(c, k, 0, self.nn.addr, self.mixed.addr);
+                conv(r, k, 0, self.nn.addr, self.mixed.addr);
                 r.mark("draft");
-                r.input(if gain == l.norms.addr { &l.qkv } else { &l.gu }, 0, plain(self.mixed.addr, d));
+                r.input(if attends { &l.qkv } else { &l.gu }, Acts::Plain, plain(self.mixed.addr, d), to);
                 r.mark("draft");
-                if gain == l.norms.addr {
-                    let h = self.heads(l, self.nh);
-                    r.mul(WRITE, &l.qkv, y, qd + kv);
+                if attends {
+                    let h = self.heads(l, self.nh, desk, self.pass.addr());
+                    r.mul(WRITE, &l.qkv, to, y, qd + kv);
                     r.mark("draft");
                     r.split(y, qd + kv, h);
                     r.mark("draft");
-                    r.attn(h);
+                    r.attn(h, 0);
                     r.mark("draft");
-                    r.input(&l.wo, 0, plain(w.att.addr, qd));
+                    r.input(&l.wo, Acts::Plain, plain(desk.att, qd), to);
                     r.mark("draft");
-                    r.mul(WRITE, &l.wo, y, d);
+                    r.mul(WRITE, &l.wo, to, y, d);
                 } else {
-                    r.mul(WRITE, &l.gu, y, 2 * self.ffn);
+                    r.mul(WRITE, &l.gu, to, y, 2 * self.ffn);
                     r.mark("draft");
-                    r.input(&l.wd, 2, Quant { x: y, n: self.ffn, stride: 2 * self.ffn, ..Default::default() });
+                    r.input(&l.wd, Acts::Silu, Quant { x: y, n: self.ffn, stride: 2 * self.ffn, ..Default::default() }, to);
                     r.mark("draft");
-                    r.mul(WRITE, &l.wd, y, d);
+                    r.mul(WRITE, &l.wd, to, y, d);
                 }
                 r.mark("draft");
-                conv(c, k, 1, y, x);
+                conv(r, k, 1, y, x);
                 r.mark("draft");
             }
         }
         let out = Quant { gain: self.out_norm.addr, ..plain(x, d) };
-        r.quant(1, out);
-        if head.wide {
-            r.input(head, 1, out);
+        r.input(&self.hidden, Acts::Normed, out, to);
+        if head.wide != self.hidden.wide {
+            r.input(head, Acts::Normed, out, to);
         }
         r.mark("draft");
-        r.mul(WRITE, head, self.logits.addr, vocab);
-        r.mul(WRITE, &self.hidden, self.gate.addr, self.rank);
+        r.mul(WRITE, head, to, self.logits.addr, self.vocab);
+        r.mul(WRITE, &self.hidden, to, self.gate.addr, self.rank);
         r.mark("draft");
-        g.dispatch(c, self.top_pipe, &TopPush { p: [self.logits.addr, self.top.addr], n: vocab as u32, stride: vocab as u32 }, [t, 1, 1]);
-        g.end(c)
+        r.go(self.top_pipe, [self.logits.addr, self.top.addr], [self.vocab as u32; 2], [t, 1, 1]);
+        r.g.end(r.c)
     }
 
     /// Scores the candidates of the last guessing pass, which started from the
     /// token `pending`.
-    pub fn lattice(&self, pending: u32) -> Vec<Step> {
+    pub fn steps(&self, pending: u32) -> Vec<Step> {
         let (top, gate) = (self.top.slice::<[u32; 2]>(), self.gate.slice::<f32>());
         let table = |t: &[u16], id: u32, out: &mut [f32]| {
             for (o, &h) in out.iter_mut().zip(&t[id as usize * self.rank..]) {

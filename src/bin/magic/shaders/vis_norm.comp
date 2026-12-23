@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+#include "tiles.glsl"
+// y = layernorm(x) * gain + bias, 16 rows at a time, four lanes per row.
+// More lanes per row are faster for small pictures (12 instead of 15 ms in
+// all) and much slower for the largest (norms take 38 instead of 9 ms).
+// `join` rows that follow each other can become one long row, for the step
+// that merges patches: value c of the k-th of them goes to k * apart + c * step.
+layout(push_constant, scalar) uniform P {
+    F32 x; F32 gain; F32 bias; RwF16 y;
+    uint n; uint wide; uint ywide; float eps; uint join; uint apart; uint step;
+} p;
+void main() {
+    const uint first = gl_SubgroupInvocationID % 4, row = gl_SubgroupInvocationID / 4, t = gl_WorkGroupID.x * 16 + row;
+    const uint tiles = (p.n + 15) / 16;
+    precise float sum = 0.0, two = 0.0;
+    for (uint k = first; k < tiles; k += 4) {
+        const uint at = tile(t, k * 16, p.wide) + row * 16;
+        [[unroll]] for (uint i = 0; i < 16; i++) if (k * 16 + i < p.n) sum += p.x.v[at + i];
+    }
+    const float mean = subgroupClusteredAdd(sum, 4) / float(p.n);
+    for (uint k = first; k < tiles; k += 4) {
+        const uint at = tile(t, k * 16, p.wide) + row * 16;
+        [[unroll]] for (uint i = 0; i < 16; i++) if (k * 16 + i < p.n) { const float v = p.x.v[at + i] - mean; two = fma(v, v, two); }
+    }
+    const float inv = inversesqrt(subgroupClusteredAdd(two, 4) / float(p.n) + p.eps);
+    const uint to = t / p.join, off = t % p.join * p.apart;
+    for (uint k = first; k < tiles; k += 4) {
+        const uint at = tile(t, k * 16, p.wide) + row * 16;
+        [[unroll]] for (uint i = 0; i < 16; i++) {
+            const uint c = k * 16 + i;
+            if (c < p.n) p.y.v[place(to, off + c * p.step, p.ywide)] = float16_t(fma((p.x.v[at + i] - mean) * inv, p.gain.v[c], p.bias.v[c]));
+        }
+    }
+}
