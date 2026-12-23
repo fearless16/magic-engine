@@ -94,7 +94,7 @@ fn calib_set(ctx: &Ctx) -> Vec<Vec<usize>> {
         }
     }
     for (key, prompt) in PROMPTS {
-        match crate::generated(&ctx.model, &ctx.tok, root, key, prompt) {
+        match crate::generated(&ctx.model, &ctx.tok, key, prompt) {
             Ok((mut t, _)) => {
                 t.truncate(SEG_CAP);
                 out.push(t);

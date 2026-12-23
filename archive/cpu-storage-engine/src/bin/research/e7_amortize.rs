@@ -108,7 +108,7 @@ pub fn prompts() -> Vec<String> {
 }
 
 fn self_corpus(ctx: &Ctx) -> io::Result<Vec<Seq>> {
-    let file = ctx.root.join("target").join("research-cache").join("e7_self_corpus.txt");
+    let file = crate::data_dir().join("e7_self_corpus.txt");
     let ps = prompts();
     let limit: usize = std::env::var("E7_PROMPTS").ok().and_then(|s| s.parse().ok()).unwrap_or(ps.len());
     if let Ok(s) = fs::read_to_string(&file) {
@@ -432,7 +432,7 @@ pub fn run(ctx: &Ctx) {
         println!("  decode_multi check: first {same}/{n} greedy tokens identical to single-stream decode");
     }
     // Out-of-distribution: the single-stream greedy generations of other prompts.
-    let dir = ctx.root.join("target").join("research-cache");
+    let dir = crate::data_dir();
     let ood_owned: Vec<Seq> = fs::read_dir(&dir)
         .map(|rd| {
             let mut v: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();

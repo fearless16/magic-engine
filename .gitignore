@@ -1,8 +1,11 @@
 /target/
+/archive/*/target/
 
 # Local model files
 /models/*
 !/models/.gitkeep
+/archive/*/models/*
+!/archive/*/models/.gitkeep
 
 *.gguf
 *.safetensors
@@ -14,3 +17,6 @@
 Thumbs.db
 .vscode/
 .idea/
+
+# personal settings
+/magic.ini

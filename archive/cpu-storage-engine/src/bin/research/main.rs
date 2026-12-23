@@ -90,6 +90,11 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Traces and trained drafters, in the main folder: run this program from there.
+pub fn data_dir() -> PathBuf {
+    Path::new("target").join("research-cache")
+}
+
 fn read_text(root: &Path, rel: &str) -> String {
     fs::read_to_string(root.join(rel)).unwrap_or_else(|_| format!("missing file {rel}"))
 }
@@ -102,11 +107,10 @@ fn cap(mut v: Vec<usize>) -> Vec<usize> {
 fn generated(
     model: &Model,
     tok: &Gpt2BpeTokenizer,
-    root: &Path,
     key: &str,
     prompt: &str,
 ) -> io::Result<(Vec<usize>, usize)> {
-    let dir = root.join("target").join("research-cache");
+    let dir = data_dir();
     fs::create_dir_all(&dir)?;
     let file = dir.join(format!("gen_{key}.txt"));
     let p = tok.encode(&tokenizer::render_qwen_chat_prompt(prompt))?;
@@ -142,7 +146,7 @@ fn build_corpus(model: &Model, tok: &Gpt2BpeTokenizer, root: &Path) -> io::Resul
         seg("calib_code", tok.encode(&read_text(root, "src/ops/softmax.rs"))?),
         gseg(
             "calib_gen",
-            generated(model, tok, root, "calib", "Explain how a hash table works and when it is slow.")?,
+            generated(model, tok, "calib", "Explain how a hash table works and when it is slow.")?,
         ),
     ];
     let eval = vec![
@@ -150,11 +154,11 @@ fn build_corpus(model: &Model, tok: &Gpt2BpeTokenizer, root: &Path) -> io::Resul
         seg("eval_code", tok.encode(&read_text(root, "src/ops/rope.rs"))?),
         gseg(
             "eval_gen_science",
-            generated(model, tok, root, "science", "Why is the sky blue? Answer in a short paragraph.")?,
+            generated(model, tok, "science", "Why is the sky blue? Answer in a short paragraph.")?,
         ),
         gseg(
             "eval_gen_code",
-            generated(model, tok, root, "code", "Write a Rust function that checks whether a number is prime.")?,
+            generated(model, tok, "code", "Write a Rust function that checks whether a number is prime.")?,
         ),
     ];
     Ok(Corpus { calib, eval })
@@ -292,7 +296,7 @@ fn main() -> io::Result<()> {
         "e8" => return e8_engine::run(Path::new(&args[2]), Path::new(args.get(3).map_or("target/research-cache/e7_06b_corpus.txt", |s| s.as_str())), &args.get(4).map_or("0,1,3,7,11,15".to_string(), |s| s.clone()).split(',').filter_map(|s| s.parse().ok()).collect::<Vec<usize>>()),
         "e7prompts" => { let ps = e7_server::distill_prompts(args[2].parse().unwrap()); std::fs::write(&args[3], ps.join("\n").replace("\r", " ") + "\n")?; println!("{} prompts", ps.len()); return Ok(()); }
         "e7distill" => return e7_server::distill(&args[2], Path::new(&args[3]), args.get(4).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX), args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0)),
-        "e7gen" => return e7_server::generate(&args[2], &root.join("target").join("research-cache").join(args.get(3).map_or("e7_27b", |s| s.as_str()))),
+        "e7gen" => return e7_server::generate(&args[2], &data_dir().join(args.get(3).map_or("e7_27b", |s| s.as_str()))),
         "e7file" => return e7_amortize::run_files(Path::new(&args[2]), args.get(3).map(Path::new), args.get(4).map_or("27B dense Q6_K (this model)", |s| s.as_str()), args.get(5).and_then(|s| s.parse().ok()).unwrap_or(22.9)),
         _ => {}
     }
