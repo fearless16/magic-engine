@@ -70,6 +70,12 @@ impl Pass {
         ps[ANC + i * MAX_ROWS..][..sees.len()].copy_from_slice(sees);
     }
 
+    /// The slots it has for the first `n` positions of the text.
+    #[cfg(test)]
+    pub fn kept(&self, n: usize) -> &[u32] {
+        &self.buf.slice::<u32>()[PAST..][..n]
+    }
+
     /// The text from position `at` on lies in these slots.
     pub fn keep(&self, at: usize, slots: &[u32]) {
         self.buf.slice::<u32>()[PAST + at..][..slots.len()].copy_from_slice(slots);
@@ -77,6 +83,7 @@ impl Pass {
 }
 
 /// Which cache slot holds which position, for layers that look equally far back.
+#[derive(Clone)]
 pub struct Slots {
     used: Vec<u32>,
     /// the next ones to use at the end
@@ -98,6 +105,21 @@ impl Slots {
     /// that the text can be cut without reading it again.
     pub fn new(slots: usize, keep: usize, window: usize) -> Slots {
         Slots { used: Vec::new(), free: (0..slots as u32).rev().collect(), from: 0, keep, window }
+    }
+
+    /// Slots in all.
+    pub fn count(&self) -> usize {
+        self.free.len() + self.used.len() - self.from
+    }
+
+    /// The rows of a cache, from its start, that hold all kept positions.
+    pub fn rows_used(&self) -> usize {
+        self.used[self.from..].iter().max().map_or(0, |&s| s as usize + 1)
+    }
+
+    /// Writes where the whole text lies into `pass`, which may hold another.
+    pub fn restore(&self, pass: &Pass) {
+        pass.keep(0, &self.used);
     }
 
     /// Positions a row looks at; 0 if no layer uses these slots.
@@ -141,10 +163,16 @@ impl Slots {
         keep
     }
 
+    /// Can the text be cut to `n` positions with all the next row looks at
+    /// still there?
+    pub fn reaches(&self, n: usize) -> bool {
+        n == 0 || self.from == 0 || n >= self.from + self.window
+    }
+
     /// Goes back to `n` positions.  False if the next row would look at
     /// positions that are gone; then nothing is left.
     pub fn truncate(&mut self, n: usize) -> bool {
-        let ok = n == 0 || self.from == 0 || n >= self.from + self.window;
+        let ok = self.reaches(n);
         let n = if ok { n } else { 0 };
         while self.used.len() > n {
             let s = self.used.pop().expect("not empty");

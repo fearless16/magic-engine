@@ -97,7 +97,7 @@ fn about_pictures(s: &Session, prompt: &str, list: &[json::Value]) -> io::Result
         Ok((at as usize, shelf.open(&std::fs::read(path)?)?))
     };
     let pictures = list.iter().map(open).collect::<io::Result<_>>()?;
-    s.chat(&[Message { pictures, ..Message::user(prompt) }], &[], Effort::Off)
+    s.words.chat(&[Message { pictures, ..Message::user(prompt) }], &[], Effort::Off)
 }
 
 fn read_cases(s: &Session, file: &str) -> io::Result<Vec<Case>> {
@@ -134,7 +134,7 @@ fn both_ways(s: &mut Session, prompt: &Prompt, max: usize, sm: Sampling, sum: &m
         s.dec.guesses = if mode == 0 { 0 } else { most };
         s.dec.mem = Memory::default(); // nothing carried over between runs
         s.dec.model.truncate(0)?;
-        let st = s.dec.generate(prompt, max, sm, |t, _| {
+        let st = s.dec.generate(prompt, max, sm, &|| true, |t, _| {
             out[mode].push(t);
             true
         });
@@ -155,11 +155,11 @@ fn steps(s: &Session, rows: usize) -> io::Result<()> {
 /// `magic check`: how often this engine picks the same next token as the text
 /// in `file`, which another engine wrote greedily for `prompt`.
 pub fn check(mut s: Session, prompt: &str, file: &str) -> io::Result<()> {
-    let p = s.chat(&[Message::user(prompt)], &[], Effort::Off)?;
+    let p = s.words.chat(&[Message::user(prompt)], &[], Effort::Off)?;
     let text = std::fs::read_to_string(file)?;
     let p = p.tokens;
     let mut ids = p.clone();
-    s.encode_more(text.trim_start(), &mut ids)?;
+    s.words.encode_more(text.trim_start(), &mut ids)?;
     let picks = s.dec.model.feed(&ids, Sampling::default())?;
     let n = ids.len() - p.len();
     let same = (p.len()..ids.len()).filter(|&i| picks[i - 1] == ids[i]).count();
@@ -178,11 +178,11 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
         let (p, whole) = (&c.start.tokens, c.whole());
         let ids = &whole.tokens;
         // the text of a prompt with pictures is not ours to compare, its length is
-        let ours: Vec<u32> = if c.start.pictures.is_empty() { s.tok.encode(&c.prompt)?.iter().map(|&t| t as u32).collect() } else { p.clone() };
+        let ours: Vec<u32> = if c.start.pictures.is_empty() { s.words.tok.encode(&c.prompt)?.iter().map(|&t| t as u32).collect() } else { p.clone() };
         let equal = ours == *p && c.long.is_none_or(|n| n == p.len());
         s.dec.model.truncate(0)?;
         let t = Instant::now();
-        let (_, picks) = s.dec.read(&whole, Sampling::default())?;
+        let (_, picks) = s.dec.read(&whole, Sampling::default(), &|| true)?;
         let read = ids.len() as f64 / t.elapsed().as_secs_f64();
         let off: Vec<String> = (p.len()..ids.len()).filter(|&i| picks[i - 1] != ids[i]).map(|i| {
             let at = i - p.len();
@@ -245,7 +245,14 @@ impl Replay {
             // whole batches, then back one by one
             m.feed(&new, Sampling::default())?;
             for (i, &t) in new.iter().enumerate().rev() {
-                m.truncate(p.len() + i)?;
+                let back = p.len() + i;
+                m.truncate(back)?;
+                // the model may have gone back further
+                let left = m.text().len();
+                if left < back {
+                    let all: Vec<u32> = p.iter().chain(&new).copied().collect();
+                    m.feed(&all[left..back], Sampling::default())?;
+                }
                 drafts.push(ask(m, t)?);
             }
             drafts.reverse();
@@ -380,7 +387,7 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
         for (name, prompts) in cases(&s)?.into_iter().filter(|c| c.0.contains(only)) {
             let mut sum = [Stats::default(); 2];
             for (i, p) in prompts.iter().enumerate() {
-                let ids = s.chat(std::slice::from_ref(p), &[], Effort::Off)?;
+                let ids = s.words.chat(std::slice::from_ref(p), &[], Effort::Off)?;
                 let (out, _) = both_ways(&mut s, &ids, NEW, Sampling { seed: 7 + i as u32, ..way }, &mut sum)?;
                 n += 1;
                 if out[0] == out[1] {

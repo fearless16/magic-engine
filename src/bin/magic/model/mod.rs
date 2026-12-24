@@ -4,6 +4,7 @@
 
 mod dense;
 mod dflash;
+mod park;
 mod qwen4;
 
 use std::io;
@@ -16,6 +17,12 @@ use crate::loader::gguf::{GgufFileIndex, scan_gguf};
 use crate::rows::{MAX_ROWS, Sampling, chain};
 use crate::vision::{Album, View};
 use crate::weights::invalid;
+
+/// Tokens between the places a long text can be cut back to.
+const EVERY: usize = 8192;
+
+/// The text of a parked copy, and the place and key of its pictures.
+type Copied<'a> = (&'a [u32], Vec<(usize, u128)>);
 
 /// What the rest of the program may know about a loaded model.
 #[derive(Clone, Copy)]
@@ -52,7 +59,8 @@ pub trait Model: Send {
     /// Keep `rows` of the last pass, in this order, as part of the text.
     fn commit(&mut self, tokens: &[u32], rows: &[usize]);
 
-    /// Forget everything after the first `n` tokens.
+    /// Forgets everything after the first `n` tokens, and more if the model
+    /// cannot stop exactly there; `text()` says what is left.  Runs no pass.
     fn truncate(&mut self, n: usize) -> io::Result<()>;
 
     /// Records the pass for `t` rows over the inputs of the last one, with a
@@ -79,6 +87,28 @@ pub trait Model: Send {
     /// The text will probably be cut back to where it ends now.
     fn remember(&mut self) {}
 
+    /// Sets a copy of the text aside in system memory; the text stays.  A
+    /// copy of a start of it is replaced, and the oldest go if memory is short.
+    /// Copy `keep` is wanted next: it never goes, and is the newest of the old
+    /// ones afterwards.
+    fn park(&mut self, _keep: Option<usize>) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// The text and the picture keys of every copy, oldest first.
+    fn parked(&self) -> Vec<Copied<'_>> {
+        Vec::new()
+    }
+
+    /// How many tokens `truncate(n)` would leave of the present text, or of
+    /// copy `copy` once it is resumed.  Runs nothing and changes nothing.
+    fn left(&self, copy: Option<usize>, n: usize) -> usize;
+
+    /// The text becomes that of copy `i`, which stays and is now the newest.
+    fn resume(&mut self, _i: usize) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Work for the background.  Call once, after the pass times have been measured.
     fn warm(&self) -> io::Result<()> {
         Ok(())
@@ -87,10 +117,21 @@ pub trait Model: Send {
     /// Runs a plain chain of tokens after the committed text and keeps it.
     /// Returns the model's next token after each one.
     fn feed(&mut self, tokens: &[u32], sm: Sampling) -> io::Result<Vec<u32>> {
+        self.feed_while(tokens, sm, &|| true)
+    }
+
+    /// The same, but asks `go_on` before every pass and ends early when it says
+    /// no.  What was fed until then is part of the text.
+    fn feed_while(&mut self, tokens: &[u32], sm: Sampling, go_on: &dyn Fn() -> bool) -> io::Result<Vec<u32>> {
         let mut next = Vec::with_capacity(tokens.len());
         for (i, ch) in tokens.chunks(MAX_ROWS).enumerate() {
-            // the next request most likely starts with the same prompt
-            if (i + 1) * MAX_ROWS >= tokens.len() {
+            if !go_on() {
+                break;
+            }
+            // the next request most likely starts with the same prompt, or
+            // goes back somewhere inside it
+            let past = self.text().len();
+            if (i + 1) * MAX_ROWS >= tokens.len() || past / EVERY != (past + ch.len()) / EVERY {
                 self.remember();
             }
             next.extend(self.forward(ch, &chain(ch.len()), sm)?);
@@ -115,8 +156,8 @@ struct Plan {
     /// 0: the usual one, `usize::MAX`: as much as possible
     ctx: usize,
     drafter: Option<PathBuf>,
-    /// GPU memory to leave for the encoder of pictures; 0: there is none
-    eyes: u64,
+    /// bytes of the encoder of pictures, (weights, work); zeros: there is none
+    eyes: (u64, u64),
 }
 
 struct Family {
@@ -129,7 +170,7 @@ struct Family {
     load: fn(Plan) -> io::Result<Box<dyn Model>>,
 }
 
-const FAMILIES: [Family; 2] = [dense::FAMILY, qwen4::FAMILY];
+const FAMILIES: [Family; 3] = [dense::FAMILY, qwen4::FAMILY, qwen4::DENSE_FAMILY];
 
 fn family(idx: &GgufFileIndex) -> Result<&'static Family, String> {
     let arch = idx.architecture().unwrap_or("unknown");
@@ -147,8 +188,8 @@ pub fn sees(idx: &GgufFileIndex) -> bool {
     family(idx).is_ok_and(|f| f.sees)
 }
 
-/// `eyes`: bytes of GPU memory that the encoder of pictures will need.
-pub fn load(path: &Path, ctx: usize, drafter: Option<&Path>, eyes: u64) -> io::Result<Box<dyn Model>> {
+/// `eyes`: what the encoder of pictures will need, see `Plan`.
+pub fn load(path: &Path, ctx: usize, drafter: Option<&Path>, eyes: (u64, u64)) -> io::Result<Box<dyn Model>> {
     let idx = scan_gguf(path)?;
     let f = family(&idx).map_err(invalid)?;
     (f.load)(Plan { path: path.into(), idx, ctx, drafter: drafter.map(Path::to_path_buf), eyes })

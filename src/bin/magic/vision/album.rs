@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use super::{Lens, Picture, View};
 use crate::image;
+use crate::mem;
 
 /// The pictures of a text, by the place of their first token.  Tokens, places
 /// and keys and values in the cache count one by one; positions do not: a
 /// picture is as long as its longer side.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Album(Vec<(usize, Arc<View>)>);
 
 impl Album {
@@ -28,6 +29,11 @@ impl Album {
         let gone = self.0.get(keep).map(|p| p.0);
         self.0.truncate(keep);
         gone
+    }
+
+    /// Bytes of what the model reads of them.
+    pub fn bytes(&self) -> u64 {
+        self.0.iter().map(|(_, v)| size_of_val(&v.vectors[..]) as u64).sum()
     }
 
     /// Place and key of every picture.
@@ -56,15 +62,22 @@ impl Album {
     }
 }
 
-/// Clients send the whole conversation every time, pictures included.
-const KEPT: usize = 16;
+impl Picture {
+    /// The memory it takes.
+    fn bytes(&self) -> usize {
+        size_of::<Picture>() + self.image.rgb.len()
+    }
+}
 
-/// Opens pictures, and keeps the last ones as the encoder wants them.
+/// Opens pictures, and keeps the last ones as the encoder wants them: clients
+/// send the whole conversation every time, pictures included.
 pub struct Shelf {
     lens: Lens,
     /// Keys must be hard to forge: a wrong match shows one picture as another.
     hash: [RandomState; 2],
     kept: Mutex<Vec<Arc<Picture>>>,
+    /// Bytes they may take together.
+    room: usize,
     /// Held from the file to the finished picture: a small file can claim
     /// a hundred million pixels, about a gigabyte on the way.
     desk: Mutex<()>,
@@ -72,7 +85,7 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn new(lens: Lens) -> Shelf {
-        Shelf { lens, hash: [RandomState::new(), RandomState::new()], kept: Mutex::default(), desk: Mutex::default() }
+        Shelf { lens, hash: [RandomState::new(), RandomState::new()], kept: Mutex::default(), room: mem::pictures(), desk: Mutex::default() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Picture>>> {
@@ -95,11 +108,15 @@ impl Shelf {
             return Ok(p);
         }
         let p = Arc::new(make(key)?);
-        let mut kept = self.lock();
-        if kept.len() == KEPT {
-            kept.remove(0);
+        // one larger than all the room is handed out and not kept
+        if p.bytes() <= self.room {
+            let mut kept = self.lock();
+            let mut taken: usize = kept.iter().map(|p| p.bytes()).sum();
+            while taken > self.room - p.bytes() {
+                taken -= kept.remove(0).bytes();
+            }
+            kept.push(p.clone());
         }
-        kept.push(p.clone());
         Ok(p)
     }
 
@@ -186,6 +203,31 @@ mod tests {
         assert_eq!(most.into_inner(), 1, "at the same time");
         // three good ones are kept, the damaged one is tried again each time
         assert_eq!(made.into_inner(), 3 + 4);
+        assert_eq!(shelf.lock().len(), 3);
+    }
+
+    #[test]
+    fn pictures_are_kept_by_their_bytes() {
+        let mut shelf = Shelf::new(crate::vision::tests::small());
+        let made = AtomicUsize::new(0);
+        let get = |shelf: &Shelf, key: u128, bytes: usize| {
+            let make = |key| {
+                made.fetch_add(1, SeqCst);
+                Ok(Picture { key, rows: 1, cols: 1, image: image::Image { w: 0, h: 0, rgb: vec![0; bytes] } })
+            };
+            assert_eq!(shelf.find(key, make).expect("a picture").key, key);
+        };
+        for i in (0..40).chain(0..40) {
+            get(&shelf, i, 100);
+        }
+        assert_eq!(made.load(SeqCst), 40);
+        let one = 100 + size_of::<Picture>();
+        shelf.room = 3 * one + 1;
+        shelf.lock().clear();
+        (0..5).for_each(|i| get(&shelf, i, 100));
+        assert_eq!(shelf.lock().iter().map(|p| p.key).collect::<Vec<_>>(), [2, 3, 4]);
+        // too large to keep: the others stay
+        get(&shelf, 9, 4 * one);
         assert_eq!(shelf.lock().len(), 3);
     }
 

@@ -7,12 +7,22 @@ use super::Guesser;
 
 /// Tokens it looks back, at most.
 pub const LONGEST: usize = 6;
-/// Entries kept before the memory starts over (about 300 MB).
+/// Entries kept at most (about 300 MB); the older half goes first.
 const LIMIT: usize = 3_000_000;
 
-#[derive(Default)]
+type Seen = HashMap<u64, Vec<(u32, u32)>>;
+
 pub struct Memory {
-    next: HashMap<u64, Vec<(u32, u32)>>,
+    /// New and used entries go here; full at half the limit, it becomes `old`.
+    young: Seen,
+    old: Seen,
+    limit: usize,
+}
+
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory { young: Seen::new(), old: Seen::new(), limit: LIMIT }
+    }
 }
 
 fn key(h: &[u32]) -> u64 {
@@ -24,12 +34,13 @@ impl Memory {
     /// each of them.
     pub fn learn(&mut self, text: &[u32], from: usize) {
         for i in from..text.len() {
-            if self.next.len() > LIMIT {
-                self.next.clear();
+            if self.young.len() >= self.limit / 2 {
+                self.old = std::mem::take(&mut self.young);
             }
             let (tok, before) = (text[i], &text[..i]);
             for n in 1..=LONGEST.min(i) {
-                let b = self.next.entry(key(&before[i - n..])).or_default();
+                let k = key(&before[i - n..]);
+                let b = self.young.entry(k).or_insert_with(|| self.old.remove(&k).unwrap_or_default());
                 // most recent first: the newest continuation wins ties
                 let c = match b.iter().position(|e| e.0 == tok) {
                     Some(at) => b.remove(at).1 + 1,
@@ -46,7 +57,8 @@ impl Memory {
 impl Guesser for Memory {
     fn after(&self, _: Option<usize>, p: f32, text: &[u32]) -> Vec<(usize, u32, f32)> {
         for n in (1..=LONGEST.min(text.len())).rev() {
-            if let Some(b) = self.next.get(&key(&text[text.len() - n..])) {
+            let k = key(&text[text.len() - n..]);
+            if let Some(b) = self.young.get(&k).or_else(|| self.old.get(&k)) {
                 let total: u32 = b.iter().map(|e| e.1).sum();
                 // a long match is worth more than a short one
                 let trust = n as f32 / (n as f32 + 0.5);
@@ -54,5 +66,32 @@ impl Guesser for Memory {
             }
         }
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_memory_forgets_the_oldest_and_keeps_what_was_used() {
+        let mut m = Memory { limit: 600, ..Memory::default() };
+        let knows = |m: &Memory, text: &[u32], next: u32| m.after(None, 1.0, text).iter().any(|g| g.1 == next);
+        m.learn(&[1, 2, 3], 0);
+        // many times what it holds, in pieces of 10 entries or less
+        for i in 0..2000u32 {
+            let recent = [10 * i + 100, 10 * i + 101, 10 * i + 102];
+            m.learn(&recent, 0);
+            assert!(knows(&m, &recent[..2], recent[2]));
+            if i >= 20 {
+                assert!(knows(&m, &[10 * (i - 20) + 100], 10 * (i - 20) + 101), "learned lately, at {i}");
+            }
+            if i % 20 == 0 {
+                m.learn(&[1, 2], 1);
+            }
+            assert!(m.young.len() + m.old.len() <= 606);
+        }
+        assert!(knows(&m, &[1], 2), "in use all along");
+        assert!(!knows(&m, &[100], 101), "long unused");
     }
 }

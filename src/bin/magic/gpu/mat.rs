@@ -43,6 +43,12 @@ impl Mat {
     }
 }
 
+/// A matrix whose parts have different weight types: matrices with the same
+/// columns, one below the other, each with the row it starts at.
+pub struct Tall {
+    pub parts: Vec<(Mat, usize)>,
+}
+
 /// Asks the GPU how it spreads a 16x16 matrix over 32 lanes.  The Vulkan spec
 /// leaves that open.  matmul_f16.comp needs lane r + 16h to hold 8 neighbours of
 /// row r in the left factor (first answer); attn_cm.comp also needs it to hold
@@ -83,18 +89,24 @@ pub struct Loader<'a> {
     pub wide: bool,
     /// Also the way attn_cm.comp needs.
     pub far: bool,
+    /// Where what it uploads goes.
+    pub place: Place,
     weights: u64,
 }
 
 impl<'a> Loader<'a> {
     pub fn new(gpu: &'a Gpu) -> io::Result<Loader<'a>> {
         let [wide, far] = matrix_cores(gpu)?;
-        Ok(Loader { stage: gpu.buffer(64 << 20, Place::Ram)?, up: gpu.cmd()?, wide, far, gpu, weights: 0 })
+        Ok(Loader { stage: gpu.buffer(64 << 20, Place::Ram)?, up: gpu.cmd()?, wide, far, gpu, place: Place::Vram, weights: 0 })
     }
 
     pub fn put(&mut self, data: &[u8]) -> io::Result<Buf> {
-        let b = self.gpu.buffer(data.len() as u64, Place::Vram)?;
-        self.gpu.upload(&self.up, &self.stage, &b, 0, data)?;
+        let b = self.gpu.buffer(data.len() as u64, self.place)?;
+        if self.place == Place::Ram {
+            b.slice::<u8>()[..data.len()].copy_from_slice(data);
+        } else {
+            self.gpu.upload(&self.up, &self.stage, &b, 0, data)?;
+        }
         Ok(b)
     }
 
@@ -133,6 +145,29 @@ impl<'a> Loader<'a> {
             return Err(invalid(format!("a matrix of {rows} x {cols} does not fit the matrix cores")));
         }
         self.wide_mat(&interleave_rows(kind, count * rows, cols, row), kind, count, rows, cols)
+    }
+
+    /// As `cores` for one matrix, but every row says its weight type: a new
+    /// part starts where the type changes, and only there.  As with `cores`,
+    /// `row` is also asked for rows past the last and gives no bytes there.
+    pub fn tall<'b>(&mut self, rows: usize, cols: usize, row: impl Fn(usize) -> (Kind, Option<&'b [u8]>) + Sync) -> io::Result<Tall> {
+        if rows == 0 {
+            return Err(invalid("a matrix without rows"));
+        }
+        let mut starts = vec![(row(0).0, 0)];
+        for r in 1..rows {
+            let (kind, before) = (row(r).0, starts[starts.len() - 1].0);
+            if kind == before {
+                continue;
+            }
+            if !r.is_multiple_of(LANES) {
+                return Err(invalid(format!("the weight type changes from {before:?} to {kind:?} at row {r}, which is no multiple of {LANES}")));
+            }
+            starts.push((kind, r));
+        }
+        let ends = starts.iter().skip(1).map(|s| s.1).chain([rows]);
+        let parts = starts.iter().zip(ends).map(|(&(kind, at), end)| Ok((self.cores(kind, 1, end - at, cols, |r| row(at + r).1)?, at)));
+        Ok(Tall { parts: parts.collect::<io::Result<_>>()? })
     }
 
     fn wide_mat(&mut self, data: &[u8], kind: Kind, count: usize, rows: usize, cols: usize) -> io::Result<Mat> {

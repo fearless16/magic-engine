@@ -19,8 +19,14 @@ layout(push_constant, scalar) uniform P {
     F32 q; F16x4 k; F16 v; RwF32 parts; Pass ps; uint nh; uint nkv; uint hd;
     uint window; uint rows; uint segs;
 } p;
-const uint WAVES_CM = 16;             // subgroups of 32 lanes that share SEG
-const uint HD = 128;                 // values per head
+// Built twice (build.sh): for heads of 128 values, and of 256.  Heads twice as
+// wide take half the subgroups, or their queries and sums would not fit into
+// 32 KB of shared memory.
+#ifndef HD_VALUE
+#define HD_VALUE 128
+#endif
+const uint HD = HD_VALUE;            // values per head
+const uint WAVES_CM = HD == 128 ? 16 : 8; // subgroups of 32 lanes that share SEG
 const uint DB = HD / 16;
 const uint TILES = SEG / WAVES_CM / 16;
 

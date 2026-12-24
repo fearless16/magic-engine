@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io;
 
+use rayon::prelude::*;
 use unicode_categories::UnicodeCategories;
 
 use crate::loader::gguf::{GgufFileIndex, GgufValue};
@@ -11,15 +12,27 @@ const TOKEN_TYPE_NORMAL: i64 = 1;
 const TOKEN_TYPE_CONTROL: i64 = 3;
 const TOKEN_TYPE_BYTE: i64 = 6;
 
+/// Words a thread takes at a time; a text with no more stays on the calling thread.
+const WORDS_PER_CHUNK: usize = 4096;
+/// A symbol that was joined into its left neighbour.
+const GONE: u32 = u32::MAX;
+
 #[derive(Debug, Clone)]
 pub struct Gpt2BpeTokenizer {
     tokens: Vec<String>,
     token_ids: HashMap<String, usize>,
-    merge_ranks: HashMap<(String, String), usize>,
+    /// Two symbols that join, to the rank and the joined symbol.
+    /// A symbol is a number: a token ID, or from `tokens.len()` on one of `extra`.
+    merge_ranks: HashMap<(u32, u32), (usize, u32)>,
+    /// Strings that occur in merges or for a byte but are no tokens.
+    extra: Vec<String>,
+    byte_symbols: [u32; 256],
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
     special_tokens: Vec<(String, usize)>,
     special_ids: HashSet<usize>,
+    /// The bytes a control token can start with.
+    special_start: [bool; 256],
     bos_token_id: Option<usize>,
     eos_token_id: Option<usize>,
     add_bos_token: bool,
@@ -125,6 +138,22 @@ impl Gpt2BpeTokenizer {
             }
         }
 
+        // every merge adds three symbols at most, and `GONE` is none of them
+        if tokens.len() as u64 + 3 * merges.len() as u64 + 256 >= u64::from(GONE) {
+            return Err(invalid_data("GGUF tokenizer vocabulary is too large"));
+        }
+        let byte_encoder = gpt2_byte_encoder();
+        let mut extra = Vec::new();
+        let mut extra_ids = HashMap::new();
+        let mut symbol = |text: &str| match token_ids.get(text) {
+            Some(&id) => id as u32,
+            None => *extra_ids.entry(text.to_string()).or_insert_with(|| {
+                extra.push(text.to_string());
+                (tokens.len() + extra.len() - 1) as u32
+            }),
+        };
+        let byte_symbols = std::array::from_fn(|byte| symbol(byte_encoder[byte].encode_utf8(&mut [0; 4])));
+
         let mut merge_ranks = HashMap::with_capacity(merges.len());
         for (rank, merge) in merges.into_iter().enumerate() {
             let (left, right) = merge.split_once(' ').ok_or_else(|| {
@@ -137,15 +166,15 @@ impl Gpt2BpeTokenizer {
                 return Err(invalid_data(format!("invalid GPT-2 BPE merge: {merge:?}")));
             }
 
-            let pair = (left.to_string(), right.to_string());
-            if merge_ranks.insert(pair, rank).is_some() {
+            let pair = (symbol(left), symbol(right));
+            let joined = symbol(&[left, right].concat());
+            if merge_ranks.insert(pair, (rank, joined)).is_some() {
                 return Err(invalid_data(format!(
                     "duplicate GPT-2 BPE merge: {merge:?}"
                 )));
             }
         }
 
-        let byte_encoder = gpt2_byte_encoder();
         let byte_decoder = byte_encoder
             .iter()
             .enumerate()
@@ -171,15 +200,24 @@ impl Gpt2BpeTokenizer {
         special_tokens.sort_by(|(left, _), (right, _)| {
             right.len().cmp(&left.len()).then_with(|| left.cmp(right))
         });
+        let mut special_start = [false; 256];
+        for (token, _) in &special_tokens {
+            if let Some(&byte) = token.as_bytes().first() {
+                special_start[usize::from(byte)] = true;
+            }
+        }
 
         Ok(Self {
             tokens,
             token_ids,
             merge_ranks,
+            extra,
+            byte_symbols,
             byte_encoder,
             byte_decoder,
             special_tokens,
             special_ids,
+            special_start,
             bos_token_id,
             eos_token_id,
             add_bos_token,
@@ -221,20 +259,17 @@ impl Gpt2BpeTokenizer {
     /// Cuts text at its control tokens, which come with their ID.
     pub fn pieces<'a>(&self, text: &'a str) -> Vec<(&'a str, Option<usize>)> {
         let mut pieces = Vec::new();
-        let mut special_start = [false; 256];
-        for (token, _) in &self.special_tokens {
-            if let Some(&byte) = token.as_bytes().first() {
-                special_start[usize::from(byte)] = true;
-            }
-        }
+        let bytes = text.as_bytes();
         let mut ordinary_start = 0;
         let mut cursor = 0;
-        while cursor < text.len() {
+        // Byte by byte is safe: a token is UTF-8, so its first byte never continues
+        // a character, and a match can only start and end between characters.
+        while let Some(skip) = bytes[cursor..].iter().position(|&b| self.special_start[usize::from(b)]) {
+            cursor += skip;
             let special = self
                 .special_tokens
                 .iter()
-                .filter(|_| special_start[usize::from(text.as_bytes()[cursor])])
-                .find(|(token, _)| !token.is_empty() && text[cursor..].starts_with(token.as_str()));
+                .find(|(token, _)| !token.is_empty() && bytes[cursor..].starts_with(token.as_bytes()));
 
             if let Some((special, token_id)) = special {
                 pieces.push((&text[ordinary_start..cursor], None));
@@ -242,11 +277,7 @@ impl Gpt2BpeTokenizer {
                 cursor += special.len();
                 ordinary_start = cursor;
             } else {
-                cursor += text[cursor..]
-                    .chars()
-                    .next()
-                    .expect("cursor is inside text")
-                    .len_utf8();
+                cursor += 1;
             }
         }
         pieces.push((&text[ordinary_start..], None));
@@ -309,48 +340,45 @@ impl Gpt2BpeTokenizer {
         stop_ids
     }
 
-    /// Joins neighbours, best rank first and leftmost first among equals.
-    /// A heap keeps this fast for words of any length.
-    fn merge(&self, symbols: &mut Vec<String>) {
+    /// Joins neighbours in `scratch.symbols`, best rank first and leftmost first
+    /// among equals. A heap keeps this fast for words of any length.
+    fn merge(&self, scratch: &mut Scratch) {
+        let Scratch { symbols, next, previous, heap, .. } = scratch;
         let count = symbols.len();
         // neighbours of every symbol; a joined symbol lives on in its left half
-        let mut next: Vec<usize> = (1..=count).collect();
-        let mut previous: Vec<usize> = (0..count).map(|i| i.wrapping_sub(1)).collect();
-        let mut heap = BinaryHeap::new();
-        let push = |heap: &mut BinaryHeap<_>, symbols: &[String], left: usize, right: usize| {
+        next.clear();
+        next.extend(1..=count);
+        previous.clear();
+        previous.extend((0..count).map(|i| i.wrapping_sub(1)));
+        heap.clear();
+        let push = |heap: &mut Heap, symbols: &[u32], left: usize, right: usize| {
             if right < count
-                && let Some(&rank) = self
-                    .merge_ranks
-                    .get(&(symbols[left].clone(), symbols[right].clone()))
+                && let pair = (symbols[left], symbols[right])
+                && let Some(&(rank, joined)) = self.merge_ranks.get(&pair)
             {
-                let length = symbols[left].len() + symbols[right].len();
-                heap.push(Reverse((rank, left, right, length)));
+                heap.push(Reverse((rank, left, right, pair, joined)));
             }
         };
         for left in 0..count {
-            push(&mut heap, symbols, left, left + 1);
+            push(heap, symbols, left, left + 1);
         }
-        while let Some(Reverse((_, left, right, length))) = heap.pop() {
-            // outdated if one of the two has been joined since
-            if next[left] != right
-                || symbols[left].is_empty()
-                || symbols[right].is_empty()
-                || symbols[left].len() + symbols[right].len() != length
-            {
+        while let Some(Reverse((_, left, right, pair, joined))) = heap.pop() {
+            // outdated if one of the two has been joined since: it is gone or another symbol
+            if next[left] != right || (symbols[left], symbols[right]) != pair {
                 continue;
             }
-            let tail = std::mem::take(&mut symbols[right]);
-            symbols[left].push_str(&tail);
+            symbols[left] = joined;
+            symbols[right] = GONE;
             next[left] = next[right];
             if next[left] < count {
                 previous[next[left]] = left;
             }
-            push(&mut heap, symbols, left, next[left]);
+            push(heap, symbols, left, next[left]);
             if previous[left] < count {
-                push(&mut heap, symbols, previous[left], left);
+                push(heap, symbols, previous[left], left);
             }
         }
-        symbols.retain(|symbol| !symbol.is_empty());
+        symbols.retain(|&symbol| symbol != GONE);
     }
 
     /// The bytes a token stands for.
@@ -373,31 +401,75 @@ impl Gpt2BpeTokenizer {
             Split::Qwen35 => qwen2_pretokenize(text, |c| c.is_letter() || c.is_mark()),
             Split::Gpt4o => gpt4o_pretokenize(text),
         };
-        for piece in pieces {
-            let mut symbols = piece
-                .as_bytes()
-                .iter()
-                .map(|byte| self.byte_encoder[usize::from(*byte)].to_string())
-                .collect::<Vec<_>>();
-            if self.split == Split::Gpt4o
-                && let Some(token_id) = self.token_ids.get(&symbols.concat())
-            {
-                output.push(*token_id);
-                continue;
-            }
-
-            self.merge(&mut symbols);
-
-            for symbol in symbols {
-                let token_id = self.token_ids.get(&symbol).ok_or_else(|| {
-                    invalid_data(format!("GPT-2 BPE vocabulary is missing token {symbol:?}"))
-                })?;
-                output.push(*token_id);
-            }
+        if pieces.len() <= WORDS_PER_CHUNK {
+            return self.encode_words(&pieces, output);
+        }
+        let parts: Vec<io::Result<Vec<usize>>> = pieces
+            .par_chunks(WORDS_PER_CHUNK)
+            .map(|words| {
+                let mut part = Vec::new();
+                self.encode_words(words, &mut part).map(|()| part)
+            })
+            .collect();
+        for part in parts {
+            output.extend(part?);
         }
 
         Ok(())
     }
+
+    fn encode_words<'a>(&self, words: &[&'a str], output: &mut Vec<usize>) -> io::Result<()> {
+        // words repeat: where each one's tokens already are in `output`
+        let mut seen: HashMap<&'a str, (usize, usize)> = HashMap::new();
+        let mut scratch = Scratch::default();
+        for &word in words {
+            if let Some(&(start, end)) = seen.get(word) {
+                output.extend_from_within(start..end);
+                continue;
+            }
+            let start = output.len();
+            self.encode_word(word, &mut scratch, output)?;
+            seen.insert(word, (start, output.len()));
+        }
+        Ok(())
+    }
+
+    fn encode_word(&self, word: &str, scratch: &mut Scratch, output: &mut Vec<usize>) -> io::Result<()> {
+        if self.split == Split::Gpt4o {
+            scratch.name.clear();
+            scratch.name.extend(word.bytes().map(|byte| self.byte_encoder[usize::from(byte)]));
+            if let Some(&token_id) = self.token_ids.get(&scratch.name) {
+                output.push(token_id);
+                return Ok(());
+            }
+        }
+
+        scratch.symbols.clear();
+        scratch.symbols.extend(word.bytes().map(|byte| self.byte_symbols[usize::from(byte)]));
+        self.merge(scratch);
+
+        for &symbol in &scratch.symbols {
+            let token_id = symbol as usize;
+            if let Some(missing) = token_id.checked_sub(self.tokens.len()) {
+                let symbol = &self.extra[missing];
+                return Err(invalid_data(format!("GPT-2 BPE vocabulary is missing token {symbol:?}")));
+            }
+            output.push(token_id);
+        }
+        Ok(())
+    }
+}
+
+type Heap = BinaryHeap<Reverse<(usize, usize, usize, (u32, u32), u32)>>;
+
+/// Room for merging one word, kept from word to word.
+#[derive(Default)]
+struct Scratch {
+    name: String,
+    symbols: Vec<u32>,
+    next: Vec<usize>,
+    previous: Vec<usize>,
+    heap: Heap,
 }
 
 pub fn render_qwen_chat_prompt(prompt: &str) -> String {
@@ -748,6 +820,10 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::gguf::scan_gguf;
+    use std::hint::black_box;
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
 
     fn byte_vocabulary() -> (Vec<String>, Vec<i64>) {
         let tokens = gpt2_byte_encoder()
@@ -851,5 +927,229 @@ mod tests {
             render_qwen_chat_prompt("Hello"),
             "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
         );
+    }
+
+    /// Text of the .rs and .md files under `dir`, in a fixed order.
+    fn sources(dir: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir).expect("a folder").map(|e| e.expect("an entry").path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if !name.starts_with('.') && name != "target" {
+                    sources(&path, out);
+                }
+            } else if name.ends_with(".rs") || name.ends_with(".md") {
+                out.extend(std::fs::read_to_string(&path));
+            }
+        }
+    }
+
+    /// The .gguf files in ~/models.
+    fn model_files() -> Vec<PathBuf> {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).expect("a home folder");
+        let mut files: Vec<_> = std::fs::read_dir(PathBuf::from(home).join("models"))
+            .expect("~/models")
+            .map(|e| e.expect("an entry").path())
+            .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    #[ignore = "a stopwatch, not a check"]
+    fn tokenizer_speed() {
+        let file = model_files().into_iter().find(|p| p.to_string_lossy().contains("Qwen3-0.6B")).expect("Qwen3-0.6B in ~/models");
+        let tokenizer = Gpt2BpeTokenizer::from_gguf(&scan_gguf(&file).expect("a GGUF file")).expect("a tokenizer");
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let once = files.concat();
+        let text = once.repeat((1 << 20) / once.len() + 1);
+        let mb = text.len() as f64 / 1e6;
+        let (mut encode, mut cut, mut tokens) = (f64::MAX, f64::MAX, 0);
+        for _ in 0..3 {
+            let start = Instant::now();
+            tokens = black_box(tokenizer.encode_plain(&text).expect("tokens")).len();
+            encode = encode.min(start.elapsed().as_secs_f64());
+            let start = Instant::now();
+            black_box(tokenizer.pieces(&text));
+            cut = cut.min(start.elapsed().as_secs_f64());
+        }
+        let start = Instant::now();
+        let count = black_box(qwen2_pretokenize(&text, char::is_letter)).len();
+        let pre = start.elapsed().as_secs_f64();
+        println!("{mb:.2} MB, {tokens} tokens, {} control tokens", tokenizer.special_tokens.len());
+        println!("encode_plain {:.1} MB/s, {:.0} tokens/s", mb / encode, tokens as f64 / encode);
+        println!("pieces {:.1} MB/s", mb / cut);
+        println!("cutting into {count} words alone {:.1} MB/s", mb / pre);
+    }
+
+    /// The tokenizer as it was before it used symbol numbers: slow and simple, the judge.
+    struct Reference(HashMap<(String, String), usize>);
+
+    impl Reference {
+        fn new(merges: &[String]) -> Self {
+            Self(merges.iter().enumerate().map(|(rank, merge)| {
+                let (left, right) = merge.split_once(' ').expect("a merge");
+                ((left.to_string(), right.trim_end_matches('\r').to_string()), rank)
+            }).collect())
+        }
+
+        fn merge(&self, symbols: &mut Vec<String>) {
+            loop {
+                let best = (1..symbols.len())
+                    .filter_map(|i| self.0.get(&(symbols[i - 1].clone(), symbols[i].clone())).map(|&rank| (rank, i)))
+                    .min();
+                let Some((_, at)) = best else { return };
+                let tail = symbols.remove(at);
+                symbols[at - 1].push_str(&tail);
+            }
+        }
+
+        fn encode(&self, tokenizer: &Gpt2BpeTokenizer, text: &str) -> Result<Vec<usize>, String> {
+            let words = match tokenizer.split {
+                Split::Qwen2 => qwen2_pretokenize(text, char::is_letter),
+                Split::Qwen35 => qwen2_pretokenize(text, |c| c.is_letter() || c.is_mark()),
+                Split::Gpt4o => gpt4o_pretokenize(text),
+            };
+            let mut output = Vec::new();
+            for word in words {
+                let mut symbols: Vec<String> = word.bytes().map(|b| tokenizer.byte_encoder[usize::from(b)].to_string()).collect();
+                if tokenizer.split == Split::Gpt4o && let Some(&id) = tokenizer.token_ids.get(&symbols.concat()) {
+                    output.push(id);
+                    continue;
+                }
+                self.merge(&mut symbols);
+                for symbol in symbols {
+                    let id = tokenizer.token_ids.get(&symbol).ok_or_else(|| format!("GPT-2 BPE vocabulary is missing token {symbol:?}"))?;
+                    output.push(*id);
+                }
+            }
+            Ok(output)
+        }
+
+        fn pieces<'a>(tokenizer: &Gpt2BpeTokenizer, text: &'a str) -> Vec<(&'a str, Option<usize>)> {
+            let mut pieces = Vec::new();
+            let (mut ordinary_start, mut cursor) = (0, 0);
+            while cursor < text.len() {
+                let special = tokenizer.special_tokens.iter().find(|(token, _)| !token.is_empty() && text[cursor..].starts_with(token.as_str()));
+                if let Some((special, token_id)) = special {
+                    pieces.push((&text[ordinary_start..cursor], None));
+                    pieces.push((&text[cursor..cursor + special.len()], Some(*token_id)));
+                    cursor += special.len();
+                    ordinary_start = cursor;
+                } else {
+                    cursor += text[cursor..].chars().next().expect("inside text").len_utf8();
+                }
+            }
+            pieces.push((&text[ordinary_start..], None));
+            pieces
+        }
+
+        fn judge(&self, tokenizer: &Gpt2BpeTokenizer, text: &str) {
+            let start: String = text.chars().take(200).collect();
+            assert_eq!(tokenizer.pieces(text), Self::pieces(tokenizer, text), "{start:?}");
+            let new = tokenizer.encode_plain(text).map_err(|e| e.to_string());
+            let old = self.encode(tokenizer, text);
+            // not assert_eq: a failure would print millions of tokens
+            let differs = match (&new, &old) {
+                (Ok(a), Ok(b)) => a.iter().zip(b).position(|(a, b)| a != b).or((a.len() != b.len()).then(|| a.len().min(b.len()))),
+                _ => (new != old).then_some(0),
+            };
+            assert!(differs.is_none(), "{:?}: token {differs:?} differs in {start:?}", tokenizer.split);
+        }
+    }
+
+    #[test]
+    fn random_text_gives_the_reference_tokens() {
+        let (mut tokens, mut types) = byte_vocabulary();
+        let space = tokens[..256].iter().find(|t| *t == "\u{120}").expect("the space byte").clone();
+        // "qz" is in a merge and is no token; "qzj" is one
+        let merges: Vec<String> = [
+            "h e", "l l", "he ll", "hell o", "a a", "aa a", "i n", "in g", "t h", "th e", "q z", "qz j", "1 2", "< |", "<| im", "= =", "== =",
+        ]
+        .iter()
+        .map(|m| m.to_string())
+        .chain([format!("{space} t"), format!("{space} th"), format!("{space} {space}"), "\u{e0} \u{a4}".to_string()])
+        .collect();
+        for merge in merges.iter().filter(|m| *m != "q z") {
+            let joined = merge.replacen(' ', "", 1);
+            if !tokens.contains(&joined) {
+                tokens.push(joined);
+                types.push(TOKEN_TYPE_NORMAL);
+            }
+        }
+        for control in ["<|im_start|>", "<|im_end|>", "<|im|>", "<|i", "\u{928}\u{92e}<", "\u{1f44b}"] {
+            tokens.push(control.to_string());
+            types.push(TOKEN_TYPE_CONTROL);
+        }
+        let reference = Reference::new(&merges);
+        let mut tokenizer = Gpt2BpeTokenizer::new(tokens, merges, types, None, None, false).expect("a tokenizer");
+
+        let units = [
+            "h", "e", "l", "o", "a", "i", "n", "g", "t", "th", "the", "q", "z", "qzj", "I", "'s", "'LL", "1", "2", "7", " ", "  ", "\n", "\r\n",
+            "\t", "=", ".", "/", "<", "|", ">", "<|im_", "<|im_end|>", "<|im_start|>", "end|>", "\u{928}\u{92e}", "\u{94d}", "\u{947}", "\u{4e16}\u{754c}",
+            "\u{1f44b}", "\u{301}", "\u{a0}", "\u{3000}",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let texts: Vec<String> = (0..2000).map(|_| (0..random(40)).map(|_| units[random(units.len())]).collect()).collect();
+        // long enough to be shared among threads
+        let long = texts.concat();
+        assert!(qwen2_pretokenize(&long, char::is_letter).len() > 2 * WORDS_PER_CHUNK);
+        for split in [Split::Qwen2, Split::Qwen35, Split::Gpt4o] {
+            tokenizer.split = split;
+            let mut good = 0;
+            for text in &texts {
+                reference.judge(&tokenizer, text);
+                good += usize::from(tokenizer.encode_plain(text).is_ok());
+            }
+            // most must give tokens; the rest the same error, from the unfinished "qz"
+            assert!(good > 1500 && good < 2000, "{good}");
+            reference.judge(&tokenizer, &long);
+            reference.judge(&tokenizer, &long.replace('q', "k"));
+        }
+    }
+
+    #[test]
+    fn a_byte_without_a_token_is_an_error() {
+        let (mut tokens, mut types) = byte_vocabulary();
+        tokens.remove(usize::from(b'a'));
+        types.pop();
+        let tokenizer = Gpt2BpeTokenizer::new(tokens, Vec::new(), types, None, None, false).expect("a tokenizer");
+        let error = tokenizer.encode_plain("cab").expect_err("no token for a").to_string();
+        assert_eq!(error, "GPT-2 BPE vocabulary is missing token \"a\"");
+    }
+
+    #[test]
+    #[ignore = "needs the models in ~/models"]
+    fn real_vocabularies_give_the_reference_tokens() {
+        let mut files = Vec::new();
+        sources(Path::new(env!("CARGO_MANIFEST_DIR")), &mut files);
+        let all = files.concat();
+        let mut judged = 0;
+        for file in model_files() {
+            let index = scan_gguf(&file).expect("a GGUF file");
+            let tokenizer = match Gpt2BpeTokenizer::from_gguf(&index) {
+                Ok(tokenizer) => tokenizer,
+                Err(error) => {
+                    println!("skipped {}: {error}", file.display());
+                    continue;
+                }
+            };
+            let reference = Reference::new(&required_string_array(&index, "tokenizer.ggml.merges").expect("merges"));
+            for text in files.iter().chain([&all]) {
+                reference.judge(&tokenizer, text);
+            }
+            println!("same: {} ({:?}), {} files, {} bytes", file.display(), tokenizer.split, files.len(), all.len());
+            judged += 1;
+        }
+        assert!(judged > 0);
     }
 }

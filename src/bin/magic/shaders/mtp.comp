@@ -1,6 +1,8 @@
 #version 460
 // Input of the guesser: for every stream the normed embedding of a token,
-// then the normed state of the streams at the token before it.
+// then the normed state of the streams at the token before it.  With one
+// stream that state is taken times `pre` first: it comes in before the norm
+// that the guesser was given it after.
 // One workgroup per row.
 #extension GL_GOOGLE_include_directive : require
 #define WAVES
@@ -12,10 +14,11 @@ layout(push_constant, scalar) uniform P {
     F32 gain;    // n for the embedding, then [stream][n]
     U32 from;    // which row of x belongs to each row
     OutF16x2 h;  // [row * streams + stream][2 n]
+    F32 pre;     // [n], only with one stream
     uint n; float eps;
 } p;
 shared vec2 sums[WAVES_N];
-const uint S = 4;
+layout(constant_id = 0) const uint S = 4;
 
 void main() {
     const uint t = gl_WorkGroupID.x, me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
@@ -24,7 +27,11 @@ void main() {
     for (uint i = me; i < p.n; i += LANES_ALL) {
         const float e = p.e.v[t * p.n + i];
         a.x += e * e;
-        [[unroll]] for (uint s = 0; s < S; s++) { const float v = p.x.v[at + s * p.n + i]; a.y += v * v; }
+        [[unroll]] for (uint s = 0; s < S; s++) {
+            float v = p.x.v[at + s * p.n + i];
+            if (S == 1) v *= p.pre.v[i];
+            a.y += v * v;
+        }
     }
     a = subgroupAdd(a);
     if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = a;
@@ -37,7 +44,9 @@ void main() {
         [[unroll]] for (uint s = 0; s < S; s++) {
             const uint c = s * p.n + i;
             p.h.v[tile(t * S + s, i, 2 * p.n)] = e;
-            p.h.v[tile(t * S + s, p.n + i, 2 * p.n)] = f16vec2(vec2(p.x.v[at + c], p.x.v[at + c + 1]) * inv.y * vec2(p.gain.v[p.n + c], p.gain.v[p.n + c + 1]));
+            vec2 x = vec2(p.x.v[at + c], p.x.v[at + c + 1]);
+            if (S == 1) x *= vec2(p.pre.v[i], p.pre.v[i + 1]);
+            p.h.v[tile(t * S + s, p.n + i, 2 * p.n)] = f16vec2(x * inv.y * vec2(p.gain.v[p.n + c], p.gain.v[p.n + c + 1]));
         }
     }
 }

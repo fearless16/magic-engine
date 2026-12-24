@@ -3,6 +3,7 @@
 // scaled sum of the 32 (weight types with an offset need it).
 // MODE 0: x.  1: rmsnorm(x) * gain.  2: silu(x[i]) * x[n + i].
 // 3: x * sigmoid(gate).  4: x += rmsnorm(y) * post, then as 1.
+// 5: x += y, then as 1.
 // With HALF the values go out as f16 instead, 16 rows by 16 columns at a time,
 // which is what matmul_f16 reads.
 #extension GL_GOOGLE_include_directive : require
@@ -39,7 +40,15 @@ void main() {
             }
         barrier();
     }
-    if (MODE == 1 || MODE == 4) {
+    if (MODE == 5) {
+        for (uint b = me; b < nb; b += LANES_ALL)
+            for (uint i = 0; i < 32; i++) {
+                const uint c = b * 32 + i;
+                p.x.v[base + c] += p.y.v[t * p.stride2 + c];
+            }
+        barrier();
+    }
+    if (MODE == 1 || MODE == 4 || MODE == 5) {
         precise float s = 0.0;
         for (uint b = me; b < nb; b += LANES_ALL)
             for (uint i = 0; i < 32; i++) { const float v = p.x.v[base + b * 32 + i]; s = fma(v, v, s); }
@@ -56,7 +65,7 @@ void main() {
         for (uint i = 0; i < 32; i++) {
             const uint c = b * 32 + i;
             float a = p.x.v[base + c];
-            if (MODE == 1 || MODE == 4) a = a * inv * p.gain.v[c];
+            if (MODE == 1 || MODE == 4 || MODE == 5) a = a * inv * p.gain.v[c];
             if (MODE == 2) a = a / (1.0 + exp(-a)) * p.x.v[base + p.n + c];
             if (MODE == 3) a = a / (1.0 + exp(-p.y.v[t * p.stride2 + c]));
             v[i] = a;

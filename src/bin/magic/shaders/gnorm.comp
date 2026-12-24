@@ -1,9 +1,11 @@
 #version 460
-// Last step of a delta-net layer: every head normed, times a sigmoid gate.
+// Last step of a delta-net layer: every head normed, times a sigmoid gate,
+// or times silu of the gate (SILU).
 // One workgroup per (row, head).
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "half.glsl"
+layout(constant_id = 0) const uint SILU = 0;
 layout(push_constant, scalar) uniform P {
     F32 x; F32 gain; F32 gate; OutF16x2 h;
     uint nv; uint gstride; float eps;
@@ -14,5 +16,5 @@ void main() {
     const vec2 v = vec2(p.x.v[at], p.x.v[at + 1]);
     precise const float sum = subgroupAdd(dot(v, v));
     const vec2 g = vec2(p.gate.v[z], p.gate.v[z + 1]);
-    p.h.v[tile(t, c, p.nv * 128)] = f16vec2(v * inversesqrt(sum / 128.0 + p.eps) * vec2(p.gain.v[i], p.gain.v[i + 1]) / (1.0 + exp(-g)));
+    p.h.v[tile(t, c, p.nv * 128)] = f16vec2(v * inversesqrt(sum / 128.0 + p.eps) * vec2(p.gain.v[i], p.gain.v[i + 1]) / (1.0 + exp(-g)) * (SILU == 1 ? g : vec2(1.0)));
 }

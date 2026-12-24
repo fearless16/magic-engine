@@ -16,7 +16,7 @@ mod pipes;
 mod tape;
 mod vk;
 
-pub use mat::{Loader, Mat};
+pub use mat::{Loader, Mat, Tall};
 pub use pass::{Pass, Slots};
 pub use pipes::{ADD, Acts, FIRST, Pipes, SECOND, STRETCH, WIDEST_HEAD, WRITE};
 pub use tape::{Answers, Far, Heads, Input, Quant, Steps, Tape, Turn, profile};

@@ -7,6 +7,9 @@
 //! read their state once per pass; rows that are kept go into it at the start
 //! of the next pass, when it is known which ones those are.
 //!
+//! `qwen35` is its plain relative: one stream, a dense feed-forward instead of
+//! the experts, no table.
+//!
 //! `load` reads the file, `steps` records the pass, `ngram` is the table,
 //! `turn` says where a token stands and `mtp` is the layer that guesses.
 
@@ -23,10 +26,12 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use super::{Facts, Family, Model, Recorded};
-use crate::gpu::{Answers, Buf, Cmd, Gpu, Mat, Pass, Pipes, Place, Slots};
+use super::park::{self, Parked};
+use super::{Copied, Facts, Family, Model, Recorded};
+use crate::gpu::{Answers, Buf, Cmd, Far, Gpu, Mat, Pass, Pipes, Place, Slots, Tall};
 use crate::guess::Draft;
-use crate::rows::{MAX_ROWS, ROOT, Sampling, chain};
+use crate::mem;
+use crate::rows::{MAX_ROWS, ROOT, Sampling};
 use crate::vision::{Album, View};
 use crate::weights::{Raw, invalid};
 
@@ -35,6 +40,9 @@ use ngram::Ngram;
 use turn::Turns;
 
 pub const FAMILY: Family = Family { names: &["qwen4exp"], supports: load::supports, sees: true, load: |p| Ok(Box::new(Qwen4::load(p)?)) };
+
+/// The same without streams and experts; it cannot see yet.
+pub const DENSE_FAMILY: Family = Family { names: &["qwen35"], supports: load::supports, sees: false, load: |p| Ok(Box::new(Qwen4::load(p)?)) };
 
 /// Parallel streams; fixed in the shaders.
 const S: usize = 4;
@@ -56,10 +64,11 @@ const BLOCK: usize = 4;
 /// Queries per token that choose the blocks, and their size.
 const SCOUTS: usize = 4;
 const SCOUT: usize = 128;
-const SNAPS: usize = 4;
+/// States kept to go back to.
+const SNAPS: usize = 8;
 /// Slots for what a row leaves to later ones: this pass, the rows of the last
-/// pass, and the history of the text and of every snapshot.
-const POOL: usize = 2 * MAX_ROWS + BACK * (SNAPS + 1);
+/// pass, and the history of the text.
+const POOL: usize = 2 * MAX_ROWS + BACK;
 
 // Word offsets inside the `Past` buffer of past.glsl.
 const KEEP: usize = 4;
@@ -82,8 +91,8 @@ struct Mix {
 
 enum Body {
     /// Gated delta net.
-    Delta { qkvz: Mat, gates: Mat, filter: Buf, norm: Buf, out: Mat, raw: Buf, kv: Buf, state: u64 },
-    Full { qkvg: Mat, norms: Buf, out: Mat, k: Buf, v: Buf, index: Option<Index> },
+    Delta { qkvz: Tall, gates: Mat, filter: Buf, norm: Buf, out: Mat, raw: Buf, kv: Buf, state: u64 },
+    Full { qkvg: Tall, norms: Buf, out: Mat, k: Buf, v: Buf, index: Option<Index> },
 }
 
 /// How a layer with full attention finds the parts of a long text it needs.
@@ -93,14 +102,27 @@ struct Index {
     norms: Buf,
     /// The addresses of the keys of tokens and of blocks.
     keys: Buf,
-    _tokens: Buf,
-    _blocks: Buf,
+    tokens: Buf,
+    blocks: Buf,
 }
 
-struct Layer {
-    before_body: Mix,
-    body: Body,
-    before_ffn: Mix,
+/// What stands before a body or a feed-forward and makes its input.
+enum Before {
+    /// the mix of the parallel streams
+    Mix(Mix),
+    /// one stream: the last result is added if there is one, then
+    /// rmsnorm times this
+    Norm(Buf),
+}
+
+/// The feed-forward of a layer.
+enum Net {
+    Experts(Box<Experts>),
+    /// gate and up in one matrix, then down
+    Dense { pair: Mat, down: Mat },
+}
+
+struct Experts {
     router: Buf,
     first: Mat,
     second: Mat,
@@ -108,14 +130,63 @@ struct Layer {
     shared_second: Mat,
 }
 
-/// State of all delta nets after the first `at` tokens.
+struct Layer {
+    before_body: Before,
+    body: Body,
+    before_ffn: Before,
+    net: Net,
+}
+
+/// What a pass goes on from after the first `at` tokens, in system memory: the
+/// state, then room for `BACK` rows of every history, of which `rows` are
+/// used.  It points at no slot.
 struct Snap {
     at: usize,
-    trail: Vec<u32>,
-    state: Buf,
+    rows: usize,
+    buf: Buf,
+}
+
+/// Frees the buffer of a snapshot if nothing else holds it.
+fn release(gpu: &Gpu, snap: Arc<Snap>) {
+    if let Some(s) = Arc::into_inner(snap) {
+        gpu.free(s.buf);
+    }
+}
+
+/// What a parked text goes on with besides the caches.
+struct Aside {
+    slots: Slots,
+    snaps: Vec<Arc<Snap>>,
+    pictures: Album,
+}
+
+/// Bytes a parked text holds, its snapshots of `snap` bytes counted in full
+/// though some are shared.
+fn held(p: &Parked<Aside>, snap: u64) -> u64 {
+    p.bytes() + p.rest.snaps.len() as u64 * snap + p.rest.pictures.bytes()
+}
+
+/// What `truncate(n)` leaves of `len` tokens, the first `folded` of them in the
+/// state: a cut below that goes back to a snapshot, or to nothing.
+fn cut_to(len: usize, folded: usize, snaps: &[Arc<Snap>], n: usize) -> usize {
+    match n >= folded {
+        true => n.min(len),
+        false => snaps.iter().map(|s| s.at).filter(|&at| at <= n).max().unwrap_or(0),
+    }
+}
+
+/// Which of the snapshots at these places, oldest first and at least three, is
+/// missed least: never one of the two newest, else the one whose hole is
+/// smallest compared with its distance from the newest.
+fn dispensable(ats: &[usize]) -> usize {
+    let end = ats[ats.len() - 1];
+    let cost = |i: usize| (ats[i + 1] - i.checked_sub(1).map_or(0, |b| ats[b])) as f64 / (end - ats[i]) as f64;
+    (0..ats.len() - 2).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).expect("three or more")
 }
 
 struct Sizes {
+    /// `S`, or 1 for `qwen35`, which also has a dense feed-forward
+    streams: usize,
     d: usize,
     nh: usize,
     nkv: usize,
@@ -133,8 +204,8 @@ struct Qwen4 {
     turns: Turns,
     album: Album,
     layers: Vec<Layer>,
-    ngram: Ngram,
-    last: Mix,
+    ngram: Option<Ngram>,
+    last: Before,
     head: Mat,
     p: Pipes,
     e: steps::Extra,
@@ -144,9 +215,14 @@ struct Qwen4 {
     guesser: Option<Guesser>,
     state: Buf,
     state_cmd: Cmd,
-    snaps: Vec<Snap>,
-    /// by rows, and whether the draw is limited
-    cmds: Recorded<(usize, bool)>,
+    /// shared with the parked texts
+    snaps: Vec<Arc<Snap>>,
+    /// other texts, the newest last
+    parked: Vec<Parked<Aside>>,
+    /// by rows, whether the draw is limited and the text long
+    cmds: Recorded<(usize, bool, bool)>,
+    /// one stream: the older part of a long text runs on the matrix cores
+    long: Option<Far>,
     text: Vec<u32>,
     slots: Slots,
     /// slots of the last tokens of the text: all that are not in the state
@@ -162,23 +238,73 @@ struct Qwen4 {
 }
 
 impl Qwen4 {
-    /// Slots no kept row needs any more.
-    fn spare(&self, n: usize) -> Vec<u32> {
-        let busy = |s: &u32| self.trail.contains(s) || self.snaps.iter().any(|p| p.trail.contains(s));
-        (0..POOL as u32).filter(|s| !busy(s)).take(n).collect()
+    fn is_long(&self, past: usize) -> bool {
+        self.long.is_some() && Far::useful(past)
     }
 
-    /// Copies the state to or from `snap`; None empties it.
+    /// Before a pass of `t` rows after `past` positions: whether the matrix
+    /// cores take part, and if so how much they have to do.
+    fn reach_far(&self, past: usize, t: usize) -> bool {
+        let long = self.is_long(past);
+        if let Some(far) = self.long.as_ref().filter(|_| long) {
+            far.prepare(past, 0, t, (self.s.nh, self.s.nkv));
+        }
+        long
+    }
+
+    /// Slots no kept row needs any more.
+    fn spare(&self, n: usize) -> Vec<u32> {
+        (0..POOL as u32).filter(|s| !self.trail.contains(s)).take(n).collect()
+    }
+
+    /// Every buffer that keeps something per slot of the `POOL`.
+    fn history(&self) -> impl Iterator<Item = &Buf> {
+        let deltas = self.layers.iter().filter_map(|l| match &l.body {
+            Body::Delta { raw, kv, .. } => Some([raw, kv]),
+            _ => None,
+        });
+        deltas.flatten().chain(self.ngram.iter().map(|n| &n.slots))
+    }
+
+    /// Bytes of a snapshot: the state, then `BACK` rows of every history.
+    fn snap_bytes(&self) -> u64 {
+        self.state.size + self.history().map(|b| b.size / POOL as u64 * BACK as u64).sum::<u64>()
+    }
+
+    /// Records the copy of the state and of the history in `slots` into `snap`
+    /// (`save`), or back out of it.
+    fn exchange(&self, c: &Cmd, snap: &Buf, slots: &[u32], save: bool) {
+        let copy = |own: &Buf, at: u64, far: u64, size: u64| {
+            if save {
+                self.gpu.copy(c, own, at, snap, far, size);
+            } else {
+                self.gpu.copy(c, snap, far, own, at, size);
+            }
+        };
+        copy(&self.state, 0, 0, self.state.size);
+        let mut far = self.state.size;
+        for rows in self.history() {
+            let row = rows.size / POOL as u64;
+            for (i, &slot) in slots.iter().enumerate() {
+                copy(rows, slot as u64 * row, far + i as u64 * row, row);
+            }
+            far += BACK as u64 * row;
+        }
+    }
+
+    /// Goes back to snapshot `snap`; None empties the state.
     fn restore(&mut self, snap: Option<usize>) -> io::Result<()> {
+        // the history comes back in the first slots
+        let trail: Vec<u32> = (0..snap.map_or(0, |i| self.snaps[i].rows) as u32).collect();
         let c = &self.state_cmd;
         self.gpu.begin(c)?;
         match snap {
-            Some(i) => self.gpu.copy(c, &self.snaps[i].state, 0, &self.state, 0, self.state.size),
+            Some(i) => self.exchange(c, &self.snaps[i].buf, &trail, false),
             None => self.gpu.zero(c, &self.state),
         }
         self.gpu.end(c)?;
         self.gpu.run(c)?;
-        (self.folded, self.trail) = snap.map_or((0, Vec::new()), |i| (self.snaps[i].at, self.snaps[i].trail.clone()));
+        (self.folded, self.trail) = (snap.map_or(0, |i| self.snaps[i].at), trail);
         Ok(())
     }
 
@@ -187,13 +313,67 @@ impl Qwen4 {
         if self.folded == 0 || self.snaps.iter().any(|s| s.at == self.folded) {
             return Ok(());
         }
-        let state = if self.snaps.len() == SNAPS { self.snaps.remove(0).state } else { self.gpu.buffer(self.state.size, Place::Vram)? };
+        // the buffer of the one that goes, unless a parked text still has it
+        let old = (self.snaps.len() == SNAPS).then(|| {
+            let ats: Vec<usize> = self.snaps.iter().map(|s| s.at).chain([self.folded]).collect();
+            self.snaps.remove(dispensable(&ats))
+        });
+        let buf = match old.and_then(Arc::into_inner) {
+            Some(s) => s.buf,
+            None => self.gpu.buffer(self.snap_bytes(), Place::Ram)?,
+        };
+        // rows after `folded` are not in the state yet
+        let trail = &self.trail[..self.trail.len() - (self.text.len() - self.folded)];
         let c = &self.state_cmd;
         self.gpu.begin(c)?;
-        self.gpu.copy(c, &self.state, 0, &state, 0, state.size);
+        self.exchange(c, &buf, trail, true);
         self.gpu.end(c)?;
         self.gpu.run(c)?;
-        self.snaps.push(Snap { at: self.folded, trail: self.trail.clone(), state });
+        self.snaps.push(Arc::new(Snap { at: self.folded, rows: trail.len(), buf }));
+        Ok(())
+    }
+
+    /// Everything that is kept per slot of the text, the guesser's too.
+    fn caches(&self) -> Vec<&Buf> {
+        let layers = self.layers.iter().chain(self.guesser.as_ref().map(|g| &g.layer));
+        let full = layers.filter_map(|l| match &l.body {
+            Body::Full { k, v, index, .. } => Some([Some(k), Some(v), index.as_ref().map(|i| &i.tokens), index.as_ref().map(|i| &i.blocks)]),
+            _ => None,
+        });
+        full.flatten().flatten().collect()
+    }
+
+    /// Every cache with the bytes of it that a text in `slots` uses.
+    fn in_use(&self, slots: &Slots) -> Vec<(&Buf, u64)> {
+        self.caches().into_iter().map(|b| (b, b.size / slots.count() as u64 * slots.rows_used() as u64)).collect()
+    }
+
+    /// `park` in a system memory of (free, total).  The copy ends where the
+    /// state does; the rest is read again.
+    fn park_in(&mut self, keep: Option<usize>, memory: (u64, u64)) -> io::Result<()> {
+        if self.folded == 0 {
+            park::newest(&mut self.parked, keep);
+            return Ok(());
+        }
+        self.snap()?;
+        let mut slots = self.slots.clone();
+        slots.truncate(self.folded);
+        let mut pictures = self.album.clone();
+        pictures.truncate(self.folded);
+        let snap = self.snap_bytes();
+        // the present text takes new snapshots while the copy holds these
+        let need = self.in_use(&slots).iter().map(|c| c.1).sum::<u64>() + SNAPS as u64 * snap + pictures.bytes();
+        let (now, album) = (&self.text[..self.folded], &self.album);
+        let replaces = |old: &Parked<Aside>| now.starts_with(&old.text) && album.keys().take_while(|k| k.0 < old.text.len()).eq(old.rest.pictures.keys());
+        let Some(gone) = park::room(&mut self.parked, keep, memory, need, replaces, |p| held(p, snap)) else { return Ok(()) };
+        for old in gone {
+            old.free(&self.gpu).snaps.into_iter().for_each(|s| release(&self.gpu, s));
+        }
+        let from = self.in_use(&slots);
+        let text = self.text[..self.folded].to_vec();
+        let aside = Aside { slots: slots.clone(), snaps: self.snaps.clone(), pictures };
+        let new = Parked::save(&self.gpu, &self.state_cmd, text, aside, &from)?;
+        self.parked.push(new);
         Ok(())
     }
 
@@ -228,17 +408,19 @@ impl Qwen4 {
 
     /// Puts what the tokens and the n-grams they end mean into GPU memory.
     fn look_up(&self, tokens: &[u32], paths: &[Vec<u32>]) -> io::Result<()> {
-        let (d, table) = (self.s.d, &self.ngram.table);
-        let mut grams = Vec::new();
-        for (&tok, path) in tokens.iter().zip(paths) {
-            let mut words = path.iter().rev().map(|&r| tokens[r as usize]).chain(self.text.iter().rev().copied());
-            grams.extend(self.ngram.rows(tok, [words.next(), words.next()]));
+        let (d, streams) = (self.s.d, self.s.streams);
+        if let Some(n) = &self.ngram {
+            let mut grams = Vec::new();
+            for (&tok, path) in tokens.iter().zip(paths) {
+                let mut words = path.iter().rev().map(|&r| tokens[r as usize]).chain(self.text.iter().rev().copied());
+                grams.extend(n.rows(tok, [words.next(), words.next()]));
+            }
+            let mut meant = vec![0f32; tokens.len() * d];
+            meant.par_chunks_mut(n.table.cols).zip(&grams).try_for_each(|(to, &row)| n.table.read(row, to))?;
+            self.w.table.slice::<f32>()[..meant.len()].copy_from_slice(&meant);
         }
-        let mut meant = vec![0f32; tokens.len() * d];
-        meant.par_chunks_mut(table.cols).zip(&grams).try_for_each(|(to, &row)| table.read(row, to))?;
-        self.w.table.slice::<f32>()[..meant.len()].copy_from_slice(&meant);
         let mut row = vec![0f32; d];
-        for (i, (to, &tok)) in self.w.x.slice::<f32>().chunks_exact_mut(S * d).zip(tokens).enumerate() {
+        for (i, (to, &tok)) in self.w.x.slice::<f32>().chunks_exact_mut(streams * d).zip(tokens).enumerate() {
             self.meaning(self.text.len() + paths[i].len(), tok, &mut row)?;
             to.chunks_exact_mut(d).for_each(|to| to.copy_from_slice(&row));
         }
@@ -282,7 +464,7 @@ impl Model for Qwen4 {
         }
         let own = self.hand_on(parents, &paths);
         self.look_up(tokens, &paths)?;
-        let key = (t, sm.limited());
+        let key = (t, sm.limited(), self.reach_far(past, t));
         if !self.cmds.contains_key(&key) {
             self.cmds.insert(key, self.record(key, None)?);
         }
@@ -315,42 +497,33 @@ impl Model for Qwen4 {
 
     /// The state cannot go back, so it starts again from the last snapshot
     /// before that.
-    fn truncate(&mut self, n: usize) -> io::Result<()> {
-        // first of all: a picture may be here whose tokens never came
+    fn truncate(&mut self, mut n: usize) -> io::Result<()> {
+        if n < self.text.len() {
+            let gone = self.text.len() - n;
+            if let Some(g) = &mut self.guesser {
+                g.due.truncate(g.due.len().saturating_sub(gone));
+                g.shown = false;
+            }
+            if n >= self.folded {
+                self.trail.truncate(self.trail.len() - gone);
+            } else {
+                for i in (0..self.snaps.len()).rev().filter(|&i| self.snaps[i].at > n).collect::<Vec<_>>() {
+                    release(&self.gpu, self.snaps.remove(i));
+                }
+                let best = (0..self.snaps.len()).max_by_key(|&i| self.snaps[i].at);
+                self.restore(best)?;
+                if let Some(g) = &mut self.guesser {
+                    g.due.clear();
+                }
+                n = self.folded;
+            }
+            self.text.truncate(n);
+            self.slots.truncate(n);
+            self.want_snap = false;
+        }
+        // pictures after what is left go, also ones whose tokens never came
         if let Some(at) = self.album.truncate(n) {
             self.turns.wrong_from(at);
-        }
-        if n >= self.text.len() {
-            return Ok(());
-        }
-        let gone = self.text.len() - n;
-        if let Some(g) = &mut self.guesser {
-            g.due.truncate(g.due.len().saturating_sub(gone));
-            g.shown = false;
-        }
-        let mut again = Vec::new();
-        let keep = if n >= self.folded {
-            self.trail.truncate(self.trail.len() - gone);
-            n
-        } else {
-            for i in (0..self.snaps.len()).rev().filter(|&i| self.snaps[i].at > n).collect::<Vec<_>>() {
-                let s = self.snaps.remove(i);
-                self.gpu.free(s.state);
-            }
-            let best = (0..self.snaps.len()).max_by_key(|&i| self.snaps[i].at);
-            self.restore(best)?;
-            if let Some(g) = &mut self.guesser {
-                g.due.clear();
-            }
-            again = self.text[self.folded..n].to_vec();
-            self.folded
-        };
-        self.text.truncate(keep);
-        self.slots.truncate(keep);
-        self.want_snap = false;
-        for ch in again.chunks(MAX_ROWS) {
-            self.forward(ch, &chain(ch.len()), Sampling::default())?;
-            self.commit(ch, &(0..ch.len()).collect::<Vec<_>>());
         }
         Ok(())
     }
@@ -368,6 +541,50 @@ impl Model for Qwen4 {
         Ok(())
     }
 
+    fn park(&mut self, keep: Option<usize>) -> io::Result<()> {
+        self.park_in(keep, mem::system(self.gpu.ram_free()))
+    }
+
+    fn parked(&self) -> Vec<Copied<'_>> {
+        self.parked.iter().map(|p| (&p.text[..], p.rest.pictures.keys().collect())).collect()
+    }
+
+    fn left(&self, copy: Option<usize>, n: usize) -> usize {
+        match copy.map(|i| &self.parked[i]) {
+            None => cut_to(self.text.len(), self.folded, &self.snaps, n),
+            // all of a copy is in its state
+            Some(p) => cut_to(p.text.len(), p.text.len(), &p.rest.snaps, n),
+        }
+    }
+
+    fn resume(&mut self, i: usize) -> io::Result<()> {
+        // should a copy fail, no text is left, rather than a broken one
+        self.truncate(0)?;
+        let p = &self.parked[i];
+        p.load(&self.gpu, &self.state_cmd, &self.caches())?;
+        let (text, slots, pictures) = (p.text.clone(), p.rest.slots.clone(), p.rest.pictures.clone());
+        for old in std::mem::replace(&mut self.snaps, p.rest.snaps.clone()) {
+            release(&self.gpu, old);
+        }
+        let newest = (0..self.snaps.len()).max_by_key(|&i| self.snaps[i].at);
+        self.restore(newest)?;
+        (self.text, self.slots, self.album) = (text, slots, pictures);
+        self.slots.restore(&self.pass);
+        if let Some(g) = &mut self.guesser {
+            self.slots.restore(&g.pass);
+            g.due.clear();
+            g.shown = false;
+        }
+        self.want_snap = false;
+        // `truncate` has seen to the pictures of the text that went
+        if let Some((at, _)) = self.album.keys().next() {
+            self.turns.wrong_from(at);
+        }
+        let p = self.parked.remove(i);
+        self.parked.push(p);
+        Ok(())
+    }
+
     fn draft(&mut self, pending: u32, sm: Sampling) -> io::Result<Option<Draft>> {
         let Some(mut g) = self.guesser.take_if(|g| !g.due.is_empty()) else { return Ok(None) };
         self.turns.reach(&self.album, self.text.len() + MAX_ROWS);
@@ -381,10 +598,10 @@ impl Model for Qwen4 {
     }
 
     fn warm(&self) -> io::Result<()> {
-        self.ngram.table.warm()
+        self.ngram.as_ref().map_or(Ok(()), |n| n.table.warm())
     }
 
     fn stamped(&self, t: usize, stamps: &mut Vec<&'static str>) -> io::Result<Cmd> {
-        self.record((t, false), Some(stamps))
+        self.record((t, false, self.is_long(self.text.len())), Some(stamps))
     }
 }

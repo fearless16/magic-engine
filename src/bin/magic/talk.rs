@@ -4,7 +4,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use crate::chat::{Effort, Message, Piece, Reader};
+use crate::chat::{Effort, Message, Piece, Said};
 use crate::rows::{Sampling, seed};
 use crate::session::Session;
 
@@ -20,30 +20,42 @@ Enter sends, and stops an answer that is being written.
 /// Prints the answer to `msgs` while it is made, for as long as `go_on` says so.
 fn answer(s: &mut Session, msgs: &[Message], go_on: impl Fn() -> bool) -> io::Result<Message> {
     let usual = s.usual;
-    let prompt = s.chat(msgs, &[], usual.effort)?;
-    let tok = s.tok.clone();
-    let mut voice = s.voice(true, usual.effort != Effort::Off);
-    let (mut out, mut all) = (io::stdout(), String::new());
-    let mut show = |text: String| {
-        all.push_str(&text);
-        out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_ok()
+    let prompt = s.words.chat(msgs, &[], usual.effort)?;
+    let tok = s.words.tok.clone();
+    let mut voice = s.words.voice(true, usual.effort != Effort::Off);
+    let mut reader = voice.reader(Vec::new());
+    let (mut out, mut said, mut thought) = (io::stdout(), String::new(), String::new());
+    let mut keep = |pieces: Vec<Piece>| {
+        for p in pieces {
+            match p {
+                Piece::Text(t) => said += &t,
+                Piece::Thought(t) => thought += &t,
+                Piece::Call(_) => unreachable!("no tools were offered"),
+            }
+        }
     };
-    let st = s.dec.generate(&prompt, usual.max, Sampling { seed: seed(), ..usual.sampling }, |t, _| show(voice.push(&tok, t)) && go_on())?;
-    show(voice.finish() + "\n");
+    // a mark stands on a line of its own, also when the model has no line ends there
+    let (mut fresh, mut marked) = (true, false);
+    let mut show = |s: Said| {
+        let (t, mark) = (s.letters(), matches!(s, Said::Mark(_)));
+        let gap = if (mark || marked) && !fresh && !t.starts_with('\n') { "\n" } else { "" };
+        (fresh, marked) = (t.ends_with('\n'), mark);
+        let shown = write!(out, "{gap}{t}").and_then(|()| out.flush()).is_ok();
+        keep(reader.push(s));
+        shown
+    };
+    let st = s.dec.generate(&prompt, usual.max, Sampling { seed: seed(), ..usual.sampling }, &go_on, |t, _| {
+        let mut shown = true;
+        voice.push(&tok, t, &mut |s| shown &= show(s));
+        shown && go_on()
+    })?;
+    voice.finish(&mut |s| {
+        show(s);
+    });
+    show(Said::Text("\n".into()));
     let cut = if st.cut { ", cut off at the limit" } else { "" };
     eprintln!("\n{} tokens, {:.0} tok/s, {:.2} tokens per GPU pass{cut}", st.new, st.speed(), st.per_pass());
-
-    let mut reader = Reader::default();
-    let mut pieces = reader.push(&all);
-    pieces.extend(reader.finish());
-    let (mut said, mut thought) = (String::new(), String::new());
-    for p in pieces {
-        match p {
-            Piece::Text(t) => said += &t,
-            Piece::Thought(t) => thought += &t,
-            Piece::Call(_) => unreachable!("no tools were offered"),
-        }
-    }
+    keep(reader.finish());
     Ok(Message::assistant(said.trim_end().into(), thought))
 }
 

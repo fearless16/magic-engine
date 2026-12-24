@@ -52,7 +52,7 @@ const ALL: &[Setting] = &[
     Setting {
         name: "ctx",
         value: "<n>",
-        help: "context in tokens, 256 or more (32768), or `max` for all that fits",
+        help: "context in tokens, 256 or more (200000 or what the model knows), or `max` for all that fits",
         put: |s, v| fill(&mut s.ctx, if v == "max" { usize::MAX } else { v.parse().ok().filter(|&n| n >= 256)? }),
     },
     Setting {

@@ -348,6 +348,16 @@ impl Gpu {
 
     /// (bytes this process may still use, total) of GPU memory, live from the driver.
     pub fn vram_free(&self) -> (u64, u64) {
+        self.heap_free(true)
+    }
+
+    /// Bytes of system memory the driver still lets the GPU use.
+    pub fn ram_free(&self) -> u64 {
+        self.heap_free(false).0
+    }
+
+    /// (free, total) of the largest heap on the GPU, or in system memory.
+    fn heap_free(&self, local: bool) -> (u64, u64) {
         unsafe {
             let mut b: MemBudget = std::mem::zeroed();
             b.s = 1000237000;
@@ -355,7 +365,7 @@ impl Gpu {
             mp.s = 1000059006;
             mp.next = &mut b as *mut _ as *mut c_void;
             (self.f.mem_props2)(self.phys, &mut mp);
-            let h = (0..mp.p.nh as usize).filter(|&i| mp.p.heaps[i].flags & 1 != 0).max_by_key(|&i| mp.p.heaps[i].size).unwrap_or(0);
+            let h = (0..mp.p.nh as usize).filter(|&i| (mp.p.heaps[i].flags & 1 != 0) == local).max_by_key(|&i| mp.p.heaps[i].size).unwrap_or(0);
             (b.budget[h].saturating_sub(b.usage[h]), mp.p.heaps[h].size)
         }
     }

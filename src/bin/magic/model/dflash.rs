@@ -227,6 +227,11 @@ impl Flash {
         })
     }
 
+    /// Keys and values of its layers, one row per slot.
+    pub fn caches(&self) -> impl Iterator<Item = &Buf> {
+        self.layers.iter().flat_map(|l| [&l.k, &l.v])
+    }
+
     /// Widest input and output row this drafter puts into the shared buffers.
     pub fn widths(&self) -> (usize, usize) {
         let kv = 2 * self.nkv * self.hd;

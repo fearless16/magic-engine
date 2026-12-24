@@ -14,6 +14,8 @@ use crate::vision::Picture;
 pub enum Style {
     ChatMl,
     Qwen4,
+    /// Qwen3.8 and what is built on it.
+    Qwen35,
     Glimmer,
 }
 
@@ -181,9 +183,11 @@ fn parts(content: &str) -> (&str, &str) {
 
 /// The thoughts and the text of an earlier answer, however the client sent them.
 fn thought_and_text(m: &Message) -> (&str, &str) {
-    let (inline, text) = parts(&m.content);
-    let apart = m.thought.trim();
-    (if apart.is_empty() { inline } else { apart }, text)
+    match m.thought.trim() {
+        "" => parts(&m.content),
+        // they came apart: a mark in the text is text
+        apart => (apart, m.content.trim()),
+    }
 }
 
 /// Tool results in the order of the calls they answer, if every one of them
@@ -209,6 +213,7 @@ impl Style {
         match architecture {
             Some("muse-glimmer") => Style::Glimmer,
             Some("qwen4exp") => Style::Qwen4,
+            Some("qwen35") => Style::Qwen35,
             _ => Style::ChatMl,
         }
     }
@@ -218,13 +223,14 @@ impl Style {
         match self {
             Style::Glimmer => &[Effort::Off, Effort::Low, Effort::Medium, Effort::High, Effort::Most],
             Style::Qwen4 => &[Effort::Off, Effort::Low, Effort::High, Effort::Most],
+            Style::Qwen35 => &[Effort::Off, Effort::Low, Effort::Medium, Effort::Most],
             Style::ChatMl => &[Effort::Off, Effort::High],
         }
     }
 
     /// What its makers use when nobody asks.
     pub fn usual_effort(self) -> Effort {
-        if self == Style::Glimmer { Effort::Most } else { Effort::High }
+        if matches!(self, Style::Glimmer | Style::Qwen35) { Effort::Most } else { Effort::High }
     }
 
     /// The effort itself if the model knows it, else the next one up.
@@ -241,7 +247,7 @@ impl Style {
         if self != Style::Qwen4 && msgs.iter().any(|m| !m.pictures.is_empty()) {
             return Err(bad("this model cannot see pictures"));
         }
-        if self != Style::Qwen4 && (!tools.is_empty() || msgs.iter().any(|m| m.role == "tool" || !m.calls.is_empty())) {
+        if !matches!(self, Style::Qwen4 | Style::Qwen35) && (!tools.is_empty() || msgs.iter().any(|m| m.role == "tool" || !m.calls.is_empty())) {
             return Err(bad("tools are not supported for this model yet"));
         }
         match self {
@@ -250,6 +256,7 @@ impl Style {
                 glimmer(msgs, effort)?.prompt(tok, tok.encode("")?)
             }
             Style::Qwen4 => qwen4(msgs, tools, effort)?.prompt(tok, Vec::new()),
+            Style::Qwen35 => qwen35(msgs, tools, effort)?.prompt(tok, Vec::new()),
             Style::ChatMl => chat_ml(msgs, effort != Effort::Off)?.prompt(tok, Vec::new()),
         }
     }
@@ -269,7 +276,7 @@ fn chat_ml(msgs: &[Message], think: bool) -> io::Result<Page> {
         let role = role(m)?;
         // thoughts of earlier answers are not part of the conversation
         let said = match m.content.split_once("</think>") {
-            Some((a, b)) if role == "assistant" && a.trim_start().starts_with("<think>") => b.trim_start(),
+            Some((a, b)) if role == "assistant" && m.thought.trim().is_empty() && a.trim_start().starts_with("<think>") => b.trim_start(),
             _ => &m.content,
         };
         p.mark(&format!("<|im_start|>{role}\n")).text(said).mark("<|im_end|>\n");
@@ -278,6 +285,82 @@ fn chat_ml(msgs: &[Message], think: bool) -> io::Result<Page> {
     if !think {
         p.mark("<think>\n\n</think>\n\n");
     }
+    Ok(p)
+}
+
+/// A call as both Qwen formats write it.
+fn write_call(p: &mut Page, c: &Call) -> io::Result<()> {
+    p.mark("<tool_call>\n<function=").text(&c.name).mark(">\n");
+    let Value::Obj(args) = &c.args else { return Err(bad("the arguments of a tool call must be an object")) };
+    for (k, v) in args {
+        p.mark("<parameter=").text(k).mark(">\n").text(&v.as_str().map_or_else(|| v.spaced(), str::to_string)).mark("\n</parameter>\n");
+    }
+    p.mark("</function>\n</tool_call>");
+    Ok(())
+}
+
+fn qwen35(msgs: &[Message], tools: &[Value], effort: Effort) -> io::Result<Page> {
+    // only the leading ones are the system's
+    let lead = msgs.iter().position(|m| !matches!(role(m), Ok("system"))).unwrap_or(msgs.len());
+    let (head, rest) = msgs.split_at(lead);
+    let system: Vec<&str> = head.iter().map(|m| m.content.trim()).filter(|s| !s.is_empty()).collect();
+    let instruction = match effort {
+        Effort::Most => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+        Effort::Low => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+        _ => "",
+    };
+    let mut p = Page::default();
+    if !instruction.is_empty() || !tools.is_empty() || !system.is_empty() {
+        p.mark("<|im_start|>system\n").mark(instruction);
+        let mut gap = if instruction.is_empty() { "" } else { "\n\n" };
+        if !tools.is_empty() {
+            p.mark(gap).mark("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+            for t in tools {
+                p.mark("\n").text(&t.spaced());
+            }
+            p.mark("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+            gap = "\n\n";
+        }
+        for s in system {
+            p.mark(gap).text(s);
+            gap = "\n";
+        }
+        p.mark("<|im_end|>\n");
+    }
+    // tool answers in a row share one message of the user
+    let mut answering = false;
+    for m in in_order(rest) {
+        let role = role(m)?;
+        if answering && role != "tool" {
+            p.mark("<|im_end|>\n");
+        }
+        match role {
+            "system" => return Err(bad("the system message must be at the beginning")),
+            "tool" => {
+                if !answering {
+                    p.mark("<|im_start|>user");
+                }
+                p.mark("\n<tool_response>\n").text(m.content.trim()).mark("\n</tool_response>");
+            }
+            "assistant" => {
+                let (thought, said) = thought_and_text(m);
+                p.mark("<|im_start|>assistant\n<think>\n").text(thought).mark("\n</think>\n\n").text(said);
+                for (i, c) in m.calls.iter().enumerate() {
+                    p.mark(if i > 0 { "\n" } else if said.is_empty() { "" } else { "\n\n" });
+                    write_call(&mut p, c)?;
+                }
+                p.mark("<|im_end|>\n");
+            }
+            _ => {
+                p.mark("<|im_start|>user\n").text(m.content.trim()).mark("<|im_end|>\n");
+            }
+        }
+        answering = role == "tool";
+    }
+    if answering {
+        p.mark("<|im_end|>\n");
+    }
+    p.mark(if effort == Effort::Off { "<|im_start|>assistant\n<think>\n\n</think>\n\n" } else { "<|im_start|>assistant\n<think>\n" });
     Ok(p)
 }
 
@@ -310,12 +393,7 @@ fn qwen4(msgs: &[Message], tools: &[Value], effort: Effort) -> io::Result<Page> 
                 let (thought, rest) = thought_and_text(m);
                 p.mark("<think>").text(thought).mark("</think>").text(rest);
                 for c in &m.calls {
-                    p.mark("<tool_call>\n<function=").text(&c.name).mark(">\n");
-                    let Value::Obj(args) = &c.args else { return Err(bad("the arguments of a tool call must be an object")) };
-                    for (k, v) in args {
-                        p.mark("<parameter=").text(k).mark(">\n").text(&v.as_str().map_or_else(|| v.spaced(), str::to_string)).mark("\n</parameter>\n");
-                    }
-                    p.mark("</function>\n</tool_call>");
+                    write_call(&mut p, c)?;
                 }
             }
             "tool" => {
@@ -380,16 +458,65 @@ pub enum Piece {
     Call(Call),
 }
 
-/// Splits the text of an answer while it is being written.
+/// What a token of an answer means.
+#[derive(Debug, PartialEq)]
+pub enum Said {
+    Text(String),
+    Mark(Mark),
+}
+
+/// What the format itself writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Think,
+    Thought,
+    Call,
+    Called,
+}
+
+impl Mark {
+    pub const ALL: [Mark; 4] = [Mark::Think, Mark::Thought, Mark::Call, Mark::Called];
+
+    pub fn letters(self) -> &'static str {
+        match self {
+            Mark::Think => "<think>",
+            Mark::Thought => "</think>",
+            Mark::Call => "<tool_call>",
+            Mark::Called => "</tool_call>",
+        }
+    }
+}
+
+impl Said {
+    pub fn letters(&self) -> &str {
+        match self {
+            Said::Text(s) => s,
+            Said::Mark(m) => m.letters(),
+        }
+    }
+}
+
+/// Splits an answer while it is being written.  A mark is a token: text that
+/// only spells one is text, unless the vocabulary has no token for it.
 #[derive(Default)]
 pub struct Reader {
     /// The tools of the request; without any, calls are not looked for.
     tools: Vec<Value>,
+    /// The marks without a token: only these are looked for in the text.
+    spelled: Vec<Mark>,
     held: String,
     at: At,
     /// Drop white space until something else comes.
     fresh: bool,
     calls: usize,
+    /// Where a call that turns out to be none goes back to.
+    before: At,
+    /// What is held of a call begins like one.
+    named: bool,
+    /// The marks come from the headers of messages, so a thought may follow text.
+    headed: bool,
+    /// The format puts a newline before the end of a thought.
+    tight: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -402,93 +529,196 @@ enum At {
     Call,
 }
 
-const THINK: &str = "<think>";
-const THOUGHT: &str = "</think>";
-const CALL: &str = "<tool_call>";
-const CALLED: &str = "</tool_call>";
 const NAME: &str = "<function=";
 
 impl Reader {
-    pub fn new(tools: Vec<Value>) -> Reader {
-        Reader { tools, ..Default::default() }
+    pub fn new(tools: Vec<Value>, spelled: &[Mark]) -> Reader {
+        Reader { tools, spelled: spelled.to_vec(), ..Default::default() }
     }
 
-    pub fn push(&mut self, s: &str) -> Vec<Piece> {
-        self.held.push_str(s);
+    /// For a model that addresses each message to itself or to the user.
+    pub fn headed(self, headed: bool) -> Reader {
+        Reader { headed, ..self }
+    }
+
+    /// For a format whose thoughts end on a line of their own.
+    pub fn tight(self, tight: bool) -> Reader {
+        Reader { tight, ..self }
+    }
+
+    pub fn push(&mut self, said: Said) -> Vec<Piece> {
         let mut out = Vec::new();
-        loop {
-            let mark = match self.at {
-                At::Call => {
-                    if !self.call(&mut out) {
-                        return out;
-                    }
-                    continue;
+        match said {
+            Said::Mark(m) => self.mark(m, &mut out),
+            Said::Text(s) => self.text(&s, &mut out),
+        }
+        out
+    }
+
+    /// The state after a mark, whether it came as a token or was spelled.
+    fn mark(&mut self, m: Mark, out: &mut Vec<Piece>) {
+        if self.at == At::Call {
+            if self.named {
+                // only the end of the call means something in here
+                let n = self.held.len();
+                if m != Mark::Called || !self.close(n, n, out) {
+                    self.held.push_str(m.letters());
                 }
-                At::Start => THINK,
-                At::Thought => THOUGHT,
-                At::Text if self.tools.is_empty() => {
-                    self.say(self.held.len(), &mut out);
-                    return out;
-                }
-                At::Text => CALL,
-            };
-            if self.at == At::Start {
-                let t = self.held.trim_start();
-                if let Some(rest) = t.strip_prefix(THINK) {
-                    self.held = rest.to_string();
-                    (self.at, self.fresh) = (At::Thought, true);
-                } else if THINK.starts_with(t) {
-                    return out;
-                } else {
+                return;
+            }
+            self.no_call(out);
+        }
+        if self.at == At::Start && m == Mark::Think && self.held.trim().is_empty() {
+            self.held.clear();
+        }
+        if self.tight && self.at == At::Thought && m == Mark::Thought {
+            self.held.truncate(self.held.trim_end().len());
+        }
+        // letters that might have begun a mark are text after all
+        self.say(self.held.len(), out);
+        match (m, self.at) {
+            (Mark::Think, At::Start) => (self.at, self.fresh) = (At::Thought, true),
+            (Mark::Think, At::Text) if self.headed => (self.at, self.fresh) = (At::Thought, true),
+            (Mark::Thought, At::Thought) => (self.at, self.fresh) = (At::Text, true),
+            // in a thought: the model forgot to close it
+            (Mark::Call, at) if !self.tools.is_empty() => {
+                self.before = if at == At::Thought { At::Thought } else { At::Text };
+                (self.at, self.fresh, self.named) = (At::Call, true, false);
+            }
+            (_, at) => {
+                if at == At::Start {
                     self.at = At::Text;
                 }
-                continue;
+                self.held.push_str(m.letters());
+                self.say(self.held.len(), out);
             }
-            let Some(i) = self.held.find(mark) else {
-                // the end may be the start of a mark
-                let safe = self.held.char_indices().map(|c| c.0).find(|&i| mark.starts_with(&self.held[i..])).unwrap_or(self.held.len());
-                self.say(safe, &mut out);
-                return out;
-            };
-            self.say(i, &mut out);
-            self.held.drain(..mark.len());
-            (self.at, self.fresh) = (if self.at == At::Text { At::Call } else { At::Text }, true);
         }
     }
 
-    /// Takes a call off `held`, or gives up on it; false if more has to come.
-    fn call(&mut self, out: &mut Vec<Piece>) -> bool {
-        let start = self.held.trim_start();
-        if !start.starts_with(NAME) {
-            if NAME.starts_with(start) {
+    fn text(&mut self, s: &str, out: &mut Vec<Piece>) {
+        // the bytes of `held` that were looked at before
+        let mut old = self.held.len();
+        self.held.push_str(s);
+        loop {
+            let mark = match self.at {
+                At::Start => {
+                    let t = self.held.trim_start();
+                    let think = Mark::Think.letters();
+                    let spelled = self.spelled.contains(&Mark::Think);
+                    if spelled && t.starts_with(think) {
+                        Mark::Think
+                    } else if t.is_empty() || spelled && think.starts_with(t) {
+                        return;
+                    } else {
+                        self.at = At::Text;
+                        continue;
+                    }
+                }
+                At::Thought => Mark::Thought,
+                At::Text => Mark::Call,
+                At::Call => {
+                    if !self.call(old, out) {
+                        return;
+                    }
+                    old = 0;
+                    continue;
+                }
+            };
+            if !self.spelled.contains(&mark) || mark == Mark::Call && self.tools.is_empty() {
+                self.hand(self.held.len(), out);
+                return;
+            }
+            let letters = mark.letters();
+            let Some(i) = self.held.find(letters) else {
+                // the end may be the start of a mark
+                let safe = self.held.char_indices().map(|c| c.0).find(|&i| letters.starts_with(&self.held[i..])).unwrap_or(self.held.len());
+                self.hand(safe, out);
+                return;
+            };
+            let rest = self.held.split_off(i + letters.len());
+            self.held.truncate(i);
+            if self.at == At::Start {
+                self.held.clear(); // white space before the thought
+            }
+            self.mark(mark, out);
+            self.held = rest;
+            old = 0;
+        }
+    }
+
+    /// Looks at a call that grew past its first `old` bytes; false if more has
+    /// to come.  Only what is new is searched: a call can hold a whole file.
+    fn call(&mut self, old: usize, out: &mut Vec<Piece>) -> bool {
+        if !self.named {
+            let start = self.held.trim_start();
+            if NAME.starts_with(start) && start != NAME {
                 return false;
             }
-            // the text only talks about calls
-            out.push(Piece::Text(CALL.into()));
-            (self.at, self.fresh) = (At::Text, false);
-            return true;
-        }
-        // a value may hold the end mark as well, for example in a program that
-        // reads calls: it only counts where a whole call ends
-        for (i, _) in self.held.match_indices(CALLED) {
-            let body = self.held[..i].trim_end();
-            if !body.ends_with("</function>") {
-                continue;
+            if !start.starts_with(NAME) {
+                self.no_call(out);
+                return true;
             }
-            let piece = match self.parse(body) {
-                Some((name, args)) => {
-                    self.calls += 1;
-                    Piece::Call(Call { id: format!("call_{:08x}{:x}", seed(), self.calls), name, args })
-                }
-                None if body.ends_with("\n</function>") => Piece::Text(format!("{CALL}{}{CALLED}", &self.held[..i])),
-                None => continue,
-            };
-            out.push(piece);
-            self.held.drain(..i + CALLED.len());
-            (self.at, self.fresh) = (At::Text, true);
-            return true;
+            self.named = true;
+        }
+        if !self.spelled.contains(&Mark::Called) {
+            return false;
+        }
+        let end = Mark::Called.letters();
+        let mut from = old.saturating_sub(end.len() - 1);
+        while !self.held.is_char_boundary(from) {
+            from -= 1;
+        }
+        while let Some(i) = self.held[from..].find(end).map(|i| from + i) {
+            if self.close(i, i + end.len(), out) {
+                return true;
+            }
+            from = i + end.len();
         }
         false
+    }
+
+    /// The text only talks about calls.
+    fn no_call(&mut self, out: &mut Vec<Piece>) {
+        (self.at, self.fresh) = (self.before, false);
+        out.push(self.piece(Mark::Call.letters().into()));
+    }
+
+    /// Text of the thought or of the answer, wherever it is.
+    fn piece(&self, s: String) -> Piece {
+        if self.at == At::Thought { Piece::Thought(s) } else { Piece::Text(s) }
+    }
+
+    /// A call, if `body` is all of one.
+    fn whole(&mut self, body: &str) -> Option<Piece> {
+        let (name, args) = self.parse(body).filter(|_| body.ends_with("</function>"))?;
+        self.calls += 1;
+        Some(Piece::Call(Call { id: format!("call_{:08x}{:x}", seed(), self.calls), name, args }))
+    }
+
+    /// The end mark of a call after `end` bytes of it; `next` bytes are used up
+    /// if it ends there.  A value may hold the mark as well, for example in a
+    /// program that reads calls: it only counts where a whole call ends.
+    fn close(&mut self, end: usize, next: usize, out: &mut Vec<Piece>) -> bool {
+        let held = std::mem::take(&mut self.held);
+        let body = held[..end].trim_end();
+        let piece = self.whole(body).inspect(|_| self.at = At::Text).or_else(|| {
+            body.ends_with("\n</function>").then(|| {
+                self.at = self.before;
+                self.piece(format!("{}{}{}", Mark::Call.letters(), &held[..end], Mark::Called.letters()))
+            })
+        });
+        self.held = held;
+        let Some(piece) = piece else { return false };
+        out.push(piece);
+        self.held.drain(..next);
+        self.fresh = true;
+        true
+    }
+
+    /// Like `say`, but the end of a tight thought waits: it may be the format's.
+    fn hand(&mut self, n: usize, out: &mut Vec<Piece>) {
+        let keep = self.tight && self.at == At::Thought;
+        self.say(if keep { n.min(self.held.trim_end().len()) } else { n }, out);
     }
 
     /// Hands out the first `n` bytes.
@@ -499,7 +729,7 @@ impl Reader {
         }
         if !s.is_empty() {
             self.fresh = false;
-            out.push(if self.at == At::Thought { Piece::Thought(s) } else { Piece::Text(s) });
+            out.push(self.piece(s));
         }
     }
 
@@ -507,8 +737,15 @@ impl Reader {
     pub fn finish(&mut self) -> Vec<Piece> {
         let mut out = Vec::new();
         if self.at == At::Call {
-            self.held.insert_str(0, CALL);
-            self.at = At::Text;
+            let held = std::mem::take(&mut self.held);
+            // the model may have ended its turn without the last mark
+            if let Some(call) = self.whole(held.trim_end()) {
+                self.at = At::Text;
+                out.push(call);
+                return out;
+            }
+            self.held = format!("{}{held}", Mark::Call.letters());
+            (self.at, self.fresh) = (self.before, false);
         }
         self.say(self.held.len(), &mut out);
         out
@@ -517,10 +754,6 @@ impl Reader {
     /// Is it in the middle of a thought?
     pub fn thinking(&self) -> bool {
         self.at == At::Thought
-    }
-
-    pub fn called(&self) -> bool {
-        self.calls > 0
     }
 
     /// `<function=name>`, then `<parameter=name>` value `</parameter>` for each.
@@ -604,7 +837,8 @@ mod tests {
 
     fn read(tools: &str, answer: &str, step: usize) -> Vec<Piece> {
         let Value::Arr(tools) = json::parse(tools.as_bytes()).expect("json") else { panic!("list") };
-        let mut r = Reader::new(tools);
+        // a vocabulary without tokens for the marks: they are spelled
+        let mut r = Reader::new(tools, &Mark::ALL);
         let mut out: Vec<Piece> = Vec::new();
         let chars: Vec<char> = answer.chars().collect();
         let mut add = |p: Vec<Piece>| {
@@ -617,7 +851,7 @@ mod tests {
             }
         };
         for c in chars.chunks(step) {
-            add(r.push(&c.iter().collect::<String>()));
+            add(r.push(Said::Text(c.iter().collect())));
         }
         add(r.finish());
         out
@@ -672,8 +906,27 @@ mod tests {
             assert_eq!((c.args["text"].as_str(), rest.as_str()), (Some(text), "done"));
         }
         // only mentioned, not called: the text goes on at once
-        let mut r = Reader::new(vec![obj([("name", "x".into())])]);
-        assert_eq!(r.push("use <tool_call> for"), ["use ", "<tool_call>", " for"].map(|t| Piece::Text(t.into())));
+        let mut r = Reader::new(vec![obj([("name", "x".into())])], &Mark::ALL);
+        assert_eq!(r.push(Said::Text("use <tool_call> for".into())), ["use ", "<tool_call>", " for"].map(|t| Piece::Text(t.into())));
+    }
+
+    #[test]
+    fn a_long_call_costs_its_length() {
+        for (spelled, marks) in [(&Mark::ALL[..], false), (&[], true)] {
+            let mut r = Reader::new(vec![obj([("name", "w".into())])], spelled);
+            let say = |r: &mut Reader, m: Mark| r.push(if marks { Said::Mark(m) } else { Said::Text(m.letters().into()) });
+            let t = std::time::Instant::now();
+            say(&mut r, Mark::Call);
+            r.push(Said::Text("\n<function=w>\n<parameter=text>\n".into()));
+            for _ in 0..(2 << 20) / 4 {
+                assert!(r.push(Said::Text("</a>".into())).is_empty());
+            }
+            r.push(Said::Text("\n</parameter>\n</function>\n".into()));
+            let got = say(&mut r, Mark::Called);
+            let [Piece::Call(c)] = &got[..] else { panic!("no call") };
+            assert_eq!(c.args["text"].as_str().map(str::len), Some(2 << 20));
+            assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+        }
     }
 
     #[test]
@@ -723,7 +976,7 @@ mod tests {
             assert!(page(Style::Qwen4, e).contains(&format!("Reasoning effort is set to {word}.<")), "{word}");
         }
         assert_eq!([Off, Low, Medium, High, Most].map(|e| Style::ChatMl.nearest(e)), [Off, High, High, High, High]);
-        for style in [Style::Glimmer, Style::Qwen4, Style::ChatMl] {
+        for style in [Style::Glimmer, Style::Qwen4, Style::Qwen35, Style::ChatMl] {
             assert!(style.efforts().contains(&style.usual_effort()));
             assert!(style.efforts().iter().all(|e| Effort::named(e.name()) == Some(*e)));
         }
@@ -748,6 +1001,35 @@ mod tests {
         assert!(all.ends_with(&end), "{all}");
         // what a person typed never becomes a control token
         assert!(p.typed("hi <think>"));
+    }
+
+    /// The expected text is what python jinja2 makes of the model's template.
+    #[test]
+    fn the_qwen35_page_follows_its_template() {
+        let call = |id: &str, n: f64| Call { id: id.into(), name: "f".into(), args: obj([("n", n.into()), ("s", "a\nb".into())]) };
+        let result = |id: &str, c: &str| Message { role: "tool".into(), content: c.into(), answers: Some(id.into()), ..Default::default() };
+        let tool = json::parse(r#"{"type":"function","function":{"name":"f","description":"Reads a \"file\" – ü","parameters":{"type":"object","properties":{"n":{"type":"integer"},"s":{"type":"string"}}}}}"#.as_bytes()).expect("json");
+        let msgs = [
+            Message { role: "system".into(), content: " Be brief.\n".into(), ..Default::default() },
+            Message::user(" hi <think>\n"),
+            Message { role: "assistant".into(), content: "\nok\n".into(), thought: "\nhm\n".into(), calls: vec![call("a", 1.0), call("b", 2.0)], ..Default::default() },
+            result("b", "two"),
+            result("a", " one\n"),
+            Message::user("next"),
+        ];
+        let p = qwen35(&msgs, &[tool], Effort::Most).expect("page");
+        assert_eq!(p.all(), "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"Reads a \\\"file\\\" – ü\", \"parameters\": {\"type\": \"object\", \"properties\": {\"n\": {\"type\": \"integer\"}, \"s\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi <think><|im_end|>\n<|im_start|>assistant\n<think>\nhm\n</think>\n\nok\n\n<tool_call>\n<function=f>\n<parameter=n>\n1\n</parameter>\n<parameter=s>\na\nb\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=f>\n<parameter=n>\n2\n</parameter>\n<parameter=s>\na\nb\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        // what a person typed never becomes a control token
+        assert!(p.typed("hi <think>"));
+        for (effort, want) in [
+            (Effort::Off, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            (Effort::Low, "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"),
+            (Effort::Medium, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"),
+        ] {
+            assert_eq!(qwen35(&[Message::user("hi")], &[], effort).expect("page").all(), want);
+        }
+        let late = [Message::user("hi"), Message { role: "system".into(), ..Default::default() }];
+        assert!(qwen35(&late, &[], Effort::Most).is_err());
     }
 
     #[test]

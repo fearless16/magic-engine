@@ -173,6 +173,11 @@ impl Raw {
         Raw { kind, rows, cols, data }
     }
 
+    /// Bytes it takes.
+    pub fn bytes(&self) -> u64 {
+        self.data.len() as u64
+    }
+
     fn stride(&self) -> usize {
         let (n, b) = self.kind.block();
         self.cols / n * b

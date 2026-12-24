@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::lens::{Lens, RULES, order};
 use super::steps::Eyes;
 use super::{Picture, Weights};
-use crate::gpu::{Gpu, Loader};
+use crate::gpu::{Gpu, Loader, Place};
 use crate::image::{self, Image};
 use crate::loader::gguf::scan_gguf;
 use crate::weights::{Source, f16_to_f32, f32_to_f16, invalid};
@@ -213,6 +213,11 @@ fn the_encoder_matches_plain_arithmetic() {
             assert!(got.vectors == first, "the same picture gives other bits");
         }
     }
+    // weights in system memory give the same bits
+    up.place = Place::Ram;
+    let mut far = Eyes::build(&mut up, small(), &w).expect("an encoder");
+    let got = far.see(&gpu, &picture(&l, noise_image(5 * 8, 3 * 8, 115), 5)).expect("vectors");
+    assert!(got.vectors == first, "system memory changes the vectors");
 }
 
 /// A file with something we do not know must not load as if we did.
@@ -300,5 +305,5 @@ fn real_weights_give_the_exact_vectors() {
     }
     assert!(fine, "not the vectors of the model");
     let took = free.saturating_sub(gpu.vram_free().0);
-    println!("takes {:.2} GB, planned {:.2}", took as f64 / 1e9, Eyes::bytes(&lens) as f64 / 1e9);
+    println!("takes {:.2} GB, planned {:.2}", took as f64 / 1e9, (Eyes::bytes(&lens).0 + Eyes::bytes(&lens).1) as f64 / 1e9);
 }

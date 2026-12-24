@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
 
-use super::mat::Mat;
+use super::mat::{Mat, Tall};
 use super::vk::{Gpu, Pipe};
 use crate::weights::{Kind, invalid};
 
@@ -36,6 +36,8 @@ pub enum Acts {
     Gated,
     /// x += rmsnorm(y) * post, then as `Normed`
     Joined,
+    /// x += y, then as `Normed`
+    Added,
 }
 
 /// Lanes for a step over `n` values in blocks of 32.
@@ -104,6 +106,10 @@ impl Pipes {
             e.insert([a?, b?, c?, d?]);
         }
         Ok(())
+    }
+
+    pub fn need_tall(&mut self, gpu: &Gpu, m: &Tall, mode: u32) -> io::Result<()> {
+        m.parts.iter().try_for_each(|(m, _)| self.need(gpu, m, mode))
     }
 
     pub fn need_quant(&mut self, gpu: &Gpu, how: Acts, n: usize, half: bool) -> io::Result<()> {

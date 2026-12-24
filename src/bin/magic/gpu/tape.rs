@@ -3,7 +3,7 @@
 
 use std::io;
 
-use super::mat::{Loader, Mat};
+use super::mat::{Loader, Mat, Tall};
 use super::pipes::{Acts, PICK, Pipes, WRITE, attention};
 use super::vk::{Buf, Cmd, Gpu, Pipe, Place};
 use crate::rows::MAX_ROWS;
@@ -12,8 +12,6 @@ use crate::rows::MAX_ROWS;
 /// row has to see before it is worth it.
 const SEG: usize = 2048;
 const LEAST: usize = 1024;
-/// Values per head attn_cm.comp is written for.
-const CORES_HD: usize = 128;
 
 /// Where rows wait for a matrix: as f16 for the matrix cores, or as int8 with
 /// scales.
@@ -131,6 +129,11 @@ impl Tape<'_> {
         self.mul_part(mode, m, 0, from, y, stride, (self.t, m.groups));
     }
 
+    /// `mul` with every part of `m`, each to its own columns of `y`.
+    pub fn mul_tall(&self, mode: u32, m: &Tall, from: Input, y: u64, stride: usize) {
+        m.parts.iter().for_each(|(m, at)| self.mul(mode, m, from, y + *at as u64 * 4, stride));
+    }
+
     /// Matrix number `which` of a buffer that holds several, for that many
     /// rows, and only the first `groups` of 64 weight rows.
     #[allow(clippy::too_many_arguments)]
@@ -192,12 +195,18 @@ pub struct Far {
 impl Far {
     /// None if the GPU or the model cannot do it.  `seen` as in `Pipes::new`.
     pub fn new(up: &Loader, (nh, hd): (usize, usize), kv_slots: usize, seen: usize) -> io::Result<Option<Far>> {
-        if !up.far || hd != CORES_HD {
+        // the shader as built for so many values per head, and its lanes
+        let (cores, lanes) = match hd {
+            128 => (&spv!("attn_cm")[..], 512),
+            256 => (&spv!("attn_cm_256")[..], 256),
+            _ => return Ok(None),
+        };
+        if !up.far {
             return Ok(None);
         }
         let segs = kv_slots.div_ceil(SEG);
         Ok(Some(Far {
-            cores: up.gpu.pipeline(spv!("attn_cm"), 32, &[0, 0, 0, 512])?,
+            cores: up.gpu.pipeline(cores, 32, &[0, 0, 0, lanes])?,
             rest: attention(up.gpu, seen, false, true)?,
             parts: up.gpu.buffer((segs * Self::part(nh, hd)) as u64, Place::Vram)?,
             segs: segs as u32,

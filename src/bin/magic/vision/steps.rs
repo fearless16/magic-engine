@@ -143,14 +143,15 @@ impl<W: Weights> Reader<'_, '_, W> {
 }
 
 impl Eyes {
-    /// GPU memory it takes, weights and the largest picture.
-    pub fn bytes(l: &Lens) -> u64 {
+    /// GPU memory it takes: its weights, which may also lie in system memory,
+    /// and its buffers for the largest picture.
+    pub fn bytes(l: &Lens) -> (u64, u64) {
         let m = |rows: usize, cols: usize| (rows.next_multiple_of(16 * RT) * cols.next_multiple_of(16) * 2) as u64;
         let long = l.d * l.merge * l.merge;
         let layer = m(3 * l.d, l.d) + m(l.d, l.d) + m(l.ffn, l.d) + m(l.d, l.ffn);
-        let work: u64 = Work::sizes(l, l.most()).iter().map(|s| s.0).sum();
+        let work: u64 = Work::sizes(l, l.most()).iter().filter(|s| s.1 != Place::Readback).map(|s| s.0).sum();
         // norms and biases are small change
-        l.layers as u64 * layer + m(long, long) + m(l.out, long) + (l.side * l.side * l.d * 4) as u64 + work + (32 << 20)
+        (l.layers as u64 * layer + m(long, long) + m(l.out, long) + (l.side * l.side * l.d * 4) as u64 + (32 << 20), work)
     }
 
     pub fn build(up: &mut Loader, lens: Lens, w: &impl Weights) -> io::Result<Eyes> {

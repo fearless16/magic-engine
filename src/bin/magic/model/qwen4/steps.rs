@@ -3,7 +3,7 @@
 use std::io;
 
 use super::load::raw_width;
-use super::{BLOCK, Body, DENSE, EXPERTS, HEAD, Layer, LOW, LOW_STRIDE, Mix, PAST_WORDS, Qwen4, S, SCOUT, SCOUTS, Sizes, USED};
+use super::{BLOCK, Before, Body, DENSE, EXPERTS, Experts, HEAD, Layer, LOW, LOW_STRIDE, Mix, Net, PAST_WORDS, Qwen4, S, SCOUT, SCOUTS, Sizes, USED};
 use crate::gpu::{Acts, Buf, Cmd, FIRST, Gpu, Heads, Input, Mat, Pipe, Pipes, Place, Quant, SECOND, Tape, Turn, WRITE, spv};
 use crate::rows::MAX_ROWS;
 
@@ -28,7 +28,8 @@ pub struct Extra {
 }
 
 impl Extra {
-    pub fn new(gpu: &Gpu, ctx: usize) -> io::Result<Extra> {
+    /// `silu`: the gate of the delta nets goes through silu, not sigmoid.
+    pub fn new(gpu: &Gpu, ctx: usize, silu: bool) -> io::Result<Extra> {
         let pipe = |spv: &[u8], spec: &[u32]| gpu.pipeline(spv, 64, spec);
         let (streams, route, blend, index) = (spv!("streams"), spv!("route"), spv!("blend"), spv!("index"));
         let (grams, loose) = (spv!("ngram"), spv!("matf"));
@@ -38,7 +39,7 @@ impl Extra {
             mix: pipe(streams, &[2, 0, 0, 512])?,
             conv: pipe(spv!("conv"), &[])?,
             delta: pipe(spv!("delta"), &[])?,
-            gnorm: pipe(spv!("gnorm"), &[])?,
+            gnorm: pipe(spv!("gnorm"), &[silu as u32])?,
             route: [pipe(route, &[0])?, pipe(route, &[1])?],
             blend: [pipe(blend, &[0, 0, 0, 256])?, pipe(blend, &[1, 0, 0, 512])?],
             ngram: [pipe(grams, &[0, 0, 0, 512])?, pipe(grams, &[1, 0, 0, 512])?],
@@ -97,18 +98,20 @@ pub struct Work {
 impl Work {
     pub fn new(gpu: &Gpu, s: &Sizes) -> io::Result<Work> {
         let r = MAX_ROWS;
+        // what only streams and experts need stays empty without them
+        let (streams, moe) = (s.streams, (s.streams > 1) as usize);
         let floats = |n: usize| gpu.buffer((r * n * 4) as u64, Place::Vram);
         let halves = |n: usize| gpu.buffer((r * n * 2) as u64, Place::Vram);
         let mapped = |n: usize| gpu.buffer((n * 4) as u64, Place::VramMapped);
         let (qd, kd, zd) = (s.nh * s.hd, s.nkv * s.hd, s.nv * HEAD);
         Ok(Work {
-            x: mapped(r * S * s.d)?,
-            normed: floats(S * s.d)?,
-            normed_h: halves(S * s.d)?,
-            low: floats(S * LOW_STRIDE)?,
-            low_h: halves(LOW)?,
-            gate: floats(S * s.d)?,
-            mixed: floats(s.d)?,
+            x: mapped(r * streams * s.d)?,
+            normed: floats(moe * S * s.d)?,
+            normed_h: halves(moe * S * s.d)?,
+            low: floats(moe * S * LOW_STRIDE)?,
+            low_h: halves(moe * LOW)?,
+            gate: floats(moe * S * s.d)?,
+            mixed: floats(moe * s.d)?,
             mixed_h: halves(s.d)?,
             y: floats((raw_width(s) + zd).max(2 * qd + 2 * kd))?,
             gates: floats((2 * s.nv).next_multiple_of(64))?,
@@ -116,19 +119,20 @@ impl Work {
             att: floats(qd.max(zd))?,
             att_h: halves(qd.max(zd))?,
             result: floats(s.d)?,
-            router: floats(LOW_STRIDE)?,
+            router: floats(moe * LOW_STRIDE)?,
+            // without experts, gate and up of the whole feed-forward
             shared: floats(2 * s.ffn)?,
             shared_h: halves(s.ffn)?,
-            shared_out: floats(s.d)?,
-            plan: gpu.buffer(((8 + EXPERTS + EXPERTS * r + 3 * r * USED + r) * 4) as u64, Place::Vram)?,
+            shared_out: floats(moe * s.d)?,
+            plan: gpu.buffer((moe * (8 + EXPERTS + EXPERTS * r + 3 * r * USED + r) * 4) as u64, Place::Vram)?,
             // every expert may be asked for, by all rows
-            firsts: floats(EXPERTS * 2 * s.ffn)?,
-            firsts_h: halves(EXPERTS * s.ffn)?,
-            seconds: floats(USED * s.d)?,
-            table: mapped(r * s.d)?,
-            key: floats(S * s.d)?,
-            value: floats(s.d)?,
-            wish: floats(S)?,
+            firsts: floats(moe * EXPERTS * 2 * s.ffn)?,
+            firsts_h: halves(moe * EXPERTS * s.ffn)?,
+            seconds: floats(moe * USED * s.d)?,
+            table: mapped(moe * r * s.d)?,
+            key: floats(moe * S * s.d)?,
+            value: floats(moe * s.d)?,
+            wish: floats(moe * S)?,
             past: mapped(PAST_WORDS)?,
             scout: floats((SCOUTS + 1) * SCOUT)?,
             scout_q: floats(SCOUTS * SCOUT)?,
@@ -144,31 +148,57 @@ impl Mix {
     }
 }
 
-impl Layer {
-    pub fn need(&self, p: &mut Pipes, gpu: &Gpu) -> io::Result<()> {
-        self.before_body.need(p, gpu)?;
-        self.before_ffn.need(p, gpu)?;
-        match &self.body {
-            Body::Delta { qkvz, gates, out, .. } => [qkvz, gates, out].into_iter().try_for_each(|m| p.need(gpu, m, WRITE))?,
-            Body::Full { qkvg, out, .. } => [qkvg, out].into_iter().try_for_each(|m| p.need(gpu, m, WRITE))?,
+impl Before {
+    pub fn need(&self, p: &mut Pipes, gpu: &Gpu, d: usize) -> io::Result<()> {
+        match self {
+            Before::Mix(m) => m.need(p, gpu),
+            Before::Norm(_) => {
+                p.need_quant(gpu, Acts::Normed, d, true)?;
+                p.need_quant(gpu, Acts::Added, d, true)
+            }
         }
-        p.need(gpu, &self.shared_first, WRITE)?;
-        p.need(gpu, &self.shared_second, WRITE)?;
-        p.need(gpu, &self.first, FIRST)?;
-        p.need(gpu, &self.second, SECOND)
+    }
+}
+
+impl Layer {
+    pub fn need(&self, p: &mut Pipes, gpu: &Gpu, d: usize) -> io::Result<()> {
+        self.before_body.need(p, gpu, d)?;
+        self.before_ffn.need(p, gpu, d)?;
+        match &self.body {
+            Body::Delta { qkvz, gates, out, .. } => {
+                p.need_tall(gpu, qkvz, WRITE)?;
+                [gates, out].into_iter().try_for_each(|m| p.need(gpu, m, WRITE))?
+            }
+            Body::Full { qkvg, out, .. } => {
+                p.need_tall(gpu, qkvg, WRITE)?;
+                p.need(gpu, out, WRITE)?
+            }
+        }
+        match &self.net {
+            Net::Experts(x) => {
+                p.need(gpu, &x.shared_first, WRITE)?;
+                p.need(gpu, &x.shared_second, WRITE)?;
+                p.need(gpu, &x.first, FIRST)?;
+                p.need(gpu, &x.second, SECOND)
+            }
+            Net::Dense { pair, down } => {
+                p.need(gpu, pair, WRITE)?;
+                p.need(gpu, down, WRITE)
+            }
+        }
     }
 }
 
 impl Qwen4 {
-    /// The whole pass for `t` rows; `limited` as in `Answers::record`.
-    pub fn record(&self, (t, limited): (usize, bool), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
+    /// The whole pass for `t` rows; `limited` as in `Answers::record`, `long`
+    /// as in `layer`.
+    pub fn record(&self, (t, limited, long): (usize, bool, bool), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
         let (g, w, d, x) = (&self.gpu, &self.w, self.s.d, self.w.x.addr);
         let c = g.cmd()?;
         let mut r = Tape { g, c: &c, p: &self.p, rope: self.turns.addr(), ps: self.pass.addr(), t: t as u32, eps: self.s.eps, stamps };
         r.begin()?;
         for (i, l) in self.layers.iter().enumerate() {
-            let n = &self.ngram;
-            if i == n.layer {
+            if let Some(n) = self.ngram.as_ref().filter(|n| n.layer == i) {
                 self.join(&mut r, x);
                 self.loose(&r, true, &n.key, &w.table, &w.key, (S * d, d), S * d);
                 self.loose(&r, true, &n.value, &w.table, &w.value, (d, d), d);
@@ -178,21 +208,49 @@ impl Qwen4 {
                     r.mark("n-grams");
                 }
             }
-            self.layer(&mut r, x, l, i > 0 && i != n.layer);
+            let joined = i > 0 && self.ngram.as_ref().is_none_or(|n| n.layer != i);
+            self.layer(&mut r, x, l, joined, long);
         }
-        self.mix(&mut r, x, &self.last, true);
+        self.before(&mut r, x, &self.last, true);
         self.answers.record(&mut r, &self.head, Input::half(&w.mixed_h), limited);
         g.end(&c)?;
         Ok(c)
     }
 
+    /// Makes the input of the next step from the streams at `x`.
+    pub fn before(&self, r: &mut Tape, x: u64, b: &Before, joined: bool) {
+        match b {
+            Before::Mix(m) => self.mix(r, x, m, joined),
+            Before::Norm(gain) => {
+                let (w, d) = (&self.w, self.s.d);
+                let how = if joined { Acts::Added } else { Acts::Normed };
+                r.quant(how, true, Quant { x, n: d, stride: d, gain: gain.addr, y: w.result.addr, stride2: d, ..Default::default() }, Input::half(&w.mixed_h), d);
+                r.mark("norm");
+            }
+        }
+    }
+
     /// One layer over the streams at `x`; `joined`: the last result still has
-    /// to go into them.  Its own result is left for the next step.
-    pub fn layer(&self, r: &mut Tape, x: u64, l: &Layer, joined: bool) {
-        self.mix(r, x, &l.before_body, joined);
-        self.body(r, &l.body);
-        self.mix(r, x, &l.before_ffn, true);
-        self.experts(r, l);
+    /// to go into them.  Its own result is left for the next step.  `long`: the
+    /// matrix cores read the older part of the text (`reach_far`).
+    pub fn layer(&self, r: &mut Tape, x: u64, l: &Layer, joined: bool, long: bool) {
+        self.before(r, x, &l.before_body, joined);
+        self.body(r, &l.body, long);
+        self.before(r, x, &l.before_ffn, true);
+        match &l.net {
+            Net::Experts(e) => self.experts(r, e),
+            Net::Dense { pair, down } => self.dense(r, pair, down),
+        }
+    }
+
+    fn dense(&self, r: &mut Tape, pair: &Mat, down: &Mat) {
+        let (w, d, ffn) = (&self.w, self.s.d, self.s.ffn);
+        r.mul(WRITE, pair, Input::half(&w.mixed_h), w.shared.addr, 2 * ffn);
+        r.mark("ffn matmul");
+        r.input(down, Acts::Silu, Quant { x: w.shared.addr, n: ffn, stride: 2 * ffn, ..Default::default() }, Input::half(&w.shared_h));
+        r.mark("ffn gate");
+        r.mul(WRITE, down, Input::half(&w.shared_h), w.result.addr, d);
+        r.mark("ffn matmul");
     }
 
     /// Adds the last result to the streams if there is one, then mixes them.
@@ -223,14 +281,14 @@ impl Qwen4 {
         r.mark("streams");
     }
 
-    fn body(&self, r: &mut Tape, b: &Body) {
+    fn body(&self, r: &mut Tape, b: &Body, long: bool) {
         let (w, s, t) = (&self.w, &self.s, r.t);
         let (nk, nv, eps) = (s.nk as u32, s.nv as u32, s.eps.to_bits());
         let rows = Input::half(&w.mixed_h);
         match b {
             Body::Delta { qkvz, gates, filter, norm, out, raw, kv, state } => {
                 let (stride, narrow) = (raw_width(s) + s.nv * HEAD, (2 * s.nv).next_multiple_of(64));
-                r.mul(WRITE, qkvz, rows, w.y.addr, stride);
+                r.mul_tall(WRITE, qkvz, rows, w.y.addr, stride);
                 r.mul(WRITE, gates, rows, w.gates.addr, narrow);
                 r.mark("memory matmul");
                 r.go(self.e.conv, [w.y.addr, raw.addr, filter.addr, w.gates.addr, w.q.addr, kv.addr, w.past.addr], [nk, nv, stride as u32, narrow as u32, eps], [t, 2 * nk + nv, 1]);
@@ -249,7 +307,7 @@ impl Qwen4 {
                     let width = (SCOUTS + 1) * SCOUT;
                     self.loose(r, true, &i.proj, &w.mixed, &w.scout, (width, s.d), width);
                 }
-                r.mul(WRITE, qkvg, rows, w.y.addr, stride);
+                r.mul_tall(WRITE, qkvg, rows, w.y.addr, stride);
                 r.mark("attention matmul");
                 if let Some(i) = index {
                     for pipe in self.e.index {
@@ -260,7 +318,10 @@ impl Qwen4 {
                 let h = Heads { nh: s.nh, nkv: s.nkv, hd: s.hd, window: 0, turn: Turn::Front, qk_norm: norms.addr, q: w.q.addr, att: w.att.addr, k: k.addr, v: v.addr, ps: r.ps };
                 r.split(w.y.addr, stride, h);
                 r.mark("split heads");
-                r.attn(h, w.picks.addr);
+                match &self.long {
+                    Some(far) if long => far.attn(r, h),
+                    _ => r.attn(h, w.picks.addr),
+                }
                 r.mark("attention");
                 r.input(out, Acts::Gated, Quant { x: w.att.addr, n: qd, stride: qd, y: w.y.addr + ((qd + 2 * kd) * 4) as u64, stride2: stride, ..Default::default() }, Input::half(&w.att_h));
                 r.mark("attention");
@@ -270,7 +331,7 @@ impl Qwen4 {
         }
     }
 
-    fn experts(&self, r: &mut Tape, l: &Layer) {
+    fn experts(&self, r: &mut Tape, l: &Experts) {
         let (w, d, ffn, t) = (&self.w, self.s.d, self.s.ffn, r.t);
         let batch = t.next_multiple_of(16);
         let rows = Input::half(&w.mixed_h);

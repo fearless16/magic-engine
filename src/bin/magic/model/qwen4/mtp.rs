@@ -5,7 +5,7 @@
 use std::io;
 
 use super::load::Parts;
-use super::{Layer, Mix, Qwen4, S, Sizes};
+use super::{Before, Layer, Qwen4, Sizes};
 use crate::gpu::{Buf, Cmd, Gpu, Input, Mat, Pass, Pipe, Pipes, Place, Tape, WRITE, spv};
 use crate::guess::{TOP, Tree, chances};
 use crate::model::Recorded;
@@ -30,13 +30,16 @@ pub struct Kind {
     own: bool,
     /// someone wants to know the tokens
     say: bool,
+    /// the matrix cores read the older part of the text
+    long: bool,
 }
 
 pub struct Guesser {
     join: Mat,
     gains: Buf,
-    layer: Layer,
-    last: Mix,
+    pub layer: Layer,
+    /// what makes its text ready for the output matrix
+    last: Before,
     input: Pipe,
     top_pipe: Pipe,
     /// embeddings of its rows, and which row of the streams belongs to each
@@ -60,21 +63,26 @@ impl Guesser {
         let n = |t: &str| format!("blk.{l}.{t}.weight");
         let body = from.full(l)?;
         let mut gains = from.src.vector(&n("nextn.enorm"), s.d)?;
-        gains.extend(from.src.vector(&n("nextn.hnorm"), S * s.d)?);
+        gains.extend(from.src.vector(&n("nextn.hnorm"), s.streams * s.d)?);
         let r = MAX_ROWS;
         let mapped = |n: usize| gpu.buffer((n * 4) as u64, Place::VramMapped);
         let vram = |n: usize| gpu.buffer(n as u64, Place::Vram);
+        let last = if s.streams == 1 {
+            Before::Norm(from.up.floats(&from.src.vector(&n("nextn.shared_head_norm"), s.d)?)?)
+        } else {
+            Before::Mix(from.mix(&n("nextn.hc_head_norm"), &n("nextn.hc_head_down"), &n("nextn.hc_head_up"), 0)?)
+        };
         Ok(Guesser {
             join: from.one(&n("nextn.eh_proj"), s.d, 2 * s.d)?,
             gains: from.up.floats(&gains)?,
             layer: from.layer(l, body)?,
-            last: from.mix(&n("nextn.hc_head_norm"), &n("nextn.hc_head_down"), &n("nextn.hc_head_up"), 0)?,
-            input: gpu.pipeline(spv!("mtp"), 64, &[0, 0, 0, 512])?,
+            last,
+            input: gpu.pipeline(spv!("mtp"), 64, &[s.streams as u32, 0, 0, 512])?,
             top_pipe: gpu.pipeline(spv!("topk"), 64, &[TOP as u32, 0, 0, 1024])?,
             e: mapped(r * s.d)?,
             from: mapped(r)?,
-            h: vram(r * S * 2 * s.d * 2)?,
-            x: vram(r * S * s.d * 4)?,
+            h: vram(r * s.streams * 2 * s.d * 2)?,
+            x: vram(r * s.streams * s.d * 4)?,
             logits: vram(r * COMMON * 4)?,
             top: gpu.buffer((r * TOP * 8) as u64, Place::Readback)?,
             pass: Pass::new(gpu, kv_slots)?,
@@ -84,10 +92,10 @@ impl Guesser {
         })
     }
 
-    pub fn need(&self, p: &mut Pipes, gpu: &Gpu) -> io::Result<()> {
+    pub fn need(&self, p: &mut Pipes, gpu: &Gpu, d: usize) -> io::Result<()> {
         p.need(gpu, &self.join, WRITE)?;
-        self.last.need(p, gpu)?;
-        self.layer.need(p, gpu)
+        self.last.need(p, gpu, d)?;
+        self.layer.need(p, gpu, d)
     }
 
     /// What it said after its row `row`, which is at `pos`.
@@ -128,7 +136,7 @@ impl Qwen4 {
                 self.ask(g, t, base + from, (past + path.len(), all[i].1))?;
                 now.push((i, path));
             }
-            self.run_guess(g, Kind { rows: now.len(), own: true, say: true })?;
+            self.run_guess(g, Kind { rows: now.len(), own: true, say: true, long: false }, past)?;
             (first, base) = (all.len(), 0);
             for (t, &(i, ref path)) in now.iter().enumerate() {
                 let p = all[i].2;
@@ -157,12 +165,14 @@ impl Qwen4 {
             let place = past + i + 1;
             self.ask(g, i, row, (place, self.text.get(place).copied().unwrap_or(next)))?;
         }
-        self.run_guess(g, Kind { rows: t, own: false, say })?;
+        self.run_guess(g, Kind { rows: t, own: false, say, long: false }, past)?;
         g.shown = true;
         Ok(t)
     }
 
-    fn run_guess(&self, g: &mut Guesser, kind: Kind) -> io::Result<()> {
+    /// `past`: committed positions of its pass; `kind.long` follows from it.
+    fn run_guess(&self, g: &mut Guesser, mut kind: Kind, past: usize) -> io::Result<()> {
+        kind.long = self.reach_far(past, kind.rows);
         if !g.cmds.contains_key(&kind) {
             let c = self.record_guess(g, kind)?;
             g.cmds.insert(kind, c);
@@ -176,17 +186,24 @@ impl Qwen4 {
         let mut r = Tape { g, c: &c, p: &self.p, rope: self.turns.addr(), ps: m.pass.addr(), t: kind.rows as u32, eps: self.s.eps, stamps: None };
         r.begin()?;
         let (from, x) = (if kind.own { &m.x } else { &w.x }, m.x.addr);
-        r.go(m.input, [m.e.addr, from.addr, m.gains.addr, m.from.addr, m.h.addr], [d as u32, self.s.eps.to_bits()], [r.t, 1, 1]);
+        // one stream: the text comes before its norm, which the input makes up
+        // for with the gain of that norm
+        let pre = match if kind.own { &m.last } else { &self.last } {
+            Before::Norm(gain) => gain.addr,
+            Before::Mix(_) => 0,
+        };
+        r.go(m.input, [m.e.addr, from.addr, m.gains.addr, m.from.addr, m.h.addr, pre], [d as u32, self.s.eps.to_bits()], [r.t, 1, 1]);
         r.mark("guess");
-        r.mul_part(WRITE, &m.join, 0, Input::half(&m.h), x, d, (r.t * S as u32, m.join.groups));
+        r.mul_part(WRITE, &m.join, 0, Input::half(&m.h), x, d, (r.t * self.s.streams as u32, m.join.groups));
         r.mark("guess");
-        self.layer(&mut r, x, &m.layer, false);
+        self.layer(&mut r, x, &m.layer, false, kind.long);
         if kind.say {
-            self.mix(&mut r, x, &m.last, true);
+            self.before(&mut r, x, &m.last, true);
             r.mul_part(WRITE, &self.head, 0, Input::half(&w.mixed_h), m.logits.addr, COMMON, (r.t, (COMMON / 64) as u32));
             r.mark("guess");
             r.go(m.top_pipe, [m.logits.addr, m.top.addr], [COMMON as u32, COMMON as u32], [r.t, 1, 1]);
-        } else {
+        } else if self.s.streams > 1 {
+            // nobody reads on from a single stream
             self.join(&mut r, x);
         }
         g.end(&c)?;
