@@ -5,7 +5,7 @@ description: Add support for a new model architecture, weight type or vision fil
 
 # Adding a model
 
-Works today: `qwen3` and `muse-glimmer` (`model/dense.rs`), and `qwen4exp` (`model/qwen4/`). Weight types on the matrix cores: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL.
+Works today: `qwen3` and `muse-glimmer` (`model/dense.rs`), and `qwen4exp` with its plain relative `qwen35` (`model/qwen4/`). Weight types on the matrix cores: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL.
 
 1. **Read the file first:** metadata and tensor list (`scan_gguf` in `src/loader/gguf.rs`). List what differs from `qwen3`: norms, gates, windows, rotation type, layers without rotation, tokenizer, tensor types.
 2. **Read the reference code** for that architecture in the llama.cpp version that supports it. A local checkout may be too old. Do not fill gaps from memory.

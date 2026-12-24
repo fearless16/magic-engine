@@ -39,11 +39,12 @@ The GPU reads its memory at 630 GB/s, and llama.cpp already uses about 95% of th
 
 | Before | Skill |
 |---|---|
+| A change to more than one file or behaviour, a brief for an agent, a request with several wishes | `magic-plan` |
 | Any speed-up idea, before code | `magic-idea` |
 | Any speed number | `magic-bench` |
 | Touching a shader or `src/bin/magic/gpu/` | `magic-kernel` |
 | A new model or weight type | `magic-model` |
-| Saying "done", reviewing, deleting, or trusting a surprising result | `magic-antipatterns` |
+| Writing engine code (its short list), saying "done", reviewing, deleting, or trusting a surprising result | `magic-antipatterns` |
 
 A new mistake that cost time becomes a row in `magic-antipatterns` in the same session.
 

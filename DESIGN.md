@@ -28,7 +28,7 @@ A module only uses the ones above it in this table. The order is the order of th
 
 ## The contracts
 
-**`Model`** (`model/mod.rs`): `forward` tries a tree of rows and keeps nothing, `commit` says which rows become text, `truncate` goes back. What a row answers never depends on the other rows of its pass. This is all a decoder needs to guess without changing the text. `facts()` answers questions about a model, so nobody has to ask which one it is.
+**`Model`** (`model/mod.rs`): `forward` tries a tree of rows and keeps nothing, `commit` says which rows become text, `truncate` goes back. What a row answers never depends on the other rows of its pass. This is all a decoder needs to guess without changing the text. `facts()` answers questions about a model, so nobody has to ask which one it is. `park` sets a copy of the text aside in system memory (`model/park.rs`), `resume` takes one up again and leaves the copy there. Not every model can cut a text at any place: Qwen4 goes back to a snapshot of its state, layers with a window only as far as they still have the rows. `left` says what a cut would leave.
 
 **`Guesser`** (`guess/mod.rs`): `after(guess)` says what may follow it, with chances. A drafter, a lattice, a finished tree and the memory of earlier text all fit. `grow` takes a list of them: where the first knows nothing more, the next goes on.
 
@@ -40,11 +40,11 @@ A module only uses the ones above it in this table. The order is the order of th
 
 ## One answer, from request to text
 
-1. `server` or `talk` reads the messages. Every connection has a thread of its own, up to 64; pictures are opened there, one at a time. The GPU belongs to whoever holds the lock on the `Session`, so answers are made one after another.
-2. `chat` writes the messages the way the model's own template does and turns them into tokens. What a person typed is never read as a control token.
-3. `Decoder::read` compares them with the text the model already knows, cuts back to where they differ and reads the rest, 64 rows per pass.
+1. `server` or `talk` reads the messages. Every connection has a thread of its own, up to 64; pictures are opened there, one at a time.
+2. `chat` writes the messages the way the model's own template does and turns them into tokens. That needs only `Words`, not the GPU. After it the GPU belongs to whoever holds the lock on the `Session`, so answers are made one after another. What a person typed is never read as a control token.
+3. `Decoder::read` compares them with the text the model already knows and with the parked ones. `choose` takes the one that saves the most reading, and has the present text parked first if 1024 or more of its tokens would be lost. Then it cuts back to where they differ and reads the rest, 64 rows per pass. How much may be parked says `mem::parked`.
 4. Then in turns: guess a tree, check it in one pass, keep the branch the model says itself. The token after that branch comes free, so every pass yields at least one.
-5. `voice` turns tokens into text, thoughts and tool calls, and the caller sends them on.
+5. `voice` turns tokens into text, thoughts and tool calls, and the caller sends them on. In the server a second thread per answer (`attend`) owns the connection: it writes, breaks a long silence and notices a client that is gone. The decoder asks between passes if anybody still waits.
 
 Steps of one turn run after each other: first the guesses, then the pass. The CPU threads (`mem::threads`, one core stays free) work inside a step: loading and interleaving weights, resizing pictures, and looking up the n-gram table of Qwen4 for every row.
 

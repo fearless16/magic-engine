@@ -2,6 +2,84 @@
 
 Update this file when a step is finished: tick it and write the measured number.
 
+## Now: small chunks, in this order (skill `magic-plan`)
+
+The API hands over exactly what the model said, whatever the size. Chunks 1-4 were written in one go before this list existed, so each is reviewed and checked on its own:
+
+- [x] 1. Marks are tokens, not letters (voice.rs, chat.rs, talk.rs). Check: a thought that writes `</think>` stays whole, nothing of it in `content`. *Measured* on Qwen4 with `server_big.py exact`: passed, also for a file whose text holds the marks, and a stream says the same as a whole answer
+- [x] 2. Stop texts cut only the visible text (server.rs). Check: stop "\n" with thoughts gives the whole thought and an answer. *Measured*: passed; a stop text cuts the text and leaves the thoughts
+- [x] 3. Broken tool arguments in the history do not refuse the request (server.rs). Check: the four broken forms give 200. *Measured*: all four 200
+- [x] 4. Pictures kept by bytes (album.rs, mem.rs). Check: 40 pictures asked twice are opened 40 times. Test `pictures_are_kept_by_their_bytes`: 40 opened
+- [x] 5. Size of requests by free memory instead of 64 MB (server.rs, mem.rs). Check: 12 pictures, 123 MB, are taken; the count is 0 again after a broken request. *Measured*: 200 after 27.2 s with 4 of them known already (36.2 s with none), `/health` at worst 26 ms meanwhile. 32 times 12 MB at once: `/health` at worst 764 ms, memory 8.2 GB at its peak and 3.4 GB after. 200 MB of tiny JSON values: 413 after 0.5 s, 62 MB more memory (before: 4154 MB). A client that leaves during 12 pictures: the next chat waits 0.17 s (before: 3.31 s)
+- [x] 6. All probes and a real opencode session on 1-5 together. Check: `server_big.py`, `openai_probe.py`, `server_probe.py`, `server_long.py` pass. *Measured*: all pass, `magic bench` 18/18. opencode with Qwen4: 3 turns, 19 requests, all 200 and all to `[DONE]`; it fixed 3 bugs, its tests passed, and a file made of nothing but marks was written exactly
+- [x] 7. Where the 8.6 s of 4 pictures (41 MB) go: opening or model. Check: one number for each. *Measured*, `server_big.py look`: 4 pictures 8.73 s, of which 8.28 in the model (8,498 tokens) and 0.44 for sending, reading and opening. 12 pictures 36.2 s: 35.0 and 1.2. So the API is not what is slow here
+
+A second chat or a sub-agent must not throw away what was read of a long one:
+
+- [x] 8. The choice which text to keep, park or resume, a pure function (`choose` in decode.rs). Check: its table of cases, test `a_long_text_is_parked_before_it_is_lost_and_found_again`. Passed
+- [x] 9. Park and resume for dense models (`model/park.rs`), not wired yet. A resumed copy stays parked, else a sub-agent that shares only its start would throw it away. Check: `a_parked_text_reads_the_same`; it fails when the copy, the table of slots or the last row is left out. *Measured*: Glimmer at 25,000 tokens 1.33 GB, 375 ms to park and 46 ms to resume, tokens and draft the same
+- [x] 10. The same for Qwen4, with its state and snapshots. Check: as 9, also after going back in the text and after its snapshots were used again; it fails when the copy, the state, a shared snapshot or a table of slots is left out. *Measured*: 25,000 tokens 0.70 GB without snapshots, 269 ms to park and 30 ms to resume, 18,128 answers and the drafts the same. Found on the way: a snapshot taken right after a commit also saved rows that are not in the state yet
+- [x] 11. Memory rules for parked texts. Check: 30 switches and memory does not grow. *Measured*, 30 texts of 3,000 tokens in turn with room for three, free memory after the 4th and after the 30th: 0.6B 55.01 and 55.02 GB, Glimmer 56.83 and 57.19, Qwen4 55.08 and 55.08. Parked texts take at most half of what would be free without them (`mem::parked`), the oldest go first, the wanted one never. It fails when a dropped text or its snapshots are not given back
+- [x] 12. `Decoder::read` uses it. Check: a question in between, then the long chat reads fewer than 300 new tokens. *Measured* on Qwen4 with `server_deep.py`, a chat of 23,000 tokens that took 32 s to read: after a sub-agent 30 new tokens, 0.3 s
+- [x] 12b. The model says how far a text can be cut back (`Model::left`). `choose` took it for granted that any text can be cut anywhere, so a sub-agent that starts like the long chat was not kept: 0 of 5,207 tokens known when it came back. Check: `server_deep.py`, and 2,000 random switches that compare what was reused with the most that was there. *Measured*: 5,184 of 5,207 known, 0.1 s
+- [ ] 13. 190k tokens on Qwen4 and Glimmer. Check: `server_deep.py`, now with the question about the fact at 95%
+- [ ] 14. Docs hold every measured number. Check: each sentence against the code
+
+Found by holding the makers' page of Qwen4 against the engine (2026-12-24), each a chunk of its own, not started:
+
+- [ ] 15. Thinking off uses the sampling for thinking (1.0, 0.95). The makers say 0.7, top p 0.8 and a presence penalty of 1.5; the GGUF holds only the first set
+- [ ] 16. `presence_penalty` other than 0 is refused with 400, though the makers advise 1.5 without thoughts. Needs the penalty in the draw on the GPU, for guessed rows too
+- [ ] 17. `preserve_thinking: false` is dropped without a word; thoughts always stay (the makers' default). Do it or refuse it
+- [ ] 18. Pictures are cut to 2116 tokens (1472 x 1472 pixels), the makers allow 16,384: small print in large pictures gets lost. A setting, with the memory it takes
+- [ ] 19. `response_format`; video. Both are refused with a clear message today
+- [x] 20. The makers replaced the layer that guesses on 2026-12-07; our file is of 2026-12-04. Does the new one help? The layer alone lies in `~/models/qwen4-mtp/` (1.58 GB), read in place of the old one by a copy of the engine, our own text guesser on in both. *Measured*, old, new, old, new, both runs within 1%, same text 24/24 each time:
+
+| tok/s (tokens per pass) | old layer | new layer |
+|---|---|---|
+| Free chat | 183 (2.17) | 181 (2.36) |
+| Free chat, T=1 with limits | 186 (2.12) | 198 (2.44), +7% |
+| 4 thinking prompts, 400 tokens each, one run | 183.3 (2.20) | 183.8 (2.46) |
+| Picture | 204 (2.47) | 202 (2.85) |
+| Code edit | 227 (3.21) | **324** (5.63), +43% |
+
+  Agreement with llama.cpp is 95.2% in both. In greedy free chat 9 to 12% more tokens per pass are eaten up by a longer pass (12.0 to 13.4 ms on the thinking prompts): `FOLLOW`, `STEPS` and `FAN` in `mtp.rs` were set for the old layer
+- [ ] 20b. The engine finds such a file next to the model by itself, and does not list it as a model. Check: `magic bench` as above without any setting; a file made for another model is refused
+- [ ] 20c. `FOLLOW`, `STEPS` and `FAN` measured again with the new layer. Check: free chat faster in three runs, old and new values in turn
+- [ ] 20d. The DFlash drafter for Qwen4 (0.24 GB), not downloaded, not tried
+
+Qwen3.8-27B with the layer that guesses inside its file (wish of 2026-12-24). Both files here (Qwen3.8-27B Q6_K and RVN Q4_K_M, `qwen35`) hold it as block 64. Read from the files: 64 layers, 48 with delta nets and 16 with full attention, a dense net in each, no experts, no n-gram table, one stream. The kernels for the delta nets (`conv`, `delta`), Q6_K, the split of the tokenizer and the vision file are here already; the model file, the chat format and the guesser are not.
+
+Budget, *projected*: 21.4 GB per pass at 630 GB/s are 34 ms, so about 29 tok/s plain (llama.cpp 26.6, *measured*). With 2.2 to 3 tokens per pass (2.17 is what Qwen4 gets in free chat, *measured* there only) and about 4 ms for guessing: 55 to 75 tok/s. Goal 133. Memory: 70 KB per token of text, so about 70,000 tokens fit next to the Q6_K file; 200,000 need 14 GB and part of it in system memory
+
+RVN (Q4_K_M, 17.0 GB) comes first, by the user's wish. Its layers mix weight types (`attn_qkv` Q6_K beside `attn_gate` Q4_K, `attn_v` Q6_K beside Q4_K); the Q6_K file has `ssm_alpha` and `ssm_beta` as f32 instead. It shares state, snapshots, parking and the tree of guesses with Qwen4, so it is a second kind of layer in `model/qwen4/`, not a second copy of them.
+
+RVN in llama.cpp, 4 chat prompts with thoughts, up to 400 tokens each, greedy, *measured* (`target/hybrid/rvn_ref.py`): plain **34.5 tok/s**; with its MTP 50.1 (1 guess), **56.9** (3 guesses, 2.46 tokens per pass), 48.6 (5 guesses, 2.70). Our budget, *projected*: a pass reads 15.9 GB, at least 25 ms, so at most 39 tok/s plain; with 2.5 tokens per pass and 5 ms for guessing about 80.
+
+- [x] 21a. A step that adds the last result to the text and norms the sum (`quant.comp`). Check: against plain arithmetic at 1, 16, 17 and 64 rows. Passed, 1,003,520 values compared; it fails with the wrong stride
+- [x] 21b. A tall matrix of parts with different weight types (`load.rs`). Check: against plain arithmetic; Qwen4 says the same tokens as before. Passed; Qwen4 agrees with llama.cpp on the same 1523 of 1600 tokens, 183 tok/s as before
+- [x] 21c. RVN runs without guessing. Check: `magic check` 97% on four prompts against llama.cpp; below that the yardstick against itself first. Passed, *measured*: 1273 of 1285 (99.1%), plain 32.5 tok/s, with only our text guesser 35 in free chat (1.12 tokens per pass) and 81 to 88 in code edits, identical text 18/18
+- [x] 21d. Texts beyond 4096 tokens on the matrix cores (`Far`). Check: `magic check` at 3k and 12k. Passed, *measured*: 599 of 600 and 596 of 600, no text changed by guessing. At 12,000 tokens with the default context 24.5 tok/s plain and 76.0 with guesses (4.18 per pass); with `--ctx 16000`, where nothing stays in system memory, 28.7 and 85.5. **Weak point: llama.cpp does 32.8 plain there.** With 1 row our long attention starts only 24 workgroups (24 heads over 4 key heads)
+- [ ] 21e. The Q6_K file, with its f32 matrices. Check: as 21c. Not run yet, so nobody knows if this file answers correctly
+- [ ] 22. Trees of rows and going back in the text. Check: a tree gives the bits of the same rows one by one; `Model::left` tells the truth after random cuts
+- [x] 23. The chat format of the template in the file (`Style::Qwen35`). Check: same prompt as the template for a chat with thoughts, tools and tool answers. Passed: `the_qwen35_page_follows_its_template`; with the server `openai_probe.py` passes and opencode repairs a small program (28 s, 86 to 142 tok/s, *measured*)
+- [x] 24. Block 64 guesses, together with our own text guesser, through the same code as Qwen4. Check: `identical text n/n`, tokens per pass with and without it. Passed, *measured*: `magic bench` free chat 84 tok/s (3.43 tokens per pass, 1.12 without it), code edit 171, plain 32, identical text 18/18. On the four prompts of the yardstick 75.8 tok/s (3.06 per pass) against 56.9 for llama.cpp with the same MTP; the settings of its guesses were tried after that (below)
+- [x] 25. Parking and long text. Check: `a_parked_text_reads_the_same`, `server_deep.py` at 23,000 tokens. *Measured* 2026-12-24 with RVN: 3422 of 3422 answers the same after parking; `server_deep.py` passed at 21,000 tokens (reads 736 tok/s, writes 43). Qwen4 passed it too (752 and 131 at 21,251 tokens; going back inside the text read again for 9.0 s). Last bench: RVN 18/18, free chat 84; Qwen4 24/24, free chat 183. 42 odd requests over raw sockets and 12 clients at once on the 0.6B: all answered as they should. Beyond 21,000 tokens nothing is measured
+- [ ] 26. Pictures with the vision file of Qwen3.8. Check: vectors against exact arithmetic
+
+Settings of the guesses (`FAN`, `STEPS`, `FOLLOW` in `mtp.rs`), *measured*, one round each, free chat tok/s. **Closed: 4, 8, 0.35 stays.** No setting gains 3% on either model, and what helps Qwen4 a little costs RVN more:
+
+| Fan, steps, follow | RVN | Qwen4 |
+|---|---|---|
+| 4, 8, 0.35 (in use; first and last run) | 84.1, 84.0 | 183.3, 183.3 |
+| 4, 8, 0.5 | 81.5 | 186.5 |
+| 4, 8, 0.65 | 79.3 | 188.5 |
+| 4, 5, 0.35 | 84.5 | 183.4 |
+| 2 or 6, 8, 0.35 | 84.0 | 183.3, 183.5 |
+| 4, 8, 0.2 | 82.0 | not run |
+| 8, 12, 0.06 | 71.6 | not run |
+
+Later, by the user's wish: model speed (index shader).
+
 ## Done (2026-12-23)
 
 - [x] Baseline of every local model, at 1 to 512 rows per pass
@@ -61,7 +139,7 @@ Tried on the way, all with `magic guess` (replays decoding from recorded guesses
 
 `--ctx max` takes what the model knows and the GPU holds. Glimmer used to stop at 6900 tokens because of our own attention shader; the file always said 1,048,576.
 
-| Model | Knows | `--ctx max`, *measured* | Default |
+| Model | Knows | `--ctx max`, *measured* | Default then (200,000 since 2026-12-24, or what the model knows) |
 |---|---|---|---|
 | Glimmer 30B | 1,048,576 | 747,264 (28.3 GB of GPU memory) | 32768 |
 | Qwen3-0.6B | 40,960 | 40,960 (5.4 GB) | 32768 |
@@ -194,6 +272,15 @@ The CPU-only plan needed about 15 here. With the GPU it is about 3.
 - [ ] Several chats in one pass (width is free, so total throughput should grow almost linearly)
 - [x] `top_p`, `top_k`, `min_p`, sampling defaults from the file, tool calls, thoughts in `reasoning_content`. A coding job with tools passes (`target/hybrid/coding_test.py`)
 - [x] Every thinking effort as the model's own template writes it, speeds by the names of llama.cpp, `reasoning_tokens`, live speeds, errors with OpenAI's codes. Checked with OpenAI's own client: `target/hybrid/openai_probe.py <model>`
+- [x] Long running, and conformity with OpenAI's API (2026-12-24, `target/hybrid/server_long.py`). *Measured*, before and after:
+  - The server died with the first answer after its terminal was gone; now it goes on
+  - Bodies in chunks (400 before) work. The answers 413 and 503 reach the client (connection reset before)
+  - Ten settings of a wrong type were dropped without a word; now 400 with `param`
+  - A stream waits 0.00 s for its first byte behind another answer (1.67 s before, without a limit)
+  - Longest silence while Qwen4 writes a file of 600 lines in one call: 5.2 s instead of 15.9
+  - A long prompt that nobody waits for any more frees the GPU after 0.2 s instead of 22-24
+  - 200 requests in a row, 63 of them given up: memory 4851 to 4856 MB, handles 519 to 529
+- [ ] Send the arguments of a tool call while they are written; now the call comes as a whole
 - [ ] Tools for Glimmer and Qwen3: `chat.rs` writes and reads them for Qwen4 only
 - [ ] `response_format`: JSON that is sure to fit a schema has to mask tokens where the GPU samples. Refused with 400 until then
 - [ ] `tool_choice` that forces a call, `/v1/responses`

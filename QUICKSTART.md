@@ -53,9 +53,45 @@ Give your editor or agent an "OpenAI compatible" provider with:
 | Base URL | `http://127.0.0.1:8111/v1` |
 | API key | anything, e.g. `x` |
 | Model | any name; the loaded model answers |
-| Context | 32768 tokens: 25.8 GB of GPU memory, 1.2 GB of it for the vision file. `--ctx max` takes what fits on the GPU: 138752 tokens, 28.9 GB. A larger number, e.g. `--ctx 262144`, also starts; part of it then stays in system RAM (3.6 GB). Text quality was compared up to 27000 tokens |
+| Context | 200000 tokens, or what the model knows if that is less. What does not fit on the GPU stays in system RAM: 1.4 GB with Qwen4, 3.3 GB with RVN. A larger number, e.g. `--ctx 262144`, works too. `--ctx max` takes only what fits on the GPU, which is less for these two. Text quality was compared up to 27000 tokens with Qwen4 and 12000 with RVN |
 
-Tools (function calling), streaming and thoughts work. Leave the temperature alone: the server uses what the model's makers wrote into the file.
+Tools (function calling), streaming and thoughts work with Qwen4 and with `qwen35` models such as RVN. The other models answer 400 to a request with tools, so an agent cannot use them yet; name the model as above. Leave the temperature alone: the server uses what the model's makers wrote into the file.
+
+### opencode
+
+Its own instructions take about 8700 tokens. The usual context is enough:
+
+```powershell
+magic serve qwen4
+```
+
+In `~/.config/opencode/opencode.json` (tried with opencode 2.5.1):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "magic": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "magic",
+      "options": { "baseURL": "http://127.0.0.1:8111/v1", "apiKey": "x" },
+      "models": {
+        "qwen4": {
+          "name": "Qwen4",
+          "reasoning": true,
+          "tool_call": true,
+          "attachment": true,
+          "limit": { "context": 131072, "output": 16384 }
+        }
+      }
+    }
+  },
+  "model": "magic/qwen4",
+  "small_model": "magic/qwen4"
+}
+```
+
+`context` must not be larger than the context the server prints when it starts. `small_model` lets opencode make its titles here as well.
 
 ## API
 
@@ -64,12 +100,16 @@ Tools (function calling), streaming and thoughts work. Leave the temperature alo
 | `POST /v1/chat/completions` | `messages`, `tools`, `tool_choice` (`auto` or `none`), `stream`, `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `reasoning_effort`, `parallel_tool_calls`, `stream_options`, `timings_per_token` |
 | `POST /v1/completions` | the same with `prompt` |
 | `GET /v1/models`, `GET /health` | the model with its context length and its thinking efforts |
+| `GET /metrics` | tokens, seconds, speeds and waiting requests for Prometheus, by the names of llama.cpp; answers while an answer is being written |
 
 - Sampling defaults come from the model file (Qwen4: temperature 1, `top_k` 20, `top_p` 0.95). A file without them gets temperature 0, the most likely token.
 - Describe your tools. Without a description the model may answer from memory instead of calling one.
-- Requests run one after another. The unchanged start of a chat is reused.
+- Requests run one after another. The unchanged start of a chat is reused. When another chat or a sub-agent comes in between, a long chat (1024 tokens or more) is set aside in system memory and taken up again later without reading it anew. The copies use at most half of the memory that is free; the oldest go first.
+- A stream starts at once, also while another answer is being made. When there is nothing to send for 5 seconds (a queue, a long prompt, a whole file inside a tool call), it sends a comment line, which clients skip, so that nobody takes the connection for dead.
+- A client that hangs up stops its answer, also while its prompt is being read.
+- `GET /health` answers 200, or 503 when the last answer failed in the engine or the engine has crashed.
 - There is no password. The server listens on this PC only unless you pass `--host`.
-- What the engine cannot do yet is refused with status 400 instead of being ignored: `response_format` other than text, `n` above 1, `logprobs`, `logit_bias`, the two penalties, and a `tool_choice` that forces a call.
+- What the engine cannot do yet is refused with status 400 instead of being ignored: `response_format` other than text, `n` above 1, `logprobs`, `logit_bias`, the penalties, and a `tool_choice` that forces a call. So is a value of the wrong type, such as `"temperature": "0.5"`; `param` in the error names the setting.
 - A prompt that does not fit gets the error code `context_length_exceeded`, which many agents know: they then shorten the conversation.
 
 ### Pictures
@@ -93,16 +133,16 @@ r = api.chat.completions.create(model="any", messages=[{"role": "user", "content
 
 `reasoning_effort` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. `"reasoning": {"effort": ...}` and `"chat_template_kwargs": {"enable_thinking": false}` work as well. Models know different steps, and a step they do not know becomes the next one up:
 
-| Asked for | Glimmer | Qwen4 | Qwen3 |
-|---|---|---|---|
-| `none`, `minimal` | no thoughts | no thoughts | no thoughts |
-| `low` | strength 8 | low | thinks |
-| `medium` | strength 32 | high | thinks |
-| `high` | strength 256 | high | thinks |
-| `xhigh`, `max` | strength 512 | xhigh | thinks |
-| nothing | strength 512 | high | thinks |
+| Asked for | Glimmer | Qwen4 | `qwen35` | Qwen3 |
+|---|---|---|---|---|
+| `none`, `minimal` | no thoughts | no thoughts | no thoughts | no thoughts |
+| `low` | strength 8 | low | low | thinks |
+| `medium` | strength 32 | high | medium | thinks |
+| `high` | strength 256 | high | xhigh | thinks |
+| `xhigh`, `max` | strength 512 | xhigh | xhigh | thinks |
+| nothing | strength 512 | high | xhigh | thinks |
 
-The thoughts come in `reasoning_content`, apart from the answer in `content`. Send them back with the earlier messages: Glimmer and Qwen4 want to see them, and the engine then has less to read again.
+The thoughts come in `reasoning_content`, apart from the answer in `content`. Send them back with the earlier messages: Glimmer, Qwen4 and `qwen35` want to see them, and the engine then has less to read again.
 
 ```python
 from openai import OpenAI
@@ -135,6 +175,7 @@ Every answer has `timings`, by the names llama.cpp uses. In a stream they come w
 |---|---|---|
 | `qwen3` | Q8_0 | 0.6B: 774 tok/s free chat, 1584 tok/s code edit |
 | `qwen4exp` | Q4_K_M | Qwen4-35B-A3B: 187 tok/s free chat, 228 tok/s code edit. Reads a prompt at about 1400 tok/s |
+| `qwen35` | Q4_K_M | RVN 27B: 84 tok/s free chat, 171 tok/s code edit, with the layer that guesses inside its file. Reads a prompt at about 740 tok/s. No pictures yet; a system message is allowed at the start only |
 | `muse-glimmer` | Q4_K | 30B: 80 tok/s free chat, 213 tok/s code edit, with its DFlash file |
 
 Put a `dflash-*.gguf` file next to its model and it is used by itself. It changes the speed, never the text.

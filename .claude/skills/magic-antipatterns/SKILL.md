@@ -7,6 +7,33 @@ description: Mistakes already made in magic-engine and the rule that prevents ea
 
 Every table row happened here. Go through the tables that fit the change before you say "done". If a new mistake costs time, add a row: what happened, then the rule.
 
+## Before you write code: the short list
+
+Whoever writes code (a person or an agent) reads this list first; whoever reviews checks the diff against it.
+
+**Plan**
+- More than one file or more than one behaviour: skill `magic-plan` first. Small chunks, one check each, never ten changes and one test at the end.
+- Stay inside the task. Something else that is wrong goes into the report, not into the diff.
+- The plan does not fit the code? Stop and say so. Do not work around it.
+
+**Unwanted patterns**
+- A limit of our own (`USUAL`, `LIMIT`, `MAX_...`) where only the model or the memory should decide
+- A fallback that works for one way of asking only (a number, but not the default or `max`). All ways go through one function
+- A value made smaller, dropped or replaced without a word. Do it, refuse it, or print it
+- Long work that cannot be ended: every loop over a prompt asks `go_on`, repeats after a `truncate` too
+- A store that is emptied as a whole when full, in the middle of the text that needs it. Drop the oldest part
+- State for one chat only, where two clients in turn make each other start over
+- `clone()`, `to_string()` or a `Vec` per item inside a loop over tokens, characters or rows; a scan of a whole list per character
+- Threads for work that takes less than 1% of the time. Measure first, then use `rayon`
+- `unwrap`, `expect` or an index on anything that came from a file or a client. `expect` only for what the code itself guarantees, and it says why
+- An allocation next to `mem.rs`, a second function for a job that has one, a flag nobody needs, dead code, `#[allow]` to silence a warning
+- A comment that tells what the line does. Say why, in one line
+- A faster version without the slow one as its judge: keep the simple version in the test and compare on real and on random input
+
+**Long texts**
+- Started with `--ctx N` is not tested with N. Fill the text, then check: a fact far back is found, going back in the text works, speed at depth
+- Every size that grows with the context is computed in `u64` and tested at the longest context a model knows
+
 ## Quality: the text must stay exact
 
 | What went wrong | Rule |
@@ -69,8 +96,14 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | What went wrong | Rule |
 |---|---|
 | Pictures were decoded one at a time so that they could not fill the memory, but the lock ended with the decoder. The copies made after it, up to a gigabyte per picture, were free to pile up | A lock that limits memory is held until the memory is given back. Test it by counting how many run at once |
+| Glimmer may think, answer and think again. The reader knew a thought at the start only, so the second one was part of the answer. Every test had one thought | A state that can come back gets a test where it comes back |
+| A snapshot saved only the buffers that the plan named | List every buffer that is indexed by position or slot, and compare what is read after going back with the first read |
+| A fixed limit of 64 MB became "a quarter of what is free". On a full machine that is 0, so every request would have been refused; on an empty one 200 MB of tiny JSON values took 4 GB | A limit that is worked out gets a smallest value, and it counts what the data takes in memory, not only its bytes on the wire. Test it at 0 and with the worst shape of data |
+| A request could be given up while tokens were read, but not while its pictures were encoded | Every loop that holds the GPU for longer than a moment asks `go_on` |
 | Two tree builders and two pipeline maps did the same job | Search for an existing one first. Extend it, or replace it and delete the old one in the same change |
 | `magic bench` never ran the sampling that the server uses, so its same-text gate did not cover it | When a new path becomes the default, it joins the gate in the same change |
+| A case of `choose` expected "nothing to resume" at 51,000 shared tokens, because the length of the text was remembered wrongly. The code was right and the test was red | The expected value is worked out by hand from the rule, with one case on the limit and one beside it (skill `magic-plan`, section 3) |
+| The test of parked texts stayed green with the line removed that writes the table of slots back. Both of its texts were read from the start without a guess, so both had the same table | The two sides of a test differ in everything that could get mixed up. Remove each line the test is meant to guard, one at a time, and see it go red |
 | A test used 0.3 of 20 equal values, an exact tie that f32 and f64 round apart | No ties in tests that compare two roundings |
 | Modes of closed experiments stayed in `bench.rs` | A closed idea leaves the engine the same day. Its number stays in `RESEARCH.md` |
 | A connection counter was lowered by hand, so a panic would leak it | Anything that must be undone goes into a `Drop` guard |
@@ -83,8 +116,17 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | The memory check counted the first file only of a model in several files | Ask `Source`, which knows all files, never the path |
 | A picture file that was cut off opened without an error, and the model described the missing part as a black bar | Decoders of the system are lenient. Check that a file is complete before it is opened, and test with half a file |
 | `README.md` said the CPU guesses while the GPU works. The code guesses first and checks after that | Before a commit, hold every sentence of the docs that describes the engine against the code, not against the plan |
+| `choose` took it for granted that a text can be cut back to any place. Qwen4 goes back to a snapshot only, so a sub-agent was not kept and read again | What a model can do is asked of the model (`Model::left`), and a GPU test compares its answer with what really happens |
+| A test with 2,000 random steps stayed green in all four runs with a broken line: it looked at whether the text was right, not at whether anything was reused | A random test compares with the best possible result, worked out on its own, and counts how often the hard case came up |
 | Shader modules were never freed | Every Vulkan `create` has its `destroy`, in the same change |
 | `response_format`, `n` and `logprobs` were ignored, so the answer looked as if they had worked | What a request asks for is done or refused, never dropped (`MISSING` in `server.rs`) |
+| `"temperature": "0.5"` was read with `as_f64()` and fell back to the usual value | `as_...()` with a default hides a wrong type. Read settings through `setting` in `server.rs` |
+| `eprintln!` panics when the terminal is gone, and with `panic = "abort"` that ended the server | What runs for days logs with `log` in `server.rs`, and one request must not be able to end the others |
+| 413 and 503 were sent, but the socket was closed with unread data, so clients saw a reset connection | Test a refusal from the client's side, with a client that is still sending |
+| Every server test asked with short prompts and short answers. A big tool call was silent for 16 s and a long prompt could not be given up for 22 s | Test what an agent does: a whole file in one call, a long prompt, giving up in the middle of both |
+| Control tokens were turned into letters and found again by searching the letters. An answer that wrote about `</think>` was cut there and its thought landed in `content` | Never turn what is certain into something that has to be guessed again. Marks are tokens, text is text |
+| Stop texts were applied before thoughts were taken apart, so a stop of one line end gave an empty answer | For every setting, ask which part of the answer it belongs to, and test it with thoughts and tool calls |
+| A shelf for 16 pictures and a client that sends 17 in the same order each time: not one was found again | A store that is read in a cycle and drops the longest unused is worth nothing when one too small. Limit it by bytes, test a cycle larger than it |
 
 ## Cleaning up
 
@@ -100,6 +142,9 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 - One GPU job at a time; queue the next one behind it.
 - Do not search the whole disk (`find /`). Name the folder.
 - Python on this PC prints cp1252: call `sys.stdout.reconfigure(encoding="utf-8")` first, or an emoji looks like a server error.
+- One brief held four behaviours in five files with all gates at the end, though this file already said "one step at a time". A rule only helps where the work starts: the todo list of `magic-plan` comes before the first brief.
+- The deep test planted a fact at 95% and never asked for it. A check covers only what it asks.
+- A size test "hung" for 72 s: its text fitted the context and the model was reading it. Know which path a test takes before you name a cause.
 - Never report a plan or a running test as a result. Not measured means *projected* or *still running*.
 
 ## Before "done"
