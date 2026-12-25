@@ -1,79 +1,104 @@
 #version 460
 // Gated delta net.  The state of a head is a 128 x 128 matrix whose rows never
-// touch each other, so a subgroup keeps R of them in registers and walks
-// through all rows of the pass: exactly the arithmetic of one token at a time,
-// for any tree of guesses, with the state read once.  Where the tree branches
-// it writes the state to a place in memory, so every row is taken in only once.
-// Not to shared memory or more registers: both leave room for fewer groups on a
-// compute unit, and 32 rows of RVN took 5.4 and 2.8 ms longer.
-// One workgroup per (value head, R state rows).
+// touch each other.  SPAN lanes keep one of them in registers and walk through
+// all rows of the pass: exactly the arithmetic of one token at a time, for any
+// tree of guesses, with the state read once.  A row on all 64 lanes needs two
+// sums over the lanes per token and state row, which took half of the time; a
+// row on one lane needs too many registers.
+// Where the tree branches it writes the state to a place in memory, so every
+// row is taken in only once.
+// One workgroup per (value head, 64 / SPAN state rows).
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 #include "past.glsl"
-const uint R = 8;
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict buffer RwF32x4 { vec4 v[]; };
 layout(push_constant, scalar) uniform P {
-    RwF32 state;  // [head][128][128]
-    F32 q;        // [row][queries]
-    F32 kv;       // [slot][keys, values, forget, beta]
-    RwF32 o;      // [row][values]
+    RwF32x4 state; // [head][128][128]
+    F32x4 q;       // [row][queries]
+    F32 kv;        // [slot][keys, values, forget, beta]
+    RwF32 o;       // [row][values]
     Past ps;
-    RwF32 left;   // [place][head][128][128]
+    RwF32x4 left;  // [place][head][128][128]
     uint nk; uint nv; uint rows;
 } p;
 
-vec2 s[R];
-uint head, first;
+const uint SPAN = 4; // lanes per row of the state: 1, 2 or 4; steps.rs counts with it
+const uint C = 32 / SPAN;
+vec4 s[C];
+uint head, mine, part; // the row of the state that this lane owns, and its part of it
 
-void take(uint slot) {
+// The product of its row with x, as four sums.
+#define DOT(sum, get) { \
+    precise vec4 a = vec4(0.0); \
+    [[unroll]] for (uint c = 0; c < C; c++) { precise const vec4 b = fma(s[c], get, a); a = b; } \
+    precise const vec2 half_sum = a.xy + a.zw; \
+    precise float whole = half_sum.x + half_sum.y; \
+    if (SPAN > 1) { precise const float two = whole + subgroupShuffleXor(whole, 1); whole = two; } \
+    if (SPAN > 2) { precise const float four = whole + subgroupShuffleXor(whole, 2); whole = four; } \
+    sum = whole; \
+}
+
+struct Row { vec4 k[C]; float v, keep, beta; };
+
+Row fetch(uint slot) {
     const uint at = slot * ((p.nk + p.nv) * 128 + 2 * p.nv);
-    const uint k0 = at + head % p.nk * 128 + gl_SubgroupInvocationID * 2, v0 = at + (p.nk + head) * 128 + first;
+    F32x4 key = F32x4(uint64_t(p.kv) + (at + head % p.nk * 128) * 4);
     const uint gates = at + (p.nk + p.nv) * 128 + head;
-    const vec2 k = vec2(p.kv.v[k0], p.kv.v[k0 + 1]);
-    const float keep = p.kv.v[gates], beta = p.kv.v[gates + p.nv];
-    [[unroll]] for (uint r = 0; r < R; r++) {
-        // precise: folding a row in later has to give the bits it gave as a guess
-        precise const vec2 old = s[r] * keep;
-        precise const float mine = old.x * k.x + old.y * k.y;
-        precise const float seen = subgroupAdd(mine);
-        precise const float d = (p.kv.v[v0 + r] - seen) * beta;
-        precise const vec2 new = old + d * k;
-        s[r] = new;
-    }
+    Row r;
+    [[unroll]] for (uint c = 0; c < C; c++) r.k[c] = key.v[part + c];
+    r.v = p.kv.v[at + (p.nk + head) * 128 + mine];
+    r.keep = p.kv.v[gates];
+    r.beta = p.kv.v[gates + p.nv];
+    return r;
 }
 
-void load(RwF32 from, uint at) {
-    [[unroll]] for (uint r = 0; r < R; r++) s[r] = vec2(from.v[at + r * 128], from.v[at + r * 128 + 1]);
+// precise: folding a row in later has to give the bits it gave as a guess
+void take(Row r) {
+    [[unroll]] for (uint c = 0; c < C; c++) { precise const vec4 old = s[c] * r.keep; s[c] = old; }
+    float seen;
+    DOT(seen, r.k[c])
+    precise const float d = (r.v - seen) * r.beta;
+    [[unroll]] for (uint c = 0; c < C; c++) { precise const vec4 new = fma(vec4(d), r.k[c], s[c]); s[c] = new; }
 }
 
-void store(RwF32 to, uint at) {
-    [[unroll]] for (uint r = 0; r < R; r++) {
-        to.v[at + r * 128] = s[r].x;
-        to.v[at + r * 128 + 1] = s[r].y;
-    }
+#define LOAD(from, at) [[unroll]] for (uint c = 0; c < C; c++) s[c] = from.v[(at) + c]
+#define STORE(to, at) [[unroll]] for (uint c = 0; c < C; c++) to.v[(at) + c] = s[c]
+
+// The i-th row to visit, where it goes on from, where to keep it, its slot.
+uvec4 visit(uint i) {
+    const uint t = p.ps.order[i];
+    return uvec4(t, p.ps.from[i], p.ps.save[i], p.ps.own[t]);
 }
 
 void main() {
-    const uint lane = gl_SubgroupInvocationID;
     head = gl_WorkGroupID.x;
-    first = gl_WorkGroupID.y * R;
-    const uint at = (head * 128 + first) * 128 + lane * 2;
-    const uint place = p.nv * 128 * 128;
-    load(p.state, at);
-    for (uint i = 0; i < p.ps.kept; i++) take(p.ps.keep[i]);
-    if (p.ps.kept > 0) store(p.state, at);
+    const uint lane = gl_SubgroupInvocationID;
+    mine = gl_WorkGroupID.y * (64 / SPAN) + lane / SPAN;
+    part = lane % SPAN * C;
+    const uint at = (head * 128 + mine) * 32 + part;
+    const uint place = p.nv * 128 * 32;
+    LOAD(p.state, at);
+    for (uint i = 0; i < p.ps.kept; i++) take(fetch(p.ps.keep[i]));
+    if (p.ps.kept > 0) STORE(p.state, at);
+    // everything a row needs from memory is asked for at once, and where the
+    // next one lies before this one is worked out: the waits are most of the time
+    uvec4 next = visit(0);
     for (uint i = 0; i < p.rows; i++) {
-        const uint t = p.ps.order[i], from = p.ps.from[i], save = p.ps.save[i];
-        if (from == PLACES) load(p.state, at);
-        else if (from != NONE) load(p.left, from * place + at);
-        take(p.ps.own[t]);
-        if (save != NONE) store(p.left, save * place + at);
-        const uint q0 = (t * p.nk + head % p.nk) * 128 + lane * 2;
-        const vec2 q = vec2(p.q.v[q0], p.q.v[q0 + 1]);
-        [[unroll]] for (uint r = 0; r < R; r++) {
-            precise const float mine = s[r].x * q.x + s[r].y * q.y;
-            precise const float a = subgroupAdd(mine);
-            if (lane == 0) p.o.v[(t * p.nv + head) * 128 + first + r] = a / sqrt(128.0);
-        }
+        const uvec4 now = next;
+        next = visit(min(i + 1, p.rows - 1));
+        const Row row = fetch(now.w);
+        vec4 q[C];
+        const uint q0 = (now.x * p.nk + head % p.nk) * 32 + part;
+        [[unroll]] for (uint c = 0; c < C; c++) q[c] = p.q.v[q0 + c];
+        if (now.y == PLACES) LOAD(p.state, at);
+        else if (now.y != NONE) LOAD(p.left, now.y * place + at);
+        take(row);
+        if (now.z != NONE) STORE(p.left, now.z * place + at);
+        float said;
+        DOT(said, q[c])
+        if (part == 0) p.o.v[(now.x * p.nv + head) * 128 + mine] = said / sqrt(128.0);
     }
-    if (p.ps.stay > 0) store(p.state, at);
+    if (p.ps.stay > 0) STORE(p.state, at);
 }

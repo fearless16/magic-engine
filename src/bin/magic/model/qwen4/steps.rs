@@ -35,6 +35,13 @@ pub enum Loose {
     Half,
 }
 
+/// Rows of a delta net's state that one workgroup keeps.
+pub const ROWS_EACH: u32 = 16;
+
+pub fn delta(gpu: &Gpu) -> io::Result<Pipe> {
+    gpu.pipeline(spv!("delta"), 64, &[])
+}
+
 /// The kernels only this model has.
 pub struct Extra {
     /// without and with adding the last result
@@ -72,7 +79,7 @@ impl Extra {
             middle: pipe(streams, &[1, 0, 0, 128])?,
             mix: pipe(streams, &[2, 0, 0, 512])?,
             conv: pipe(spv!("conv"), &[])?,
-            delta: pipe(spv!("delta"), &[])?,
+            delta: delta(gpu)?,
             gnorm: pipe(spv!("gnorm"), &[silu as u32])?,
             route: [pipe(route, &[0, used, parts])?, pipe(route, &[1, used, parts])?],
             hold: pipe(spv!("hold"), &[parts])?,
@@ -363,7 +370,7 @@ impl Qwen4 {
                 r.mark("memory matmul");
                 r.go(self.e.conv, [w.y.addr, raw.addr, filter.addr, w.gates.addr, w.q.addr, kv.addr, w.past.addr], [nk, nv, stride as u32, narrow as u32, eps], [t, 2 * nk + nv, 1]);
                 r.mark("memory filter");
-                r.go(self.e.delta, [self.state.addr + state, w.q.addr, kv.addr, w.att.addr, w.past.addr, w.left.addr], [nk, nv, t], [nv, HEAD as u32 / 8, 1]);
+                r.go(self.e.delta, [self.state.addr + state, w.q.addr, kv.addr, w.att.addr, w.past.addr, w.left.addr], [nk, nv, t], [nv, HEAD as u32 / ROWS_EACH, 1]);
                 r.mark("memory");
                 r.go(self.e.gnorm, [w.att.addr, norm.addr, w.y.addr + (raw_width(s) * 4) as u64, w.att_h.addr], [nv, stride as u32, eps], [t, nv, 1]);
                 r.mark("memory norm");

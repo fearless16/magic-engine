@@ -969,7 +969,7 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
 #[test]
 fn a_delta_net_reads_a_tree_like_its_paths() {
     let gpu = Gpu::open().expect("a GPU");
-    let pipe = gpu.pipeline(spv!("delta"), 64, &[]).expect("pipeline");
+    let pipe = steps::delta(&gpu).expect("pipeline");
     const NK: usize = 2;
     const NV: usize = 4;
     let floats = |n: usize| gpu.buffer(n as u64 * 4, Place::VramMapped).expect("buffer");
@@ -999,7 +999,7 @@ fn a_delta_net_reads_a_tree_like_its_paths() {
         visits(ps, parents);
         let c = gpu.cmd().expect("cmd");
         gpu.begin(&c).expect("begin");
-        gpu.dispatch(&c, pipe, [state.addr, q.addr, kv.addr, out.addr, past.addr, left.addr], [NK as u32, NV as u32, rows.len() as u32], [NV as u32, HEAD as u32 / 8, 1]);
+        gpu.dispatch(&c, pipe, [state.addr, q.addr, kv.addr, out.addr, past.addr, left.addr], [NK as u32, NV as u32, rows.len() as u32], [NV as u32, HEAD as u32 / steps::ROWS_EACH, 1]);
         gpu.end(&c).expect("end");
         gpu.run(&c).expect("run");
         out.slice::<u32>()[..rows.len() * NV * HEAD].to_vec()
@@ -1019,4 +1019,70 @@ fn a_delta_net_reads_a_tree_like_its_paths() {
             assert_eq!(tree[r * NV * HEAD..][..NV * HEAD], alone[(path.len() - 1) * NV * HEAD..], "row {r} of {}", parents.len());
         }
     }
+}
+
+/// A chain against the same sums one token at a time in f64, with sizes that no
+/// place in the kernel could swap by accident.
+#[test]
+fn a_delta_net_matches_plain_arithmetic() {
+    let gpu = Gpu::open().expect("a GPU");
+    let pipe = steps::delta(&gpu).expect("pipeline");
+    const NK: usize = 2;
+    const NV: usize = 6;
+    let floats = |n: usize| gpu.buffer(n as u64 * 4, Place::VramMapped).expect("buffer");
+    let width = (NK + NV) * HEAD + 2 * NV;
+    let (state, q, kv) = (floats(NV * HEAD * HEAD), floats(MAX_ROWS * NK * HEAD), floats(MAX_ROWS * width));
+    let (out, past) = (floats(MAX_ROWS * NV * HEAD), floats(PAST_WORDS));
+    let mut rng = 5u32;
+    let mut next = || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (rng >> 13) as f32 % 2001.0 / 1000.0 - 1.0
+    };
+    for b in [&state, &q, &kv] {
+        b.slice::<f32>().iter_mut().for_each(|v| *v = next());
+    }
+    // keys of about length 1, as the model norms them, and rates between 0 and 1
+    for slot in kv.slice::<f32>().chunks_exact_mut(width) {
+        slot[..NK * HEAD].iter_mut().for_each(|v| *v *= 0.15);
+        slot[width - 2 * NV..].iter_mut().for_each(|v| *v = v.abs());
+    }
+    let mut want_state: Vec<f64> = state.slice::<f32>().iter().map(|&v| v as f64).collect();
+    // two rows of an earlier pass come first, then a chain that stays
+    let (kept, rows) = ([60usize, 61], 40usize);
+    let ps = past.slice::<u32>();
+    ps.fill(0);
+    (ps[0], ps[1]) = (kept.len() as u32, 1);
+    ps[4..6].copy_from_slice(&kept.map(|s| s as u32));
+    ps[OWN..][..rows].iter_mut().enumerate().for_each(|(i, to)| *to = i as u32);
+    visits(ps, &chain(rows));
+    let c = gpu.cmd().expect("cmd");
+    gpu.begin(&c).expect("begin");
+    gpu.dispatch(&c, pipe, [state.addr, q.addr, kv.addr, out.addr, past.addr, 0], [NK as u32, NV as u32, rows as u32], [NV as u32, HEAD as u32 / steps::ROWS_EACH, 1]);
+    gpu.end(&c).expect("end");
+    gpu.run(&c).expect("run");
+    let (kv, q) = (kv.slice::<f32>(), q.slice::<f32>());
+    let mut off = 0f64;
+    let mut seen = 0;
+    for (slot, row) in kept.map(|s| (s, None)).into_iter().chain((0..rows).map(|r| (r, Some(r)))) {
+        let slot = &kv[slot * width..][..width];
+        for h in 0..NV {
+            let k = &slot[h % NK * HEAD..][..HEAD];
+            let (keep, beta) = (slot[width - 2 * NV + h] as f64, slot[width - NV + h] as f64);
+            for i in 0..HEAD {
+                let s = &mut want_state[(h * HEAD + i) * HEAD..][..HEAD];
+                s.iter_mut().for_each(|v| *v *= keep);
+                let d = (slot[(NK + h) * HEAD + i] as f64 - s.iter().zip(k).map(|(a, &b)| a * b as f64).sum::<f64>()) * beta;
+                s.iter_mut().zip(k).for_each(|(a, &b)| *a += d * b as f64);
+                if let Some(r) = row {
+                    let ask = &q[(r * NK + h % NK) * HEAD..][..HEAD];
+                    let want = s.iter().zip(ask).map(|(a, &b)| a * b as f64).sum::<f64>() / (HEAD as f64).sqrt();
+                    off = off.max((want - out.slice::<f32>()[(r * NV + h) * HEAD + i] as f64).abs());
+                    seen += 1;
+                }
+            }
+        }
+    }
+    let left = state.slice::<f32>().iter().zip(&want_state).map(|(&a, b)| (a as f64 - b).abs()).fold(0.0, f64::max);
+    println!("{seen} values, off by at most {off:.1e}, the state after them by {left:.1e}");
+    assert!(seen == rows * NV * HEAD && off < 1e-5 && left < 1e-5);
 }
