@@ -353,19 +353,37 @@ impl Decoder {
         st.prompt_s = t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        'run: loop {
+        // the rows of the last pass that came true; each but the first holds
+        // one of `fresh`
+        let mut came: (Vec<u32>, Vec<usize>) = Default::default();
+        loop {
+            let (mut told, mut over) = (0, false);
             for &t in &fresh {
                 st.new += 1;
                 text.push(t);
                 self.mem.learn(&text, text.len() - 1);
-                if self.stop.contains(&t) {
-                    break 'run;
+                over = self.stop.contains(&t);
+                if over {
+                    break;
                 }
+                told += 1;
                 let more = emit(t, &st);
                 st.cut = st.new >= max_new || text.len() >= ctx;
-                if st.cut || !more {
-                    break 'run;
+                over = st.cut || !more;
+                if over {
+                    break;
                 }
+            }
+            // what came true after the end is not part of the chat, which may
+            // go on differently: a model that cannot go back a few tokens would
+            // then read the whole answer again
+            let (toks, mut keep) = std::mem::take(&mut came);
+            keep.truncate(1 + told);
+            if !keep.is_empty() {
+                self.model.commit(&toks, &keep);
+            }
+            if over {
+                break;
             }
             let room = (ctx - text.len()).min(max_new - st.new);
             let tree = self.guess(&text, self.guesses.min(room), sm)?;
@@ -383,9 +401,9 @@ impl Decoder {
             st.decode_s = t1.elapsed().as_secs_f64();
             let right = tree.follow(|g| Some(next[row(g)]));
             let keep: Vec<usize> = [0].into_iter().chain(right.iter().map(|&g| row(g))).collect();
-            self.model.commit(&toks, &keep);
-            // what the model said after each row that stays
+            // what the model said after each row that came true
             fresh = keep.iter().map(|&r| next[r]).collect();
+            came = (toks, keep);
         }
         st.decode_s = t1.elapsed().as_secs_f64();
         Ok(st)
@@ -767,6 +785,12 @@ mod tests {
                     if want.len() == 4000 { full += 1 } else { limited += 1 }
                 }
                 let there = d.model.text();
+                // guesses that came true after the end are not part of the chat:
+                // it may go on differently, and a model that cannot cut them off
+                // would read the whole answer again
+                if st.new > 0 {
+                    assert!(there.len() <= want.len(), "step {step}, turn {turn}: {} tokens after the end", there.len() - want.len());
+                }
                 let n = there.len().min(want.len() + ends as usize);
                 // given up before the first piece, the text is still another one
                 let begun = st.new > 0 || st.reused > 0;
@@ -777,6 +801,35 @@ mod tests {
             println!("step {step}: {given_up} given up, {full} full, {limited} at the limit, {stopped} stopped, {fewer} with guesses that came true");
             assert!(given_up > 100 && full > 10 && limited > 100 && stopped > 10 && fewer > 100);
         }
+    }
+
+    /// The model goes on after its stop token as it likes, the chat does not.
+    #[test]
+    fn an_answer_is_not_read_again_for_guesses_after_its_end() {
+        let (mut again, mut ends) = (Vec::new(), 0);
+        for seed in 0..60 {
+            let fake = Fake { step: 64, dice: Some(seed), ..Default::default() };
+            let mut d = Decoder { price: Price::new(vec![(1, 1.0), (64, 2.0)], 0.0, 1), guesses: MAX_ROWS - 1, stop: vec![22], ..decoder(fake) };
+            let mut text: Vec<u32> = (0..300 + seed as u32).map(|i| (i * 7 + seed as u32) % 21).collect();
+            let st = d.generate(&text.clone().into(), 500, Sampling::default(), &|_| true, |t, _| {
+                text.push(t);
+                true
+            }).expect("an answer");
+            if st.cut {
+                continue; // no stop token
+            }
+            ends += 1;
+            // the answer comes back with its stop token, then something new
+            let end = text.len();
+            text.extend([22, 100, 101, 102]);
+            let (known, _) = d.read(&text.into(), Sampling::default(), false, &|_| true).expect("read");
+            if known != end {
+                again.push((seed, end, known));
+            }
+        }
+        println!("{ends} answers with a stop token");
+        assert!(ends > 20, "only {ends} answers ended by themselves");
+        assert!(again.is_empty(), "seed, end of the answer, known of it: {again:?}");
     }
 
     /// How sure the memory is of what follows the first `n` tokens.
