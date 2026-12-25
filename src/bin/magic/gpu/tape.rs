@@ -171,6 +171,10 @@ impl Tape<'_> {
 
     /// `picks`: the list of index.comp if it chose what to look at, else 0.
     pub fn attn(&self, h: Heads, picks: u64) {
+        if let (Some(pipe), 0) = (self.p.shared, h.window) {
+            let nums = [h.nh as u32, h.nkv as u32, picks as u32, (picks >> 32) as u32];
+            return self.go(pipe, [h.q, h.k, h.v, h.att, h.ps], nums, [self.t, h.nkv as u32, 1]);
+        }
         self.attn_with(self.p.attn, h, picks, 0);
     }
 

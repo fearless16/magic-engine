@@ -59,11 +59,24 @@ pub struct Pipes {
     quant: HashMap<(Acts, u32, bool), Pipe>,
     pub(super) split: Pipe,
     pub(super) attn: Pipe,
+    /// the same for heads that share their keys, see `share_keys`
+    pub(super) shared: Option<Pipe>,
     pub(super) pick: Pipe,
     pub(super) choose: Pipe,
 }
 
 impl Pipes {
+    /// From now on heads read the keys they share together, on the matrix cores
+    /// (attn_cm.comp).  Only for rows that see at most 2048 positions and what
+    /// follows the last whole block, without a window; `spread` says that the
+    /// GPU spreads matrices over its lanes as the kernel expects.
+    pub fn share_keys(&mut self, gpu: &Gpu, (nh, nkv, hd): (usize, usize, usize), picked: bool, spread: bool) -> io::Result<()> {
+        if spread && (2..=16).contains(&(nh / nkv)) && nh.is_multiple_of(nkv) && hd.is_multiple_of(64) {
+            self.shared = Some(gpu.pipeline(spv!("attn_cm"), 32, &[hd as u32, (nh / nkv) as u32, picked as u32, 256])?);
+        }
+        Ok(())
+    }
+
     /// `seen`: positions a row looks at, at most; `picked`: chosen by index.comp.
     pub fn new(gpu: &Gpu, seen: usize, picked: bool) -> io::Result<Pipes> {
         Ok(Pipes {
@@ -71,6 +84,7 @@ impl Pipes {
             quant: HashMap::new(),
             split: gpu.pipeline(spv!("split"), 64, &[])?,
             attn: attention(gpu, seen, picked, false)?,
+            shared: None,
             pick: gpu.pipeline(spv!("pick"), 64, &[])?,
             choose: gpu.pipeline(spv!("choose"), 64, &[0, 0, 0, 1024])?,
         })

@@ -525,6 +525,9 @@ impl Qwen4 {
 
         let seen = if one { STRETCH } else { DENSE + MAX_ROWS };
         let mut p = Pipes::new(&gpu, kv_slots.min(seen), long)?;
+        if !one {
+            p.share_keys(&gpu, (s.nh, s.nkv, s.hd), long, from.up.far)?;
+        }
         let answers = Answers::new(&gpu, &mut p, &head)?;
         let far = if one { Far::new(&from.up, (s.nh, s.nkv, s.hd), kv_slots, kv_slots.min(seen))? } else { None };
         last.need(&mut p, &gpu, s.d)?;

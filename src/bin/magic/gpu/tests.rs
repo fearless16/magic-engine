@@ -296,6 +296,94 @@ fn long_attention_matches_plain_arithmetic() {
     }
 }
 
+/// Heads that read their keys together, against plain arithmetic: all of a
+/// short text, or the blocks on a list and what follows the last whole one.
+/// And a row gives the same bits whatever it shares the pass with.
+#[test]
+fn shared_attention_matches_plain_arithmetic() {
+    let gpu = Gpu::open().expect("a GPU");
+    let up = Loader::new(&gpu).expect("a look at the matrix cores");
+    if !up.far {
+        assert!(!gpu.matrix_cores, "this GPU has matrix cores, but spreads matrices in an unknown way");
+        return;
+    }
+    const SLOTS: usize = 5_000;
+    const LIST: usize = 1 + 512;
+    let mut seed = 3u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 13) as f32 / (1 << 19) as f32 * 2.0 - 1.0
+    };
+    let slot = |i: usize| i * 7 % SLOTS;
+    let mut worst = 0f64;
+    for (nh, nkv, hd) in [(16, 2, 256), (24, 4, 128), (32, 2, 64), (4, 2, 128)] {
+        let b = |n: usize| gpu.buffer(n as u64 * 4, Place::VramMapped).expect("buffer");
+        let (q, att, picks, pass) = (b(64 * nh * hd), b(64 * nh * hd), b(64 * LIST), Pass::new(&gpu, SLOTS).expect("buffer"));
+        let (k, v) = (b(SLOTS * nkv * hd / 2), b(SLOTS * nkv * hd / 2));
+        let mut numbers = |n: usize| (0..n).map(|_| next()).collect::<Vec<f32>>();
+        let (keys, vals, mut ask) = (numbers(SLOTS * nkv * hd), numbers(SLOTS * nkv * hd), numbers(SLOTS * nh * hd));
+        // close to one of the keys, so that some weights are large
+        ask.iter_mut().enumerate().for_each(|(i, a)| *a += 2.0 * keys[i % keys.len()]);
+        let mut p = Pipes::new(&gpu, 2048, true).expect("pipelines");
+        p.share_keys(&gpu, (nh, nkv, hd), true, up.far).expect("a pipeline");
+        assert!(p.shared.is_some());
+        for at in [70, 127, 128, 1000, 2046, 2047, 2048, 3001, 4900] {
+            for i in 0..SLOTS {
+                for c in 0..nkv * hd {
+                    let (from, to) = (i * nkv * hd + c, slot(i) * nkv * hd + c);
+                    k.slice::<u16>()[to] = if i > at { 0x7e00 } else { f32_to_f16(keys[from]) };
+                    v.slice::<u16>()[to] = if i > at { 0x7e00 } else { f32_to_f16(vals[from]) };
+                }
+            }
+            // the blocks of a row depend on its position only
+            let list = |at: usize| -> Vec<usize> {
+                let whole = (at + 1) / 4;
+                (0..512).map(|i| i * whole / 512).collect()
+            };
+            let run = |past: usize, t: usize| -> Vec<f32> {
+                q.slice::<f32>()[..t * nh * hd].copy_from_slice(&ask[past * nh * hd..(past + t) * nh * hd]);
+                pass.write(past, Sampling::default(), (1.0, 0.0), &row_chain(t, |i| slot(past + i)));
+                pass.keep(0, &(0..past).map(|i| slot(i) as u32).collect::<Vec<_>>());
+                for i in 0..t {
+                    let to = &mut picks.slice::<u32>()[i * LIST..][..LIST];
+                    to[0] = (past + i < 2048) as u32;
+                    to[1..].iter_mut().zip(list(past + i)).for_each(|(p, b)| *p = b as u32);
+                }
+                let c = gpu.cmd().expect("commands");
+                let r = Tape { g: &gpu, c: &c, p: &p, rope: 0, ps: pass.addr(), t: t as u32, eps: 1e-6, stamps: None };
+                let h = Heads { nh, nkv, hd, window: 0, turn: Turn::None, qk_norm: 0, q: q.addr, att: att.addr, k: k.addr, v: v.addr, ps: pass.addr() };
+                gpu.begin(&c).expect("begin");
+                r.attn(h, picks.addr);
+                gpu.end(&c).expect("end");
+                gpu.run(&c).expect("run");
+                att.slice::<f32>()[(at - past) * nh * hd..][..nh * hd].to_vec()
+            };
+            let alone = run(at, 1);
+            for (past, t) in [(at - 10, 11), (at - 63, 64), (at, 64), (at - 30, 40)] {
+                let same = run(past, t).iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "{nh}/{nkv} heads, position {at}: other bits as row {} of {t}", at - past);
+            }
+            let seen: Vec<usize> = if at < 2048 { (0..=at).collect() } else { list(at).into_iter().flat_map(|b| b * 4..b * 4 + 4).chain((at + 1) / 4 * 4..=at).collect() };
+            for h in 0..nh {
+                let q = &ask[(at * nh + h) * hd..][..hd];
+                let of = |i: usize| (i * nkv + h * nkv / nh) * hd;
+                let score: Vec<f64> = seen.iter().map(|&i| q.iter().zip(&keys[of(i)..]).map(|(a, b)| (a * b) as f64).sum::<f64>() / (hd as f64).sqrt()).collect();
+                let top = score.iter().copied().fold(f64::MIN, f64::max);
+                let all: f64 = score.iter().map(|s| (s - top).exp()).sum();
+                let mut want = vec![0f64; hd];
+                for (&i, s) in seen.iter().zip(&score) {
+                    want.iter_mut().zip(&vals[of(i)..]).for_each(|(w, v)| *w += (s - top).exp() / all * *v as f64);
+                }
+                let size = want.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let off = want.iter().zip(&alone[h * hd..]).map(|(a, b)| (a - *b as f64).powi(2)).sum::<f64>().sqrt() / size;
+                worst = worst.max(off);
+                assert!(off < 0.005, "{nh}/{nkv} heads of {hd}, position {at}, head {h}: off by {off}");
+            }
+        }
+    }
+    println!("shared attention: off by at most {worst:.1e}");
+}
+
 /// One range of addresses over two memories: what goes in at any place comes
 /// out again, for a copy and for a shader.
 #[test]
