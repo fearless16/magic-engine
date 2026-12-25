@@ -3,7 +3,7 @@
 // of the text is committed, so guessing cannot change a result.
 const uint FINE = 64;    // MAX_ROWS: a row's last FINE positions may be guesses
 const uint SEG = 8192;   // positions per workgroup of far_sum.comp
-const uint LEAST = 1024; // fewer than this are not worth the extra step
+const uint LEAST = 128;  // fewer than this are not worth the extra step
 
 // [x, y) goes to the matrix cores; empty if x == y.  `seen` positions in all,
 // those before `from` are out of the window.

@@ -11,7 +11,7 @@ use crate::rows::MAX_ROWS;
 /// As in far.glsl: positions per workgroup of far_sum.comp, and how many a
 /// row has to see before it is worth it.
 const SEG: usize = 8192;
-const LEAST: usize = 1024;
+const LEAST: usize = 128;
 
 /// Where rows wait for a matrix: as f16 for the matrix cores, or as int8 with
 /// scales.
@@ -264,9 +264,11 @@ impl Far {
     /// swapped loads and 540 without, 12 blocks 560 and 510).
     const MANY: usize = 12;
 
-    /// Blocks that one workgroup does together.  Up to this many go one by one
-    /// instead: more groups on the same keys kept the GPU busier (3 blocks
-    /// 520 us against 880), and beyond it reading the keys once per four wins.
+    /// Blocks that one workgroup does together, where there are more than `FEW`:
+    /// then reading the keys once for all of them wins.  Up to `FEW` go one by
+    /// one, because more groups keep the GPU busier (one layer of RVN after
+    /// 60,000 positions, 3 blocks: 520 us against 880, 8 blocks: 685 and 799).
+    const FEW: usize = 8;
     const AT_ONCE: usize = 4;
 
     /// Bytes per stretch in `args`: x, y, z and nothing, for both steps.
@@ -284,7 +286,7 @@ impl Far {
 
     fn share(t: usize, (nh, nkv): (usize, usize)) -> Share {
         let blocks = (t * (nh / nkv)).div_ceil(16);
-        let at_once = if blocks <= Self::AT_ONCE { 1 } else { Self::AT_ONCE };
+        let at_once = if blocks <= Self::FEW { 1 } else { Self::AT_ONCE };
         let groups = blocks.div_ceil(at_once);
         Share { at_once, groups, segs: Self::weights(nh) / (groups * at_once * 16 * nkv * 2 * SEG) }
     }

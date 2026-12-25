@@ -159,7 +159,7 @@ impl Decoder {
 
     fn tune(&mut self) -> io::Result<()> {
         let mut cost = Vec::new();
-        for rows in [1usize, 4, 8, 16, 24, 32, 48, 64] {
+        for rows in [1usize, 4, 8, 16, 17, 24, 32, 33, 48, 49, 64] {
             cost.push((rows, self.pass_ms(rows)?));
         }
         let facts = self.model.facts();

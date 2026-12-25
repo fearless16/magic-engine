@@ -35,7 +35,6 @@ layout(push_constant, scalar) uniform P {
 #define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 const uint TEAM = LANES_ALL / 32;        // subgroups that share SEG
-const uint PER = SEG / FINE / TEAM;      // tiles of FINE positions for each
 const uint DB = 4;                       // blocks of 16 values
 const uint SPLIT = LANES_ALL / (QB * 16);
 shared float acc[TEAM * 256];
@@ -69,8 +68,8 @@ void main() {
     MC o[QB * DB];
     [[unroll]] for (uint j = 0; j < QB; j++) sum[j] = 0.0;
     [[unroll]] for (uint i = 0; i < QB * DB; i++) o[i] = MC(0.0);
-    const uint end = min(last, tile0 + (wave + 1) * PER);
-    [[dont_unroll]] for (uint tile = tile0 + wave * PER; tile < end; tile++) {
+    // the subgroups take tiles in turn, so that all have work in a short text
+    [[dont_unroll]] for (uint tile = tile0 + wave; tile < last; tile += TEAM) {
         const uint mine = (kh * p.tiles + tile) * p.blocks + block;
         uint at[FINE / 2];
         float16_t less[QB];
