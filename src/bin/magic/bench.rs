@@ -28,6 +28,10 @@ const TASKS: [&str; 3] = [
 ];
 /// Tokens of an answer of an agent, most of them thoughts.
 const WORK_NEW: usize = 3000;
+/// Seconds of writing below which the tasks are done again with other draws:
+/// the speed of a single answer lies up to a fifth beside the average, because
+/// some texts are easier to guess than others.
+const WORK_S: f64 = 90.0;
 
 /// The same picture on every machine: a house under a sun, as a BMP file.
 fn drawing() -> Vec<u8> {
@@ -252,15 +256,18 @@ pub fn work(s: &mut Session) -> io::Result<()> {
     println!("\n{:<18}{:>9}{:>11}{:>11}{:>16}", "coding agent", "tokens", "read", "written", "tokens per pass");
     // agents read files with a number before each line
     let files: String = FILES.lines().enumerate().map(|(i, l)| format!("{:>5}| {l}\n", i + 1)).collect();
-    for (i, task) in TASKS.iter().enumerate() {
-        let ask = Message::user(&format!("{files}\n{task}"));
+    for i in (0..).take_while(|i| i % TASKS.len() != 0 || i / TASKS.len() < 4) {
+        if i > 0 && i % TASKS.len() == 0 && sum.decode_s >= WORK_S {
+            break;
+        }
+        let ask = Message::user(&format!("{files}\n{}", TASKS[i % TASKS.len()]));
         let prompt = s.words.chat(&[ask], &[], Effort::Most)?;
         let st = s.dec.generate(&prompt, WORK_NEW, Sampling { seed: 7 + i as u32, ..s.usual.sampling }, &|_| true, |_, _| true)?;
         let read = match st.prompt - st.reused {
             new if new >= 1000 => format!("{:.0} t/s", new as f64 / st.prompt_s),
             _ => "-".into(),
         };
-        println!("{:<18}{:>9}{read:>11}{:>8.0} t/s{:>16.2}", format!("  task {}", i + 1), st.prompt, st.speed(), st.per_pass());
+        println!("{:<18}{:>9}{read:>11}{:>8.0} t/s{:>16.2}", format!("  task {}", i % TASKS.len() + 1), st.prompt, st.speed(), st.per_pass());
         sum.add(&st);
     }
     println!("{:<18}{:>9}{:>11}{:>8.0} t/s{:>16.2}", "  all", "", "", sum.speed(), sum.per_pass());
