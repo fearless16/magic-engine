@@ -10,10 +10,12 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly b
     uint own[64];        // slot of each row
     uint order[64];      // rows as `walk` visits them, each after its parent
     uint from[64];       // place it goes on from, PLACES for the text, or NONE
-                         // for the row visited just before
-    uint save[64];       // place to keep what is known after it, or NONE
+                         // for what is carried already
+    uint save[64];       // place to keep what is known after it, NONE, or
+                         // PLACES if nothing follows it: then what is carried
+                         // stays as it was
     uint back[64 * 9];   // where the 9 tokens before a row are: a slot, a row
                          // of this pass + ROW, or NONE
 };
-const uint PLACES = 5;    // as in rows.rs
+const uint PLACES = 4;    // as in rows.rs
 const uint ROW = 0x10000, NONE = 0xffffffffu;

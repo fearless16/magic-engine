@@ -690,7 +690,7 @@ fn visits(ps: &mut [u32], parents: &[usize]) {
             Some(Start::Text) => PLACES as u32,
             Some(Start::Place(k)) => k as u32,
         };
-        ps[SAVE + i] = v.keep.map_or(NONE, |k| k as u32);
+        ps[SAVE + i] = if v.ends { PLACES as u32 } else { v.keep.map_or(NONE, |k| k as u32) };
     }
 }
 

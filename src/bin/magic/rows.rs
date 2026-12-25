@@ -18,8 +18,10 @@ pub fn chain(n: usize) -> Vec<usize> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Visit {
     pub row: usize,
-    /// What it goes on from, if not from the row visited before it.
+    /// What it goes on from, if not from what is carried already.
     pub from: Option<Start>,
+    /// Nothing follows it, so what is carried stays as it was before it.
+    pub ends: bool,
     /// Place where what is known after it has to be kept for later visits.
     pub keep: Option<usize>,
 }
@@ -30,13 +32,16 @@ pub enum Start {
     Place(usize),
 }
 
-/// Places that a `walk` over `MAX_ROWS` rows needs at most: every one that is
-/// in use more than doubles the rows there have to be.
-pub const PLACES: usize = MAX_ROWS.ilog2() as usize - 1;
+/// Places that a `walk` over `MAX_ROWS` rows needs at most.  One takes a row
+/// with two that go on, 5 rows, and every further one more than doubles that:
+/// 11, 23, 47.
+pub const PLACES: usize = MAX_ROWS.ilog2() as usize - 2;
 
 /// An order to visit a tree of rows in, for something that is carried from row
-/// to row: each row once, after its parent.  The largest branch comes last,
-/// when what its parent left is no longer needed by another.
+/// to row: each row once, after its parent.  Rows that nothing follows come
+/// right after their parent and leave alone what is carried; most guesses are
+/// such.  The largest branch comes last, when what its parent left is no longer
+/// needed by another.
 pub fn walk(parents: &[usize]) -> Vec<Visit> {
     let mut kids = vec![Vec::new(); parents.len() + 1];
     let mut size = vec![1usize; parents.len()];
@@ -52,14 +57,16 @@ pub fn walk(parents: &[usize]) -> Vec<Visit> {
     let mut open: Vec<(usize, Option<Start>, usize)> = Vec::new();
     let branch = |of: usize, left: Start, free: usize, open: &mut Vec<_>| {
         let held = matches!(left, Start::Place(_)) as usize;
+        let ends = kids[of].iter().filter(|&&i| size[i] == 1).count();
         for (n, &i) in kids[of].iter().enumerate().rev() {
             let last = n + 1 == kids[of].len();
-            open.push((i, (n > 0).then_some(left), if last { free } else { free + held }));
+            open.push((i, (n > ends).then_some(left), if last { free } else { free + held }));
         }
     };
     branch(parents.len(), Start::Text, 0, &mut open);
     while let Some((row, from, free)) = open.pop() {
-        out.push(Visit { row, from, keep: (kids[row].len() > 1).then_some(free) });
+        let go_on = kids[row].iter().filter(|&&i| size[i] > 1).count();
+        out.push(Visit { row, from, ends: size[row] == 1, keep: (go_on > 1).then_some(free) });
         branch(row, Start::Place(free), free, &mut open);
     }
     out
@@ -157,6 +164,7 @@ mod tests {
                     Some(Start::Text) => now.clear(),
                     Some(Start::Place(k)) => now = Option::clone(&places[k]).expect("something is kept there"),
                 }
+                let before = now.clone();
                 now.push(v.row);
                 let mut path = vec![v.row];
                 while parents[path[path.len() - 1]] != ROOT {
@@ -168,6 +176,10 @@ mod tests {
                 if let Some(k) = v.keep {
                     most = most.max(k + 1);
                     places[k] = Some(now.clone());
+                }
+                assert_eq!(v.ends, !parents.contains(&v.row), "row {} of {parents:?}", v.row);
+                if v.ends {
+                    now = before;
                 }
             }
             assert!(seen.iter().all(|&s| s), "a row is missing of {parents:?}");

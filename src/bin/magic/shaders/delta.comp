@@ -29,10 +29,10 @@ const uint C = 32 / SPAN;
 vec4 s[C];
 uint head, mine, part; // the row of the state that this lane owns, and its part of it
 
-// The product of its row with x, as four sums.
-#define DOT(sum, get) { \
+// A product over the 128 values of a row, as four sums per lane.
+#define DOT(sum, with, get) { \
     precise vec4 a = vec4(0.0); \
-    [[unroll]] for (uint c = 0; c < C; c++) { precise const vec4 b = fma(s[c], get, a); a = b; } \
+    [[unroll]] for (uint c = 0; c < C; c++) { precise const vec4 b = fma(with, get, a); a = b; } \
     precise const vec2 half_sum = a.xy + a.zw; \
     precise float whole = half_sum.x + half_sum.y; \
     if (SPAN > 1) { precise const float two = whole + subgroupShuffleXor(whole, 1); whole = two; } \
@@ -54,13 +54,15 @@ Row fetch(uint slot) {
     return r;
 }
 
-// precise: folding a row in later has to give the bits it gave as a guess
-void take(Row r) {
-    [[unroll]] for (uint c = 0; c < C; c++) { precise const vec4 old = s[c] * r.keep; s[c] = old; }
-    float seen;
-    DOT(seen, r.k[c])
-    precise const float d = (r.v - seen) * r.beta;
-    [[unroll]] for (uint c = 0; c < C; c++) { precise const vec4 new = fma(vec4(d), r.k[c], s[c]); s[c] = new; }
+// What the state becomes after a row.  precise: folding a row in later has to
+// give the bits it gave as a guess.
+void take(Row r, float seen) {
+    precise const float d = (r.v - r.keep * seen) * r.beta;
+    [[unroll]] for (uint c = 0; c < C; c++) {
+        precise const vec4 old = s[c] * r.keep;
+        precise const vec4 new = fma(vec4(d), r.k[c], old);
+        s[c] = new;
+    }
 }
 
 #define LOAD(from, at) [[unroll]] for (uint c = 0; c < C; c++) s[c] = from.v[(at) + c]
@@ -80,7 +82,12 @@ void main() {
     const uint at = (head * 128 + mine) * 32 + part;
     const uint place = p.nv * 128 * 32;
     LOAD(p.state, at);
-    for (uint i = 0; i < p.ps.kept; i++) take(fetch(p.ps.keep[i]));
+    for (uint i = 0; i < p.ps.kept; i++) {
+        const Row row = fetch(p.ps.keep[i]);
+        float seen;
+        DOT(seen, s[c], row.k[c])
+        take(row, seen);
+    }
     if (p.ps.kept > 0) STORE(p.state, at);
     // everything a row needs from memory is asked for at once, and where the
     // next one lies before this one is worked out: the waits are most of the time
@@ -94,11 +101,17 @@ void main() {
         [[unroll]] for (uint c = 0; c < C; c++) q[c] = p.q.v[q0 + c];
         if (now.y == PLACES) LOAD(p.state, at);
         else if (now.y != NONE) LOAD(p.left, now.y * place + at);
-        take(row);
-        if (now.z != NONE) STORE(p.left, now.z * place + at);
-        float said;
-        DOT(said, q[c])
+        // the answer comes from the state before the row, so that a row which
+        // nothing follows leaves it as it is for the next one
+        float seen, asked, own;
+        DOT(seen, s[c], row.k[c])
+        DOT(asked, s[c], q[c])
+        DOT(own, row.k[c], q[c])
+        precise const float d = (row.v - row.keep * seen) * row.beta;
+        precise const float said = fma(d, own, row.keep * asked);
         if (part == 0) p.o.v[(now.x * p.nv + head) * 128 + mine] = said / sqrt(128.0);
+        if (now.z != PLACES || p.ps.stay > 0) take(row, seen);
+        if (now.z < PLACES) STORE(p.left, now.z * place + at);
     }
     if (p.ps.stay > 0) STORE(p.state, at);
 }
