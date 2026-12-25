@@ -27,7 +27,7 @@ const TASKS: [&str; 3] = [
     "Read these files. Explain to a new colleague what happens from the moment a prompt arrives until the last token is written, and what can go wrong on the way.",
 ];
 /// Tokens of an answer of an agent, most of them thoughts.
-const WORK_NEW: usize = 1500;
+const WORK_NEW: usize = 3000;
 
 /// The same picture on every machine: a house under a sun, as a BMP file.
 fn drawing() -> Vec<u8> {
@@ -250,12 +250,14 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
 pub fn work(s: &mut Session) -> io::Result<()> {
     let mut sum = Stats::default();
     println!("\n{:<18}{:>9}{:>11}{:>11}{:>16}", "coding agent", "tokens", "read", "written", "tokens per pass");
+    // agents read files with a number before each line
+    let files: String = FILES.lines().enumerate().map(|(i, l)| format!("{:>5}| {l}\n", i + 1)).collect();
     for (i, task) in TASKS.iter().enumerate() {
-        let ask = Message::user(&format!("{FILES}\n{task}"));
+        let ask = Message::user(&format!("{files}\n{task}"));
         let prompt = s.words.chat(&[ask], &[], Effort::Most)?;
         let st = s.dec.generate(&prompt, WORK_NEW, Sampling { seed: 7 + i as u32, ..s.usual.sampling }, &|_| true, |_, _| true)?;
         let read = match st.prompt - st.reused {
-            new if new >= MAX_ROWS => format!("{:.0} t/s", new as f64 / st.prompt_s),
+            new if new >= 1000 => format!("{:.0} t/s", new as f64 / st.prompt_s),
             _ => "-".into(),
         };
         println!("{:<18}{:>9}{read:>11}{:>8.0} t/s{:>16.2}", format!("  task {}", i + 1), st.prompt, st.speed(), st.per_pass());
