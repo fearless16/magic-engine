@@ -171,6 +171,7 @@ impl Decoder {
             self.model.truncate(0)?;
         }
         self.price = Price::new(cost, draft, facts.batch);
+        self.model.priced(self.price.dearer());
         Ok(())
     }
 

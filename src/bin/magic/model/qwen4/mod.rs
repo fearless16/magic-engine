@@ -869,6 +869,12 @@ impl Model for Qwen4 {
         self.go_on_from(head.text[..left].to_vec(), slots, snaps)
     }
 
+    fn priced(&mut self, dearer: f64) {
+        if let Some(g) = &mut self.guesser {
+            g.follow = mtp::least(dearer);
+        }
+    }
+
     fn draft(&mut self, pending: u32, sm: Sampling) -> io::Result<Option<Draft>> {
         let Some(mut g) = self.guesser.take_if(|g| !g.due.is_empty()) else { return Ok(None) };
         self.turns.reach(&self.album, self.text.len() + MAX_ROWS);

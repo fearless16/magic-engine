@@ -16,6 +16,9 @@ pub struct Price {
 /// How much one pass changes what is believed about the next.
 const LEARN: f64 = 0.05;
 
+/// Rows of a pass with an ordinary number of guesses.
+const FEW: usize = 16;
+
 impl Price {
     pub fn new(cost: Vec<(usize, f64)>, draft: f64, batch: usize) -> Price {
         assert!(!cost.is_empty() && batch > 0, "a price needs a measurement");
@@ -43,6 +46,12 @@ impl Price {
             Some((a, ta)) => ta + (tb - ta) * (rows as f64 - a as f64) / (b - a) as f64,
             None => tb,
         }
+    }
+
+    /// What one more row costs, as a part of a pass with one row.
+    pub fn dearer(&self) -> f64 {
+        let (one, many) = (self.pass(1), self.pass(FEW));
+        (many - one).max(0.0) / (one * (FEW - 1) as f64)
     }
 
     /// The measured points: (rows, ms) of a pass without the guessing.
@@ -84,6 +93,13 @@ mod tests {
     fn time_lies_on_the_measured_line() {
         let p = price(1);
         assert_eq!([1, 8, 16, 24, 64].map(|r| p.ms(r)), [12.0, 12.0, 12.0, 14.0, 28.0]);
+    }
+
+    /// 10 ms for one row, 40 for 16: 30 more for 15 rows, so 2 of 10 each.
+    #[test]
+    fn a_row_is_dear_only_where_it_costs_time() {
+        let steep = Price::new(vec![(1, 10.0), (16, 40.0), (64, 100.0)], 5.0, 1);
+        assert!((steep.dearer() - 0.2).abs() < 1e-9 && price(16).dearer() == 0.0);
     }
 
     #[test]

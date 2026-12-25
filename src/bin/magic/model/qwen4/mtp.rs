@@ -14,9 +14,15 @@ use crate::rows::{MAX_ROWS, ROOT, Sampling};
 /// Rows the guesser takes per step, and steps.
 pub const FAN: usize = 4;
 const STEPS: usize = 8;
-/// Guesses less likely than this are not followed further: a step has to
-/// bring more than the 0.7 ms it takes.
-const FOLLOW: f32 = 0.35;
+/// Guesses less likely than this are not followed further.  A step has to
+/// bring more than the 0.7 ms it takes, and what it finds has to pay for its
+/// row in the exact pass: next to nothing on dense models, and up to a tenth of
+/// a pass where every row wants experts of its own.  `dearer`: what one more
+/// row costs, as a part of a pass with one row.  The line goes through what was
+/// best on RVN (0.008) and Qwen4 (0.08), see TODO.md.
+pub fn least(dearer: f64) -> f32 {
+    (0.35 + 4.0 * dearer).clamp(0.35, 0.65) as f32
+}
 
 /// Which pass of the guesser.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,6 +57,8 @@ pub struct Guesser {
     pub due: Vec<usize>,
     /// whether it has been shown those
     pub shown: bool,
+    /// chance a guess needs to be followed, from `least`
+    pub follow: f32,
 }
 
 impl Guesser {
@@ -83,6 +91,7 @@ impl Guesser {
             cmds: Recorded::new(),
             due: Vec::new(),
             shown: true,
+            follow: least(0.0),
         })
     }
 
@@ -112,7 +121,7 @@ impl Qwen4 {
         let (mut first, mut used) = (0, 0);
         let mut base = rows - 1;
         for _ in 1..STEPS {
-            let mut next: Vec<usize> = (first..all.len()).filter(|&i| all[i].2 >= FOLLOW).collect();
+            let mut next: Vec<usize> = (first..all.len()).filter(|&i| all[i].2 >= g.follow).collect();
             next.sort_by(|&a, &b| all[b].2.total_cmp(&all[a].2));
             next.truncate(FAN);
             if next.is_empty() || past + used + next.len() > self.ctx {

@@ -85,6 +85,10 @@ pub trait Model: Send {
     /// time stamp after every step.
     fn stamped(&self, t: usize, stamps: &mut Vec<&'static str>) -> io::Result<Cmd>;
 
+    /// What one more row costs, as a part of a pass with one row.  Its guesser
+    /// follows only what is worth that.
+    fn priced(&mut self, _dearer: f64) {}
+
     /// Its own guesses for what follows `pending`, the token after the
     /// committed text, when tokens are drawn as `sm` says.
     fn draft(&mut self, _pending: u32, _sm: Sampling) -> io::Result<Option<Draft>> {
