@@ -1,0 +1,1909 @@
+<file path="src/decode.rs">
+//! The decode loop: guesses are cheap and may be wrong, so the exact model
+//! checks a whole tree of them in one pass.  Only tokens the exact model picks
+//! itself are kept, so guessing changes the speed and never the text.
+//!
+//! Nothing here knows what kind of model it is or what a token means.
+
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::guess::{Draft, Guesser, Memory, Price, Tree, grow};
+use crate::model::{Facts, Model, Saved, Shelf};
+use crate::rows::{MAX_ROWS, ROOT, Sampling, chain, median_ms};
+use crate::vision::{Eyes, Picture};
+
+/// What the model goes on from.
+#[derive(Clone, Default)]
+pub struct Prompt {
+    pub tokens: Vec<u32>,
+    /// Each with the place of its first token, in the order of the text.  The
+    /// tokens there only hold the place.
+    pub pictures: Vec<(usize, Arc<Picture>)>,
+}
+
+impl From<Vec<u32>> for Prompt {
+    fn from(tokens: Vec<u32>) -> Prompt {
+        Prompt { tokens, pictures: Vec::new() }
+    }
+}
+
+/// How much of the start of two texts is the same.  Pictures count by place
+/// and key: their tokens all look alike.
+fn shared(a: &[u32], seen: &[(usize, u128)], b: &[u32], wanted: &[(usize, u128)]) -> usize {
+    let words = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let same = seen.iter().zip(wanted).take_while(|(a, b)| a == b).count();
+    // the first picture that only one of them has there
+    [seen, wanted].iter().filter_map(|p| p.get(same)).map(|p| p.0).fold(words, usize::min)
+}
+
+/// Tokens that are worth a copy of a text: fewer are read again as quickly.
+const WORTH: usize = 1024;
+
+/// A text, and the place and key of its pictures.
+type Known<'a> = (&'a [u32], &'a [(usize, u128)]);
+
+/// Texts shorter than this are not worth a place on the disk.
+const LONG: usize = 2048;
+
+/// Where a text lies that is better to go on from than the present one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stored {
+    /// A parked copy.
+    Copy(usize),
+    /// A chat on the disk, and how many of its tokens are wanted.
+    Disk(usize, usize),
+}
+
+/// Before `prompt` is read: whether to park a copy of the present text, and
+/// what to go on from instead of it.  A parked copy stays where it is, so only
+/// what no copy gives back can be lost.  `disk`: the best kept chat and what it
+/// gives.  `left`: what the model can cut a text to (`Model::left`).
+fn choose(present: Known, parked: &[Known], disk: Option<(usize, usize)>, prompt: Known, left: &dyn Fn(Option<usize>, usize) -> usize) -> (bool, Option<Stored>) {
+    let same = |a: Known, b: Known| shared(a.0, a.1, b.0, b.1);
+    // the last token of a prompt is always read again
+    let gives = |copy, text| left(copy, same(text, prompt).min(prompt.0.len().saturating_sub(1)));
+    let stays = gives(None, present);
+    // the newest of equals
+    let best = parked.iter().enumerate().map(|(i, &p)| (i, gives(Some(i), p))).max_by_key(|b| b.1);
+    let memory = best.map_or(stays, |b| b.1.max(stays));
+    let resume = match disk.filter(|d| d.1 >= memory + WORTH) {
+        Some((i, n)) => Some(Stored::Disk(i, n)),
+        None => best.filter(|b| b.1 >= stays + WORTH).map(|b| Stored::Copy(b.0)),
+    };
+    let kept = if resume.is_some() { 0 } else { stays };
+    let safe = parked.iter().enumerate().map(|(i, &p)| left(Some(i), same(present, p))).fold(kept, usize::max);
+    (present.0.len() - safe >= WORTH, resume)
+}
+
+/// Place and key of every picture in the text of `model`.
+fn pictures_in(model: &dyn Model) -> Vec<(usize, u128)> {
+    model.album().map_or(Vec::new(), |a| a.keys().collect())
+}
+
+/// `choose` for the texts that `model` holds and those on the disk.
+fn ask(model: &dyn Model, shelf: Option<&Shelf>, prompt: Known) -> (bool, Option<Stored>) {
+    let (seen, parked) = (pictures_in(model), model.parked());
+    let parked: Vec<Known> = parked.iter().map(|p| (p.0, &p.1[..])).collect();
+    // the last token of a prompt is always read again; no kept text has pictures
+    let same = |text: &[u32]| shared(text, &[], prompt.0, prompt.1).min(prompt.0.len().saturating_sub(1));
+    let disk = shelf.and_then(|s| s.kept.best(same));
+    choose((model.text(), &seen), &parked, disk, prompt, &|copy, n| model.left(copy, n))
+}
+
+pub struct Decoder {
+    pub model: Box<dyn Model>,
+    /// Turns pictures into what the model reads, if there is a file for that.
+    eyes: Option<Eyes>,
+    pub mem: Memory,
+    pub price: Price,
+    /// Most guesses per pass; 0 decodes plainly.
+    pub guesses: usize,
+    /// Tokens that end an answer.
+    stop: Vec<u32>,
+    /// The chats on the disk, if any are to be kept.
+    shelf: Option<Shelf>,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stats {
+    pub prompt: usize,
+    pub reused: usize,
+    pub new: usize,
+    pub passes: usize,
+    pub prompt_s: f64,
+    pub decode_s: f64,
+    /// Answers this is the sum of.
+    answers: usize,
+    /// Stopped by the token or context limit, not by the model.
+    pub cut: bool,
+}
+
+impl Stats {
+    /// Tokens the decode loop made: the first one comes out of the prompt pass.
+    fn made(&self) -> f64 {
+        self.new.saturating_sub(self.answers) as f64
+    }
+
+    /// Several answers together.
+    pub fn add(&mut self, o: &Stats) {
+        self.prompt += o.prompt;
+        self.reused += o.reused;
+        self.new += o.new;
+        self.passes += o.passes;
+        self.prompt_s += o.prompt_s;
+        self.decode_s += o.decode_s;
+        self.answers += o.answers;
+        self.cut |= o.cut;
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.made() / self.decode_s.max(1e-9)
+    }
+
+    pub fn per_pass(&self) -> f64 {
+        self.made() / self.passes.max(1) as f64
+    }
+}
+
+impl Decoder {
+    /// Measures what passes cost on this machine, so load nothing else meanwhile.
+    pub fn new(model: Box<dyn Model>, eyes: Option<Eyes>, stop: Vec<u32>) -> io::Result<Decoder> {
+        let price = Price::new(vec![(1, 1.0)], 0.0, model.facts().batch);
+        let mut d = Decoder { model, eyes, mem: Memory::default(), price, guesses: MAX_ROWS - 1, stop, shelf: None };
+        d.tune()?;
+        d.model.warm()?;
+        Ok(d)
+    }
+
+    fn tune(&mut self) -> io::Result<()> {
+        let mut cost = Vec::new();
+        for rows in [1usize, 4, 8, 16, 17, 24, 32, 33, 48, 49, 64] {
+            cost.push((rows, self.pass_ms(rows)?));
+        }
+        let facts = self.model.facts();
+        let mut draft = 0.0;
+        if facts.drafts {
+            // a drafter may need some text to start from
+            self.model.feed(&[300, 397], Sampling::default())?;
+            draft = median_ms(0, 7, || self.model.draft(1, Sampling::default()).map(|_| ()))?;
+            self.model.truncate(0)?;
+        }
+        self.price = Price::new(cost, draft, facts.batch);
+        self.model.priced(self.price.dearer());
+        Ok(())
+    }
+
+    /// Median time in ms of a pass of `rows` rows after the present text.
+    pub fn pass_ms(&mut self, rows: usize) -> io::Result<f64> {
+        // different ones: a mixture model then needs many of its experts
+        let toks: Vec<u32> = (0..rows as u32).map(|i| 300 + i * 97).collect();
+        let parents = chain(rows);
+        median_ms(2, 7, || self.model.forward(&toks, &parents, Sampling::default()).map(|_| ()))
+    }
+
+    /// Guesses for what follows `text`, whose last token the model has not
+    /// seen yet: as many as are worth it, at most `most`.
+    fn guess(&mut self, text: &[u32], most: usize, sm: Sampling) -> io::Result<Tree> {
+        if most == 0 {
+            return Ok(Tree::default());
+        }
+        let draft: Option<Draft> = self.model.draft(*text.last().expect("not empty"), sm)?;
+        let first = draft.as_ref().map(|d| d as &dyn Guesser);
+        let guessers: Vec<&dyn Guesser> = first.into_iter().chain([&self.mem as &dyn Guesser]).collect();
+        let mut tree = grow(&guessers, text, most);
+        tree.truncate(self.price.worth(&tree.p));
+        Ok(tree)
+    }
+
+    /// From now on long chats are kept in `root`, in `most` bytes together, and
+    /// those already there are taken up.  `files`: what the model was loaded
+    /// from.  Returns how many chats there are and their bytes.
+    pub fn keep_in(&mut self, root: &Path, files: &[&Path], most: u64) -> io::Result<(usize, u64)> {
+        let shelf = Shelf::open(self.model.gpu(), root, files, self.model.facts().ctx, most)?;
+        let there = (shelf.kept.chats.len(), shelf.kept.chats.iter().map(|c| c.bytes).sum());
+        self.shelf = Some(shelf);
+        Ok(there)
+    }
+
+    /// Long chats are kept on the disk.
+    pub fn keeps(&self) -> bool {
+        self.shelf.is_some()
+    }
+
+    /// Writes what the disk does not have yet of the present text, if it is
+    /// long enough.  `stop` is asked between the writes; what was written by
+    /// then need not be written again.
+    pub fn keep(&mut self, stop: &mut dyn FnMut() -> bool) -> io::Result<Saved> {
+        match &mut self.shelf {
+            Some(shelf) if self.model.text().len() >= LONG => self.model.keep(shelf, stop),
+            _ => Ok(Saved::Unfit),
+        }
+    }
+
+    /// The text becomes the first `n` tokens of kept chat `i`, or as many as it
+    /// has left of them.  False if the chat is broken: then it is deleted, and
+    /// no text is there.
+    fn recall(&mut self, i: usize, n: usize) -> io::Result<bool> {
+        let Some(shelf) = &mut self.shelf else { return Ok(false) };
+        let read = self.model.recall(shelf, i, n);
+        if let Err(e) = &read {
+            crate::log(&format!("a kept chat could not be read, so its text is read anew: {e}"));
+            self.model.truncate(0)?;
+        }
+        let noted = if read.is_ok() { shelf.kept.touch(i).map(|_| ()) } else { shelf.kept.forget(i) };
+        if let Err(e) = noted {
+            crate::log(&format!("the folder of a kept chat could not be changed: {e}"));
+        }
+        Ok(read.is_ok())
+    }
+
+    /// How much of the start of `text` is in the present text or in a parked
+    /// one: the memory has learned those.
+    fn learned(&self, text: &[u32]) -> usize {
+        let same = |known: &[u32]| known.iter().zip(text).take_while(|(a, b)| a == b).count();
+        self.model.parked().iter().map(|p| same(p.0)).fold(same(self.model.text()), usize::max)
+    }
+
+    /// Where the prompt goes on differently from texts that are there or on the
+    /// disk, if they share enough with it.
+    fn partings(&self, prompt: Known) -> Vec<usize> {
+        let (seen, parked) = (pictures_in(&*self.model), self.model.parked());
+        let parked = parked.iter().map(|p| (p.0, &p.1[..]));
+        // no kept text has pictures
+        let kept = self.shelf.iter().flat_map(|s| s.kept.texts()).map(|t| (t, &[][..]));
+        let texts = [(self.model.text(), &seen[..])].into_iter().chain(parked).chain(kept);
+        texts.map(|t| (shared(t.0, t.1, prompt.0, prompt.1), t.0.len())).filter(|&(n, len)| (WORTH..len).contains(&n)).map(|p| p.0).collect()
+    }
+
+    /// Brings the model to the end of the prompt.  Returns how many tokens it
+    /// knew already, and what it says after the last one, or with `all` after
+    /// each of the others.  When `go_on` ended it early, the text of the model
+    /// ends before the prompt does, and nothing is said about the rest.  `go_on` hears how many tokens of the
+    /// prompt are known by then, or None while that is not settled.
+    pub fn read(&mut self, prompt: &Prompt, sm: Sampling, all: bool, go_on: &dyn Fn(Option<usize>) -> bool) -> io::Result<(usize, Vec<u32>)> {
+        let wanted: Vec<_> = prompt.pictures.iter().map(|(at, p)| (*at, p.key)).collect();
+        let to = (&prompt.tokens[..], &wanted[..]);
+        let partings = self.partings(to);
+        // another text may be kept for this one, and this one aside for later
+        let (park, mut from) = ask(&*self.model, self.shelf.as_ref(), to);
+        // either takes a while
+        if (park || matches!(from, Some(Stored::Disk(..)))) && !go_on(None) {
+            return Ok((0, Vec::new()));
+        }
+        if park {
+            // without a copy the text is read again later, the answer is the
+            // same, so a failure is not told
+            let _ = self.model.park(if let Some(Stored::Copy(i)) = from { Some(i) } else { None });
+            // the copies have moved
+            from = ask(&*self.model, self.shelf.as_ref(), to).1;
+        }
+        if let Some(Stored::Disk(i, n)) = from {
+            // a broken one is not a reason to try the next: that would delete
+            // them all if it was not their fault
+            from = if self.recall(i, n)? { None } else { ask(&*self.model, None, to).1 };
+        }
+        if let Some(Stored::Copy(i)) = from {
+            self.model.resume(i)?;
+        }
+        // keep whatever is already in the cache
+        let seen = pictures_in(&*self.model);
+        let same = shared(self.model.text(), &seen, &prompt.tokens, &wanted).min(prompt.tokens.len() - 1);
+        self.model.truncate(same)?;
+        // a model may have to go back further than asked
+        let same = self.model.text().len();
+        for (at, p) in prompt.pictures.iter().filter(|p| p.0 >= same) {
+            // a picture can take seconds
+            if !go_on(Some(same)) {
+                return Ok((same, Vec::new()));
+            }
+            let eyes = self.eyes.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "this model cannot see pictures"))?;
+            let view = eyes.see(self.model.gpu(), p)?;
+            self.model.see(*at, Arc::new(view))?;
+        }
+        // where one chat left the others the next one will too: end a pass
+        // there, so that a model which cannot go back anywhere can go back to it
+        let last = partings.iter().copied().max().filter(|&n| n >= same + WORTH && n < prompt.tokens.len());
+        self.model.hold(partings);
+        let mut next = Vec::new();
+        for (from, to) in last.map(|n| (same, n)).into_iter().chain([(last.unwrap_or(same), prompt.tokens.len())]) {
+            let says = self.model.feed_while(&prompt.tokens[from..to], sm, all, &|known| go_on(Some(known)))?;
+            if !all {
+                next.clear();
+            }
+            next.extend(says);
+            if self.model.text().len() < to {
+                break; // nobody waits any more
+            }
+        }
+        Ok((same, next))
+    }
+
+    /// Generate up to `max_new` tokens.  `emit` sees every token except the
+    /// stop token, with the numbers so far, and returns false to end early.
+    /// `go_on` is asked while the prompt is read, which can take long; see `read`.
+    pub fn generate(&mut self, prompt: &Prompt, max_new: usize, sm: Sampling, go_on: &dyn Fn(Option<usize>) -> bool, mut emit: impl FnMut(u32, &Stats) -> bool) -> io::Result<Stats> {
+        let Facts { ctx, fetches, .. } = self.model.facts();
+        let bad = |m: String| Err(io::Error::new(io::ErrorKind::InvalidInput, m));
+        let mut text = prompt.tokens.clone();
+        if text.is_empty() {
+            return bad("the prompt is empty".into());
+        }
+        if text.len() >= ctx {
+            return bad(format!("the prompt has {} tokens, the context holds {ctx}", text.len()));
+        }
+        let mut st = Stats { prompt: text.len(), answers: 1, ..Default::default() };
+        if max_new == 0 {
+            st.cut = true;
+            return Ok(st);
+        }
+        let t0 = Instant::now();
+        // the model may have to read some of that again
+        let learned = self.learned(&text);
+        let (same, next) = self.read(prompt, sm, false, go_on)?;
+        st.reused = same;
+        // given up before anything was cut, another text may still be there
+        let read = if next.is_empty() { self.learned(&text) } else { text.len() };
+        self.mem.learn(&text[..read], learned.min(read));
+        // even then another text may hold the whole prompt
+        let Some(&first) = next.last() else {
+            return Ok(st); // nobody waits for the answer any more
+        };
+        let mut fresh = vec![first];
+        st.prompt_s = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        // the rows of the last pass that came true; each but the first holds
+        // one of `fresh`
+        let mut came: (Vec<u32>, Vec<usize>) = Default::default();
+        loop {
+            let (mut told, mut over) = (0, false);
+            for &t in &fresh {
+                st.new += 1;
+                text.push(t);
+                self.mem.learn(&text, text.len() - 1);
+                over = self.stop.contains(&t);
+                if over {
+                    break;
+                }
+                told += 1;
+                let more = emit(t, &st);
+                st.cut = st.new >= max_new || text.len() >= ctx;
+                over = st.cut || !more;
+                if over {
+                    break;
+                }
+            }
+            // what came true after the end is not part of the chat, which may
+            // go on differently: a model that cannot go back a few tokens would
+            // then read the whole answer again
+            let (toks, mut keep) = std::mem::take(&mut came);
+            keep.truncate(1 + told);
+            if !keep.is_empty() {
+                self.model.commit(&toks, &keep);
+            }
+            if over {
+                break;
+            }
+            let room = (ctx - text.len()).min(max_new - st.new);
+            let tree = self.guess(&text, self.guesses.min(room), sm)?;
+            // row 0 is the token the model has not seen yet, the guesses follow
+            let row = |guess: usize| if guess == ROOT { 0 } else { guess + 1 };
+            let (mut toks, mut parents) = (vec![text[text.len() - 1]], vec![ROOT]);
+            toks.extend(tree.nodes.iter().map(|g| g.1));
+            parents.extend(tree.nodes.iter().map(|g| row(g.0)));
+            let t = Instant::now();
+            let next = self.model.forward(&toks, &parents, sm)?;
+            if fetches {
+                self.price.seen(toks.len(), t.elapsed().as_secs_f64() * 1e3);
+            }
+            st.passes += 1;
+            st.decode_s = t1.elapsed().as_secs_f64();
+            let right = tree.follow(|g| Some(next[row(g)]));
+            let keep: Vec<usize> = [0].into_iter().chain(right.iter().map(|&g| row(g))).collect();
+            // what the model said after each row that came true
+            fresh = keep.iter().map(|&r| next[r]).collect();
+            came = (toks, keep);
+        }
+        st.decode_s = t1.elapsed().as_secs_f64();
+        Ok(st)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::gpu::{Cmd, Gpu};
+
+    use crate::vision::{Album, View};
+
+    #[test]
+    fn a_text_is_known_up_to_the_first_other_word_or_picture() {
+        // 9 holds the place of pictures
+        let text = [1, 2, 9, 9, 9, 3, 9, 9, 4];
+        let pics = [(2, 70), (6, 80)];
+        let known = |b: &[u32], wanted: &[(usize, u128)]| shared(&text, &pics, b, wanted);
+        assert_eq!(known(&text, &pics), 9);
+        assert_eq!(known(&[&text[..], &[5, 5]].concat(), &pics), 9);
+        assert_eq!(known(&[1, 2, 9, 9, 9, 3, 5], &pics[..1]), 6);
+        // the same tokens, but other pictures
+        assert_eq!(known(&text, &[(2, 70), (6, 81)]), 6);
+        assert_eq!(known(&text, &[(2, 71), (6, 80)]), 2);
+        assert_eq!(known(&text, &[(6, 80)]), 2);
+        assert_eq!(known(&text, &[]), 2);
+        assert_eq!(shared(&text, &[], &text, &pics), 2);
+        // one that comes later does not matter
+        assert_eq!(known(&[1, 7], &[]), 1);
+        // a picture cut in the middle goes on where it was cut
+        assert_eq!(shared(&text[..4], &pics[..1], &text, &pics), 4);
+    }
+
+    /// `choose` with nothing on the disk.
+    fn choose(present: Known, parked: &[Known], prompt: Known, left: &dyn Fn(Option<usize>, usize) -> usize) -> (bool, Option<usize>) {
+        let (park, from) = super::choose(present, parked, None, prompt, left);
+        (park, from.map(|f| if let Stored::Copy(i) = f { i } else { panic!("nothing is on the disk") }))
+    }
+
+    /// A kept chat has to save a good deal more reading than any text in memory.
+    #[test]
+    fn a_kept_chat_is_taken_if_it_saves_enough() {
+        let (long, other) = (vec![1; 9000], vec![2; 9000]);
+        let on = |present: &[u32], parked: &[&[u32]], disk: usize| {
+            let parked: Vec<Known> = parked.iter().map(|p| (*p, &[][..])).collect();
+            super::choose((present, &[]), &parked, Some((4, disk)), (&long, &[]), &|_, n| n)
+        };
+        let disk = |n| Some(Stored::Disk(4, n));
+        assert_eq!(on(&[], &[], 1024), (false, disk(1024)));
+        assert_eq!(on(&[], &[], 1023), (false, None));
+        // 5000 tokens are in the present text, which is a start of the kept one
+        assert_eq!(on(&long[..5000], &[], 6023), (false, None));
+        assert_eq!(on(&long[..5000], &[], 6024), (true, disk(6024)));
+        // the same with a parked copy
+        assert_eq!(on(&other, &[&long[..5000]], 6023), (true, Some(Stored::Copy(0))));
+        assert_eq!(on(&other, &[&long[..5000]], 6024), (true, disk(6024)));
+        assert_eq!(on(&other[..100], &[&long[..5000]], 6024), (false, disk(6024)));
+    }
+
+    #[test]
+    fn a_long_text_is_parked_before_it_is_lost_and_found_again() {
+        // `n` tokens of chat `id` after a start that all of them have
+        let text = |start: usize, id: u32, n: usize| [vec![7; start], vec![id; n]].concat();
+        let on = |present: &[u32], parked: &[&[u32]], prompt: &[u32]| {
+            let parked: Vec<Known> = parked.iter().map(|p| (*p, &[][..])).collect();
+            choose((present, &[]), &parked, (prompt, &[]), &|_, n| n)
+        };
+        let (long, longer, other) = (text(2000, 1, 50_000), text(2000, 1, 51_500), text(0, 2, 300));
+        // the chat goes on, or starts for the first time
+        assert_eq!(on(&long, &[], &longer), (false, None));
+        assert_eq!(on(&[], &[], &long), (false, None));
+        // a question in between, and back
+        assert_eq!(on(&long, &[], &other), (true, None));
+        assert_eq!(on(&other, &[&long], &longer), (false, Some(0)));
+        // a sub-agent with the same start goes on from there
+        let agent = text(2000, 3, 5000);
+        assert_eq!(on(&long, &[], &agent), (true, None));
+        assert_eq!(on(&agent, &[&long], &longer), (true, Some(0)));
+        // one that starts from a parked text it shares only the start with
+        assert_eq!(on(&other, &[&long], &agent), (false, Some(0)));
+        // the present text is a little longer than its copy: not again
+        assert_eq!(on(&text(2000, 1, 51_023), &[&long], &other), (false, None));
+        assert_eq!(on(&text(2000, 1, 51_024), &[&long], &other), (true, None));
+        // going back a little or a lot in the same chat
+        // (the last token of a prompt is always read again)
+        assert_eq!(on(&long, &[], &long[..50_978]), (false, None));
+        assert_eq!(on(&long, &[], &long[..50_977]), (true, None));
+        // the present one is nearly as good, the longest parked one wins, and
+        // the newest of equals
+        assert_eq!(on(&longer[..52_477], &[&longer], &longer), (false, None));
+        // the copy gives all but the last token of the prompt
+        assert_eq!(on(&longer[..52_475], &[&longer], &longer), (false, Some(0)));
+        assert_eq!(on(&longer[..52_476], &[&longer], &longer), (false, None));
+        assert_eq!(on(&other, &[&long, &longer, &agent], &longer), (false, Some(1)));
+        assert_eq!(on(&other, &[&long, &long], &longer), (false, Some(1)));
+        // short texts are never worth it
+        assert_eq!(on(&text(0, 1, 1023), &[], &other), (false, None));
+        assert_eq!(on(&text(0, 1, 1024), &[], &other), (true, None));
+        // the same tokens with another picture are another text
+        let (seen, new) = ([(10, 70u128)], [(10, 71u128)]);
+        let any = |_: Option<usize>, n: usize| n;
+        assert_eq!(choose((&other, &[]), &[(&long, &seen)], (&longer, &new), &any), (false, None));
+        assert_eq!(choose((&other, &[]), &[(&long, &seen)], (&longer, &seen), &any), (false, Some(0)));
+        assert_eq!(choose((&long, &seen), &[(&long, &new)], (&other, &[]), &any), (true, None));
+    }
+
+    /// A sub-agent took 5,190 tokens of a long chat and went on by itself.
+    #[test]
+    fn a_copy_holds_only_what_the_model_can_cut_it_back_to() {
+        let long = [vec![7; 2000], vec![1; 21_000]].concat();
+        let agent = [&long[..5190], &[9; 1010]].concat();
+        let longer = [&long[..], &[1; 100]].concat();
+        let on = |left: &dyn Fn(Option<usize>, usize) -> usize| choose((&agent, &[]), &[(&long, &[])], (&longer, &[]), left);
+        assert_eq!(on(&|_, n| n), (false, Some(0)), "cut anywhere");
+        assert_eq!(on(&|_, n| n / 8192 * 8192), (true, Some(0)), "cut to snapshots");
+        // one shares more and gives nothing back, the other what it shares
+        let prompt = vec![1; 12_000];
+        let a = [&prompt[..9000], &[2; 500]].concat();
+        let b = [&prompt[..3000], &[3; 500]].concat();
+        let got = choose((&[5; 100], &[]), &[(&a, &[]), (&b, &[])], (&prompt, &[]), &|copy, n| if copy == Some(0) { 0 } else { n });
+        assert_eq!(got, (false, Some(1)));
+    }
+
+    #[derive(Debug, PartialEq, Clone)]
+    enum Call {
+        Park(Option<usize>),
+        Truncate(usize),
+        Resume(usize),
+        Recall(usize),
+        Feed(usize),
+    }
+
+    /// What the trait says about texts and their copies, with nothing behind it.
+    struct Fake {
+        /// a text is cut below its end at multiples of this only
+        step: usize,
+        text: Vec<u32>,
+        album: Album,
+        copies: Vec<(Vec<u32>, Album)>,
+        /// every call, and every text a copy was made of
+        calls: Arc<Mutex<Vec<Call>>>,
+        made: Arc<Mutex<HashSet<Vec<u32>>>>,
+        full: bool,
+        ctx: usize,
+        /// drafts trees of right and wrong guesses, drawn from this
+        dice: Option<u64>,
+        /// the rows of the last pass
+        rows: Vec<(u32, usize)>,
+        /// for the disk only
+        gpu: Option<Gpu>,
+        /// taking up a kept chat fails
+        broken: bool,
+        held: Arc<Mutex<Vec<usize>>>,
+    }
+
+    /// What the fake model says after a text: it often repeats itself.
+    fn says(text: impl DoubleEndedIterator<Item = u32>) -> u32 {
+        let h = text.rev().take(2).fold(7u32, |h, t| (h ^ t).wrapping_mul(0x9E37_79B1).rotate_left(9));
+        (h >> 7) % 23
+    }
+
+    fn roll(state: &mut u64, n: usize) -> usize {
+        *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (*state >> 33) as usize % n
+    }
+
+    impl Default for Fake {
+        fn default() -> Fake {
+            Fake { step: 64, text: Vec::new(), album: Album::default(), copies: Vec::new(), calls: Default::default(), made: Default::default(), full: false, ctx: 100_000, dice: None, rows: Vec::new(), gpu: None, broken: false, held: Default::default() }
+        }
+    }
+
+    /// What a cut to `n` leaves of `len` tokens: further back than asked, as a
+    /// model with a state goes, unless the cut is at the end.
+    fn cut(step: usize, len: usize, n: usize) -> usize {
+        if n >= len { len } else { n / step * step }
+    }
+
+    fn album(keys: &[(usize, u128)]) -> Album {
+        let mut a = Album::default();
+        for &(at, key) in keys {
+            a.put(at, Arc::new(View { key, rows: 1, cols: 1, vectors: Vec::new() }));
+        }
+        a
+    }
+
+    impl Fake {
+        fn note(&self, c: Call) {
+            self.calls.lock().expect("calls").push(c);
+        }
+    }
+
+    impl Model for Fake {
+        fn facts(&self) -> Facts {
+            Facts { ctx: self.ctx, weight_bytes: 0, batch: 1, drafts: self.dice.is_some(), rewinds: false, fetches: true }
+        }
+        fn gpu(&self) -> &Gpu {
+            self.gpu.as_ref().expect("a GPU")
+        }
+        fn text(&self) -> &[u32] {
+            &self.text
+        }
+        fn forward(&mut self, tokens: &[u32], parents: &[usize], _: Sampling) -> io::Result<Vec<u32>> {
+            assert!((1..=MAX_ROWS).contains(&tokens.len()) && self.text.len() + tokens.len() <= self.ctx, "a pass that does not fit");
+            self.rows = tokens.iter().copied().zip(parents.iter().copied()).collect();
+            let next = |i: usize| {
+                let mut path = vec![i];
+                while self.rows[path[path.len() - 1]].1 != ROOT {
+                    path.push(self.rows[path[path.len() - 1]].1);
+                }
+                let last = self.text[self.text.len().saturating_sub(2)..].iter().copied();
+                says(last.chain(path.into_iter().rev().map(|i| self.rows[i].0)).collect::<Vec<_>>().into_iter())
+            };
+            Ok((0..tokens.len()).map(next).collect())
+        }
+        fn commit(&mut self, tokens: &[u32], rows: &[usize]) {
+            for (i, &r) in rows.iter().enumerate() {
+                assert_eq!(self.rows[r], (tokens[r], if i == 0 { ROOT } else { rows[i - 1] }), "a chain of the last pass");
+                self.text.push(tokens[r]);
+            }
+        }
+        fn draft(&mut self, pending: u32, _: Sampling) -> io::Result<Option<Draft>> {
+            let Some(dice) = &mut self.dice else { return Ok(None) };
+            let mut text = [&self.text[self.text.len().saturating_sub(2)..], &[pending]].concat();
+            let (mut tree, mut at) = (Tree::default(), ROOT);
+            for i in 0..roll(dice, 12) {
+                let right = says(text.iter().copied());
+                tree.nodes.push((at, right + 1));
+                tree.nodes.push((at, right));
+                at = tree.nodes.len() - 1;
+                tree.p.extend([0.9f32.powi(i as i32 + 1); 2]);
+                text.push(right);
+            }
+            Ok(Some(Draft::Tree(tree)))
+        }
+        fn stamped(&self, _: usize, _: &mut Vec<&'static str>) -> io::Result<Cmd> {
+            unimplemented!()
+        }
+        fn album(&self) -> Option<&Album> {
+            Some(&self.album)
+        }
+        fn truncate(&mut self, n: usize) -> io::Result<()> {
+            self.note(Call::Truncate(n));
+            self.text.truncate(cut(self.step, self.text.len(), n));
+            self.album.truncate(self.text.len());
+            Ok(())
+        }
+        fn feed_while(&mut self, tokens: &[u32], _: Sampling, all: bool, go_on: &dyn Fn(usize) -> bool) -> io::Result<Vec<u32>> {
+            // all pieces before one that is asked about are full
+            let fed = tokens.chunks(MAX_ROWS).enumerate().take_while(|(i, _)| go_on(self.text.len() + i * MAX_ROWS)).map(|c| c.1.len()).sum();
+            self.note(Call::Feed(fed));
+            let from = self.text.len();
+            self.text.extend(&tokens[..fed]);
+            let first = if all { from } else if fed == tokens.len() { self.text.len() - 1 } else { self.text.len() };
+            Ok((first..self.text.len()).map(|i| says(self.text[i.saturating_sub(1)..=i].iter().copied())).collect())
+        }
+        fn hold(&mut self, places: Vec<usize>) {
+            *self.held.lock().expect("held") = places;
+        }
+        fn park(&mut self, keep: Option<usize>) -> io::Result<()> {
+            self.note(Call::Park(keep));
+            if self.full {
+                return Err(io::Error::other("no memory"));
+            }
+            if let Some(i) = keep {
+                let c = self.copies.remove(i);
+                self.copies.push(c);
+            }
+            // the wanted one, now the newest, is neither replaced nor dropped
+            let mut old = self.copies.len() - keep.map_or(0, |_| 1);
+            for i in (0..old).rev() {
+                if self.text.starts_with(&self.copies[i].0) && self.album.keys().take_while(|k| k.0 < self.copies[i].0.len()).eq(self.copies[i].1.keys()) {
+                    self.copies.remove(i);
+                    old -= 1;
+                }
+            }
+            while self.copies.len() >= 3 && old > 0 {
+                self.copies.remove(0);
+                old -= 1;
+            }
+            if self.copies.len() < 3 {
+                self.made.lock().expect("made").insert(self.text.clone());
+                self.copies.push((self.text.clone(), album(&self.album.keys().collect::<Vec<_>>())));
+            }
+            Ok(())
+        }
+        fn parked(&self) -> Vec<(&[u32], Vec<(usize, u128)>)> {
+            self.copies.iter().map(|c| (&c.0[..], c.1.keys().collect())).collect()
+        }
+        fn left(&self, copy: Option<usize>, n: usize) -> usize {
+            cut(self.step, copy.map_or(self.text.len(), |i| self.copies[i].0.len()), n)
+        }
+        fn resume(&mut self, i: usize) -> io::Result<()> {
+            self.note(Call::Resume(i));
+            let c = self.copies.remove(i);
+            self.text = c.0.clone();
+            self.album = album(&c.1.keys().collect::<Vec<_>>());
+            self.copies.push(c);
+            Ok(())
+        }
+        fn keep(&mut self, shelf: &mut Shelf, stop: &mut dyn FnMut() -> bool) -> io::Result<Saved> {
+            shelf.save(self.gpu(), &self.text, &[], &[], stop)
+        }
+        fn recall(&mut self, shelf: &Shelf, i: usize, n: usize) -> io::Result<()> {
+            self.note(Call::Recall(n));
+            // half a text, as after a pass that failed
+            self.text = shelf.kept.chats[i].head.text[..if self.broken { n / 2 } else { n }].to_vec();
+            self.album = Album::default();
+            if self.broken { Err(io::Error::other("broken")) } else { Ok(()) }
+        }
+    }
+
+    fn decoder(fake: Fake) -> Decoder {
+        Decoder { model: Box::new(fake), eyes: None, mem: Memory::default(), price: Price::new(vec![(1, 1.0)], 0.0, 1), guesses: 0, stop: Vec::new(), shelf: None }
+    }
+
+    /// The text is read as far as somebody waits, and answered as without
+    /// guesses, whatever was asked, given up or cut off before.
+    #[test]
+    fn answers_are_the_same_whatever_came_before() {
+        use std::cell::Cell;
+        for (step, dice) in [(1, None), (64, Some(5)), (2048, Some(6)), (700, None)] {
+            let fake = Fake { step, ctx: 4000, dice, ..Default::default() };
+            let mut d = Decoder { model: Box::new(fake), eyes: None, mem: Memory::default(), price: Price::new(vec![(1, 1.0), (64, 2.0)], 0.0, 1), guesses: MAX_ROWS - 1, stop: vec![22], shelf: None };
+            let mut state = 77u64;
+            let mut draw = |n: usize| roll(&mut state, n);
+            let mut chats: Vec<Vec<u32>> = (0..4).map(|c| (0..1500 + c).map(|i| if i < 1200 { i % 19 } else { (i * c + 1) % 21 }).collect()).collect();
+            let (mut given_up, mut full, mut limited, mut stopped, mut fewer) = (0, 0, 0, 0, 0);
+            for turn in 0..1500 {
+                let c = draw(4);
+                match draw(6) {
+                    0 => {
+                        let cut = chats[c].len() - draw(chats[c].len());
+                        chats[c].truncate(cut);
+                    }
+                    1 => chats[c] = chats[(c + 1) % 4].clone(),
+                    2 => {
+                        let n = draw(900);
+                        chats[c].extend((0..n as u32).map(|i| (i * 7 + turn) % 21));
+                    }
+                    _ => {}
+                }
+                if chats[c].len() > 3500 {
+                    chats[c].truncate(1000 + draw(2999));
+                }
+                if draw(20) == 0 {
+                    let n = 3990 + draw(10);
+                    chats[c].resize(n, 3);
+                }
+                let prompt = chats[c].clone();
+                let max = if draw(3) == 0 { usize::MAX } else { 1 + draw(150) };
+                // asked before every piece of the prompt, and by `emit`
+                let patience = Cell::new(if draw(4) == 0 { draw(30) } else { usize::MAX });
+                let go_on = || patience.replace(patience.get().saturating_sub(1)) > 0;
+                let mut got = Vec::new();
+                let st = d.generate(&prompt.clone().into(), max, Sampling::default(), &|_| go_on(), |t, st| {
+                    got.push(t);
+                    assert_eq!(st.new, got.len());
+                    go_on()
+                }).expect("an answer");
+                if patience.get() == 0 {
+                    given_up += 1;
+                }
+                let (mut want, mut ends) = (prompt.clone(), false);
+                while want.len() < prompt.len() + got.len() {
+                    want.push(says(want.iter().copied()));
+                }
+                assert!(want[prompt.len()..] == got, "step {step}, turn {turn}: another answer");
+                if st.new > got.len() {
+                    ends = says(want.iter().copied()) == 22;
+                    assert!(ends && st.new == got.len() + 1 && !st.cut, "step {step}, turn {turn}: no stop token");
+                    stopped += 1;
+                } else if patience.get() > 0 {
+                    assert!(st.cut && (got.len() == max || want.len() == 4000), "step {step}, turn {turn}: ended early");
+                    if want.len() == 4000 { full += 1 } else { limited += 1 }
+                }
+                let there = d.model.text();
+                // guesses that came true after the end are not part of the chat:
+                // it may go on differently, and a model that cannot cut them off
+                // would read the whole answer again
+                if st.new > 0 {
+                    assert!(there.len() <= want.len(), "step {step}, turn {turn}: {} tokens after the end", there.len() - want.len());
+                }
+                let n = there.len().min(want.len() + ends as usize);
+                // given up before the first piece, the text is still another one
+                let begun = st.new > 0 || st.reused > 0;
+                assert!(there.len() <= 4000 && (!begun || there[..n] == [&want[..], &[22]].concat()[..n]), "step {step}, turn {turn}: another text");
+                fewer += usize::from(st.passes > 0 && st.passes + 1 < st.new);
+                chats[c] = want;
+            }
+            println!("step {step}: {given_up} given up, {full} full, {limited} at the limit, {stopped} stopped, {fewer} with guesses that came true");
+            assert!(given_up > 100 && full > 10 && limited > 100 && stopped > 10 && fewer > 100);
+        }
+    }
+
+    /// The model goes on after its stop token as it likes, the chat does not.
+    #[test]
+    fn an_answer_is_not_read_again_for_guesses_after_its_end() {
+        let (mut again, mut ends) = (Vec::new(), 0);
+        for seed in 0..60 {
+            let fake = Fake { step: 64, dice: Some(seed), ..Default::default() };
+            let mut d = Decoder { price: Price::new(vec![(1, 1.0), (64, 2.0)], 0.0, 1), guesses: MAX_ROWS - 1, stop: vec![22], ..decoder(fake) };
+            let mut text: Vec<u32> = (0..300 + seed as u32).map(|i| (i * 7 + seed as u32) % 21).collect();
+            let st = d.generate(&text.clone().into(), 500, Sampling::default(), &|_| true, |t, _| {
+                text.push(t);
+                true
+            }).expect("an answer");
+            if st.cut {
+                continue; // no stop token
+            }
+            ends += 1;
+            // the answer comes back with its stop token, then something new
+            let end = text.len();
+            text.extend([22, 100, 101, 102]);
+            let (known, _) = d.read(&text.into(), Sampling::default(), false, &|_| true).expect("read");
+            if known != end {
+                again.push((seed, end, known));
+            }
+        }
+        println!("{ends} answers with a stop token");
+        assert!(ends > 20, "only {ends} answers ended by themselves");
+        assert!(again.is_empty(), "seed, end of the answer, known of it: {again:?}");
+    }
+
+    /// How sure the memory is of what follows the first `n` tokens.
+    fn sure(d: &Decoder, text: &[u32], n: usize) -> f32 {
+        d.mem.after(None, 1.0, &text[n - 6..n]).iter().find(|g| g.1 == text[n]).map_or(0.0, |g| g.2)
+    }
+
+    /// A model that has to go further back than asked reads a part again.
+    #[test]
+    fn what_is_read_again_is_not_learned_again() {
+        let mut d = decoder(Fake { step: 2048, ..Default::default() });
+        let text = chat(0, 1, 3000);
+        let answer = |d: &mut Decoder, text: &[u32]| d.generate(&text.to_vec().into(), 1, Sampling::default(), &|_| true, |_, _| true).expect("an answer");
+        answer(&mut d, &text);
+        let once = sure(&d, &text, 2500);
+        let other = [&text[..2900], &chat(0, 2, 50)].concat();
+        assert_eq!(answer(&mut d, &other).reused, 2048);
+        assert_eq!(sure(&d, &text, 2500), once, "learned twice");
+        // a copy that is taken up again is known too
+        answer(&mut d, &chat(0, 3, 300));
+        assert_eq!(answer(&mut d, &other).reused, 2048);
+        assert_eq!(sure(&d, &text, 2500), once, "learned twice after a park");
+        assert_eq!(sure(&d, &other, 2920), once, "what is new is learned");
+    }
+
+    #[test]
+    fn a_prompt_that_was_given_up_is_learned_as_far_as_it_was_read() {
+        use std::cell::Cell;
+        let mut d = decoder(Fake::default());
+        let text = chat(0, 1, 900);
+        let left = Cell::new(5);
+        d.generate(&text.clone().into(), 1, Sampling::default(), &|_| left.replace(left.get() - 1) > 0, |_, _| true).expect("given up");
+        assert_eq!(d.model.text().len(), 5 * MAX_ROWS);
+        d.generate(&text.clone().into(), 1, Sampling::default(), &|_| true, |_, _| true).expect("an answer");
+        let all = [10, 200, 319, 320, 321, 800].map(|n| sure(&d, &text, n));
+        assert!(all[0] > 0.0 && all.iter().all(|&p| p == all[0]), "{all:?}");
+    }
+
+    /// `n` tokens of chat `id`, after `start` tokens that all chats have.
+    fn chat(start: usize, id: u32, n: usize) -> Vec<u32> {
+        (0..start + n).map(|i| if i < start { 7 } else { id * 100_000 + i as u32 }).collect()
+    }
+
+    /// Reads and returns the calls it took.
+    fn calls_of(d: &mut Decoder, log: &Mutex<Vec<Call>>, prompt: &Prompt) -> Vec<Call> {
+        let (_, next) = d.read(prompt, Sampling::default(), false, &|_| true).expect("read");
+        assert_eq!(next.len(), 1);
+        assert!(d.model.text() == prompt.tokens, "another text than the prompt");
+        std::mem::take(&mut *log.lock().expect("calls"))
+    }
+
+    #[test]
+    fn a_chat_comes_back_after_a_question_in_between() {
+        use Call::*;
+        let fake = Fake::default();
+        let log = fake.calls.clone();
+        let mut d = decoder(fake);
+        let (long, question) = (chat(0, 1, 5000), chat(0, 2, 300));
+        assert_eq!(calls_of(&mut d, &log, &long.clone().into()), [Truncate(0), Feed(5000)]);
+        assert_eq!(calls_of(&mut d, &log, &question.into()), [Park(None), Truncate(0), Feed(300)]);
+        let longer = [long, chat(0, 3, 200)].concat();
+        assert_eq!(calls_of(&mut d, &log, &longer.into()), [Resume(0), Truncate(5000), Feed(200)]);
+    }
+
+    /// Parking moves the wanted copy and drops another, so its place changes.
+    #[test]
+    fn the_wanted_copy_is_found_again_after_a_park() {
+        use Call::*;
+        let [a, b, c] = [1, 2, 3].map(|id| chat(0, id, 5000));
+        let fake = Fake { text: chat(0, 4, 3000), copies: [&a, &b, &c].map(|t| (t.clone(), Album::default())).into(), ..Default::default() };
+        let log = fake.calls.clone();
+        let mut d = decoder(fake);
+        let prompt = [a, chat(0, 5, 100)].concat();
+        assert_eq!(calls_of(&mut d, &log, &prompt.into()), [Park(Some(0)), Resume(1), Truncate(5000), Feed(100)]);
+    }
+
+    /// A new process: nothing is in memory but `text`, and the disk is as the
+    /// last one left it.
+    fn anew(root: &Path, text: &[u32], broken: bool) -> (Decoder, Arc<Mutex<Vec<Call>>>, usize) {
+        let fake = Fake { text: text.to_vec(), gpu: Some(Gpu::open().expect("a GPU")), broken, ..Default::default() };
+        let log = fake.calls.clone();
+        let mut d = decoder(fake);
+        let (chats, _) = d.keep_in(root, &[], 1 << 30).expect("a folder");
+        (d, log, chats)
+    }
+
+    #[test]
+    fn a_chat_comes_back_after_a_new_start() {
+        use Call::*;
+        let root = std::env::temp_dir().join(format!("magic-decode-{}", std::process::id()));
+        let (long, short, question) = (chat(0, 1, 5000), chat(0, 2, LONG - 1), chat(0, 3, 300));
+        let (mut d, log, chats) = anew(&root, &[], false);
+        assert_eq!(chats, 0);
+        calls_of(&mut d, &log, &short.into());
+        assert_eq!(d.keep(&mut || false).expect("keep"), Saved::Unfit, "too short");
+        calls_of(&mut d, &log, &long.clone().into());
+        assert!(matches!(d.keep(&mut || false).expect("keep"), Saved::Whole { .. }));
+        assert_eq!(d.model.text(), long, "the text stays");
+        drop(d);
+
+        let longer = [&long[..], &question].concat();
+        let (mut d, log, chats) = anew(&root, &[], false);
+        assert_eq!(chats, 1);
+        assert_eq!(calls_of(&mut d, &log, &longer.clone().into()), [Recall(5000), Truncate(5000), Feed(300)]);
+        // now it is in memory
+        assert_eq!(calls_of(&mut d, &log, &[&longer[..], &question].concat().into()), [Truncate(5300), Feed(300)]);
+        drop(d);
+
+        // the same prompt again: its last token is always read; and the text
+        // that was there is set aside first
+        let (mut d, log, _) = anew(&root, &chat(0, 4, 3000), false);
+        assert_eq!(calls_of(&mut d, &log, &long.clone().into()), [Park(None), Recall(4999), Truncate(4999), Feed(5000 - 4999)]);
+        drop(d);
+
+        // nobody waits: nothing is moved
+        let (mut d, log, _) = anew(&root, &[], false);
+        d.read(&longer.clone().into(), Sampling::default(), false, &|_| false).expect("read");
+        assert!(log.lock().expect("calls").is_empty());
+        drop(d);
+
+        // a broken one is read anew, and only once
+        let (mut d, log, _) = anew(&root, &[], true);
+        assert_eq!(calls_of(&mut d, &log, &longer.clone().into()), [Recall(5000), Truncate(0), Truncate(0), Feed(5300)]);
+        drop(d);
+        let (d, _, chats) = anew(&root, &[], false);
+        assert_eq!(chats, 0, "a broken chat stays");
+        drop(d);
+        std::fs::remove_dir_all(&root).expect("the folder");
+    }
+
+    #[test]
+    fn a_park_that_fails_does_not_stop_the_answer() {
+        use Call::*;
+        let fake = Fake { text: chat(0, 1, 3000), full: true, ..Default::default() };
+        let log = fake.calls.clone();
+        let mut d = decoder(fake);
+        assert_eq!(calls_of(&mut d, &log, &chat(0, 2, 300).into()), [Park(None), Truncate(0), Feed(300)]);
+    }
+
+    #[test]
+    fn nothing_happens_when_nobody_waits_before_a_park() {
+        let fake = Fake { text: chat(0, 1, 3000), ..Default::default() };
+        let log = fake.calls.clone();
+        let mut d = decoder(fake);
+        let (_, next) = d.read(&chat(0, 2, 300).into(), Sampling::default(), false, &|_| false).expect("read");
+        assert!(next.is_empty() && log.lock().expect("calls").is_empty() && d.model.text() == chat(0, 1, 3000));
+    }
+
+    #[test]
+    fn a_copy_with_a_picture_is_found_by_its_key() {
+        use Call::*;
+        let text = chat(0, 1, 3000);
+        let fake = Fake { copies: vec![(text.clone(), album(&[(10, 70)]))], ..Default::default() };
+        let log = fake.calls.clone();
+        let mut d = decoder(fake);
+        let prompt = Prompt { tokens: text, pictures: vec![(10, Picture::blank(70, 1, 1))] };
+        assert_eq!(calls_of(&mut d, &log, &prompt), [Resume(0), Truncate(2999), Feed(3000 - 2944)]);
+    }
+
+    /// New chats that share 13,200 tokens: the model can go back to multiples of
+    /// `step` only, so a pass has to end where they part.
+    #[test]
+    fn a_new_chat_ends_a_pass_where_it_leaves_the_others() {
+        use Call::*;
+        // 13,200 - 8192 = 5008; 1024 tokens are worth it, 1023 are not
+        for (step, feeds) in [(8192, vec![Feed(5008), Feed(800)]), (12_176, vec![Feed(1024), Feed(800)]), (12_177, vec![Feed(1823)]), (1, vec![Feed(800)])] {
+            let fake = Fake { step, ..Default::default() };
+            let (log, held) = (fake.calls.clone(), fake.held.clone());
+            let mut d = decoder(fake);
+            assert_eq!(calls_of(&mut d, &log, &chat(13_200, 1, 2000).into()), [Truncate(0), Feed(15_200)]);
+            assert!(held.lock().expect("held").is_empty(), "nothing was known");
+            let calls = calls_of(&mut d, &log, &chat(13_200, 2, 800).into());
+            assert_eq!(calls, [vec![Park(None), Truncate(13_200)], feeds].concat(), "step {step}");
+            assert_eq!(*held.lock().expect("held"), [13_200]);
+            // it goes on: its own text is no other chat, the first one still is
+            calls_of(&mut d, &log, &chat(13_200, 2, 900).into());
+            assert_eq!(*held.lock().expect("held"), [13_200]);
+        }
+        // given up before the place: what comes behind it is not read
+        let mut d = decoder(Fake { step: 8192, ..Default::default() });
+        d.read(&chat(13_200, 1, 2000).into(), Sampling::default(), false, &|_| true).expect("read");
+        let (_, next) = d.read(&chat(13_200, 2, 800).into(), Sampling::default(), false, &|known| known.is_none_or(|n| n < 10_000)).expect("read");
+        assert!(next.is_empty());
+        // 8192 + 29 * 64 = 10,048 is the first place past 10,000
+        assert!(d.model.text() == &chat(13_200, 2, 800)[..10_048], "{}", d.model.text().len());
+    }
+
+    /// A sub-agent starts like the long chat, which can give none of that
+    /// start back: both have to be kept.
+    #[test]
+    fn a_sub_agent_with_the_same_start_is_kept_too() {
+        use Call::*;
+        let fake = Fake { step: 2048, ..Default::default() };
+        let log = fake.calls.clone();
+        let mut d = decoder(fake);
+        let (long, agent) = (chat(1500, 1, 6000), chat(1500, 2, 600));
+        assert_eq!(calls_of(&mut d, &log, &long.clone().into()), [Truncate(0), Feed(7500)]);
+        assert_eq!(calls_of(&mut d, &log, &agent.clone().into()), [Park(None), Truncate(1500), Feed(1500), Feed(600)]);
+        let longer = chat(1500, 1, 6100);
+        assert_eq!(calls_of(&mut d, &log, &longer.into()), [Park(Some(0)), Resume(0), Truncate(7500), Feed(100)]);
+        let longer = chat(1500, 2, 700);
+        assert_eq!(calls_of(&mut d, &log, &longer.into()), [Resume(0), Truncate(2100), Feed(100)]);
+    }
+
+    /// Every read takes up nearly the most that any text there could give,
+    /// and loses nothing of the text that was there.
+    #[test]
+    fn many_chats_in_turn_keep_their_texts() {
+        for step in [64, 2048] {
+            let fake = Fake { step, ..Default::default() };
+            let (log, made) = (fake.calls.clone(), fake.made.clone());
+            let mut d = decoder(fake);
+            let mut state = 9u64;
+            let mut draw = move |n: usize| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (state >> 33) as usize % n
+            };
+            let equal = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+            // six chats that start alike
+            let mut lens = [3000usize; 6];
+            let (mut resumed, mut left_behind) = (0, 0);
+            for turn in 0..2000 {
+                let prompt = if draw(4) == 0 {
+                    chat(0, 100 + turn, 100 + draw(300))
+                } else {
+                    let c = draw(6);
+                    lens[c] = match draw(5) {
+                        0 => lens[c].saturating_sub(draw(2000)).max(100),
+                        _ => (lens[c] + draw(800)).min(8000),
+                    };
+                    chat(1500, c as u32 + 1, lens[c])
+                };
+                let old = d.model.text().to_vec();
+                let copies = d.model.parked();
+                let there = copies.iter().map(|p| p.0).chain([&old[..]]);
+                let best = there.map(|t| cut(step, t.len(), equal(t, &prompt).min(prompt.len() - 1))).max().expect("the present one");
+                let calls = calls_of(&mut d, &log, &prompt.clone().into());
+                resumed += calls.iter().filter(|c| matches!(c, Call::Resume(_))).count();
+                let fed: usize = calls.iter().map(|c| if let Call::Feed(n) = c { *n } else { 0 }).sum();
+                assert!(prompt.len() - fed + WORTH > best, "step {step}, turn {turn}: reused {} of {best}", prompt.len() - fed);
+                let copies = d.model.parked();
+                // a present that begins with all of the old text has cut nothing off
+                let whole = d.model.text().starts_with(&old);
+                left_behind += usize::from(!whole);
+                let present = if whole { old.len() } else { cut(step, d.model.text().len(), equal(d.model.text(), &old)) };
+                let kept = copies.iter().map(|p| cut(step, p.0.len(), equal(p.0, &old))).fold(present, usize::max);
+                assert!(kept + WORTH > old.len(), "step {step}, turn {turn}: {kept} left of {}", old.len());
+                let made = made.lock().expect("made");
+                assert!(copies.iter().all(|p| made.contains(p.0)), "turn {turn}: a copy changed");
+            }
+            println!("step {step}: {resumed} times taken up again, {left_behind} times the old text did not go on");
+            assert!(resumed > 100 && (step != 2048 || left_behind > 100));
+        }
+    }
+}
+</file>
+<file path="src/mem.rs">
+//! Keeps room for the rest of the system: the engine asks here before it
+//! takes memory, and refuses instead of pushing the machine into swapping.
+
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use crate::rows::MAX_ROWS;
+
+/// Context if nobody asks for one.
+pub const USUAL: usize = 200_000;
+
+#[repr(C)]
+struct MemStatus {
+    len: u32,
+    load: u32,
+    total: u64,
+    avail: u64,
+    rest: [u64; 5],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+    fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, all_free: *mut u64) -> i32;
+}
+
+/// (free, total) system memory in bytes.
+pub fn ram() -> (u64, u64) {
+    let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    (m.avail, m.total)
+}
+
+/// (free, total) system memory, the free part no more than `driver`, what the
+/// driver still lets the GPU use.
+pub fn system(driver: u64) -> (u64, u64) {
+    let (free, total) = ram();
+    (free.min(driver), total)
+}
+
+/// (free, total) bytes of the disk that holds the folder `path`.
+pub fn disk_free(path: &Path) -> io::Result<(u64, u64)> {
+    let dir: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total, mut all) = (0, 0, 0);
+    if unsafe { GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, &mut total, &mut all) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((free, total))
+}
+
+/// Bytes that kept chats, which take `held` now, may take together on a disk of
+/// (free, total): what was wished for, but a tenth of the disk stays free.
+pub fn disk(memory: (u64, u64), held: u64, wish: u64) -> u64 {
+    wish.min(held.saturating_add(memory.0).saturating_sub(reserve(memory.1)))
+}
+
+/// Memory left alone for the desktop, video and other apps.
+fn reserve(total: u64) -> u64 {
+    (total / 10).max(2 << 30)
+}
+
+/// CPU threads the engine may use: one physical core stays free.
+pub fn threads() -> usize {
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    (logical / 2).saturating_sub(1).max(1)
+}
+
+/// Context that is worth more than experts on the GPU, if nobody asks for one.
+pub const LEAST: usize = 32_768;
+/// Copies a layer needs in system memory, or nothing could change places.
+const COPIES: usize = 16;
+
+/// How many of the `count` experts per layer the GPU holds, and for how many of
+/// these system memory keeps a copy; None: the GPU holds all.  `need` is what
+/// else has to fit on the GPU, and `each` the bytes of one expert in all layers.
+/// `wish`: so many on the GPU, or as many as fit.
+pub fn experts(vram: (u64, u64), ram: (u64, u64), need: u64, each: u64, count: usize, wish: Option<usize>) -> io::Result<Option<(usize, usize)>> {
+    let fit = |memory: (u64, u64), need: u64| (memory.0.saturating_sub(reserve(memory.1)).saturating_sub(need) / each.max(1)).min(2 * count as u64) as usize;
+    let near = wish.unwrap_or_else(|| fit(vram, need)).min(count);
+    if near == count {
+        return Ok(None);
+    }
+    // with few experts away, only few change places: more copies would take
+    // system memory for nothing
+    let useful = (2 * (count - near)).max(COPIES).min(near);
+    let copies = (near + fit(ram, 0)).saturating_sub(count).min(useful);
+    if copies < COPIES.min(near) || near < COPIES / 2 {
+        let gb = |v: u64| v as f64 / 1e9;
+        return Err(io::Error::other(format!("this model does not fit: its experts take {:.1} GB, and there is room for {:.1} on the GPU and {:.1} in system memory", gb(each * count as u64), gb(each * near as u64), gb(each * fit(ram, 0) as u64))));
+    }
+    Ok(Some((near, copies)))
+}
+
+/// Something that may move to system memory when the GPU is too small: `fixed`
+/// bytes and `each` per slot of context.  Every pass reads all of a `slow` one,
+/// so its place decides the speed.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub fixed: u64,
+    pub each: u64,
+    pub slow: bool,
+}
+
+/// The context to make room for, and how many of `parts`, from the first on,
+/// go to system memory for it.  `vram` and `ram` are (free, total).  What
+/// always stays on the GPU takes `need` bytes and `each` per slot of context;
+/// the parts come on top.  `wish` 0 is the usual context, which never moves a
+/// slow part; `usize::MAX` as much as fits; `longest` is what the model knows.
+pub fn context(vram: (u64, u64), ram: (u64, u64), need: u64, each: u64, wish: usize, longest: usize, parts: &[Part]) -> io::Result<(usize, usize)> {
+    let movable = if wish == 0 { parts.iter().take_while(|p| !p.slow).count() } else { parts.len() };
+    let goal = if wish == 0 { USUAL.min(longest) } else { wish.min(longest) };
+    // the longest context with the first `m` parts moved
+    let rooms: Vec<usize> = (0..=movable).map(|m| room(vram, ram, need, each, parts, m).min(longest)).collect();
+    if let Some(m) = rooms.iter().position(|&r| r >= goal) {
+        return Ok((goal, m));
+    }
+    let rounded = |r: usize| if r == longest { r } else { r / 256 * 256 };
+    let fits = rooms.iter().map(|&r| rounded(r)).max().expect("at least one");
+    let gb = |v: u64| v as f64 / 1e9;
+    let free = format!("{:.1} GB of GPU memory and {:.1} GB of system memory are free after keeping room for the system", gb(vram.0.saturating_sub(reserve(vram.1))), gb(ram.0.saturating_sub(reserve(ram.1))));
+    if fits == 0 {
+        return Err(io::Error::other(format!("this model does not fit: {free}")));
+    }
+    if wish != 0 && wish != usize::MAX {
+        return Err(io::Error::other(format!("a context of {wish} tokens does not fit: {free}; {fits} tokens do (--ctx max takes as many as fit)")));
+    }
+    let m = rooms.iter().position(|&r| rounded(r) == fits).expect("one of them");
+    Ok((fits, m))
+}
+
+/// Longest context that fits with the first `m` parts in system memory.
+fn room(vram: (u64, u64), ram: (u64, u64), need: u64, each: u64, parts: &[Part], m: usize) -> usize {
+    let (far, near) = parts.split_at(m);
+    let sum = |p: &[Part], base: u64, f: fn(&Part) -> u64| p.iter().map(f).fold(base, u64::saturating_add);
+    // slots that one memory holds
+    let slots = |memory: (u64, u64), fixed: u64, each: u64| {
+        let left = memory.0.checked_sub(reserve(memory.1).saturating_add(fixed))?;
+        Some(left.checked_div(each).unwrap_or(u64::MAX))
+    };
+    let gpu = slots(vram, sum(near, need, |p| p.fixed), sum(near, each, |p| p.each));
+    let system = if m == 0 { Some(u64::MAX) } else { slots(ram, sum(far, 0, |p| p.fixed), sum(far, 0, |p| p.each)) };
+    gpu.zip(system).map_or(0, |(a, b)| a.min(b).saturating_sub(MAX_ROWS as u64).try_into().unwrap_or(usize::MAX))
+}
+
+/// Says so when something moved, or the context came out shorter than asked.
+pub fn report(wish: usize, ctx: usize, longest: usize, moved: Option<String>) {
+    let why = if wish == 0 && ctx < USUAL.min(longest) {
+        " (shorter than usual, to fit)"
+    } else if wish != usize::MAX && wish > longest {
+        " (the model knows no more)"
+    } else {
+        ""
+    };
+    if !why.is_empty() || moved.is_some() {
+        let moved = moved.map_or(String::new(), |m| format!(", in system memory: {m}"));
+        eprintln!("context {ctx} tokens{why}{moved}");
+    }
+}
+
+/// Bytes of pictures that are kept: clients send all of them again every time,
+/// and one that is still here is not opened again.
+pub fn pictures() -> usize {
+    (ram().1 / 32).max(256 << 20).try_into().unwrap_or(usize::MAX)
+}
+
+/// Bytes that the requests being read may hold together, by what is free now.
+pub fn requests() -> u64 {
+    share(ram())
+}
+
+/// Never nothing: on a full machine a short question still has to get through.
+fn share((free, total): (u64, u64)) -> u64 {
+    (free.saturating_sub(reserve(total)) / 4).max(64 << 20)
+}
+
+/// How many of the parked texts, which take `held` bytes, oldest first, have to
+/// go so that one of `need` bytes more may stay; None if all are not enough.
+/// Together they take half of what would be free without them.
+pub fn parked(memory: (u64, u64), held: &[u64], need: u64) -> Option<usize> {
+    let sum = |texts: &[u64], base: u64| texts.iter().fold(base, |a, &b| a.saturating_add(b));
+    let room = sum(held, memory.0).saturating_sub(reserve(memory.1)) / 2;
+    (0..=held.len()).find(|&n| sum(&held[n..], need) <= room)
+}
+
+/// Whether `bytes` more fit into a memory of (free, total).
+pub fn fits(memory: (u64, u64), bytes: u64) -> bool {
+    bytes.saturating_add(reserve(memory.1)) <= memory.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+    const KB: u64 = 1 << 10;
+
+    /// 100 GB of which 10 stay free, so `left` bytes can be used.
+    fn memory(left: u64) -> (u64, u64) {
+        (10 * GB + left, 100 * GB)
+    }
+
+    /// Room for exactly `ctx` tokens at `each` bytes.
+    fn holds(ctx: usize, each: u64) -> u64 {
+        (ctx + MAX_ROWS) as u64 * each
+    }
+
+    fn part(each: u64, slow: bool) -> Part {
+        Part { fixed: 0, each, slow }
+    }
+
+    #[test]
+    fn every_wish_and_one_token_around_each_edge() {
+        let none = (0, 0);
+        let ask = |vram: u64, wish, longest| context(memory(vram), none, GB, KB, wish, longest, &[]);
+        let room = |ctx| GB + holds(ctx, KB);
+        for (wish, goal) in [(0, USUAL), (5000, 5000), (USUAL, USUAL)] {
+            assert_eq!(ask(room(goal), wish, 1 << 20).unwrap(), (goal, 0));
+        }
+        // one token too little: the default and max get shorter, a number is refused
+        assert_eq!(ask(room(USUAL) - 1, 0, 1 << 20).unwrap().0, (USUAL - 1) / 256 * 256);
+        assert!(ask(room(5000) - 1, 5000, 1 << 20).is_err());
+        assert_eq!(ask(room(5000) - 1, usize::MAX, 1 << 20).unwrap().0, 4864);
+        // never more than the model knows, also when that is under 256
+        assert_eq!(ask(room(1 << 20), 0, 4096).unwrap().0, 4096);
+        assert_eq!(ask(room(1 << 20), 1 << 19, 4096).unwrap().0, 4096);
+        assert_eq!(ask(room(1 << 20), usize::MAX, 1 << 20).unwrap().0, 1 << 20);
+        assert_eq!(ask(room(100), 0, 100).unwrap().0, 100);
+        assert!(ask(room(100) - 1, 0, 100).is_err());
+        // not even 256
+        assert_eq!(ask(room(256), usize::MAX, 1 << 20).unwrap().0, 256);
+        assert!(ask(room(256) - 1, usize::MAX, 1 << 20).is_err());
+        assert!(ask(GB - 1, 0, 1 << 20).is_err());
+        // nothing overflows
+        assert!(context((u64::MAX, u64::MAX), (u64::MAX, u64::MAX), u64::MAX, u64::MAX, usize::MAX, usize::MAX, &[Part { fixed: u64::MAX, each: u64::MAX, slow: false }]).is_err());
+        assert_eq!(context((u64::MAX, 0), (u64::MAX, 0), 0, 0, usize::MAX, usize::MAX, &[]).unwrap(), ((usize::MAX - MAX_ROWS) / 256 * 256, 0));
+    }
+
+    #[test]
+    fn parked_texts_take_half_of_what_would_be_free_without_them() {
+        let ask = |left, held: &[u64], need| parked(memory(left), held, need);
+        assert_eq!(ask(20 * GB, &[], 10 * GB), Some(0));
+        assert_eq!(ask(20 * GB, &[], 10 * GB + 1), None);
+        assert_eq!(ask(0, &[], 1), None);
+        let even = [4 * GB; 3];
+        for (need, gone) in [(0, Some(0)), (1, Some(1)), (4 * GB, Some(1)), (4 * GB + 1, Some(2)), (12 * GB, Some(3)), (12 * GB + 1, None)] {
+            assert_eq!(ask(12 * GB, &even, need), gone, "{need}");
+        }
+        // nothing free at all
+        assert_eq!(parked((0, 100 * GB), &even, GB), Some(3));
+        assert_eq!(parked((0, 100 * GB), &even, GB + 1), None);
+        for (need, gone) in [(GB, 1), (3 * GB, 2), (7 * GB, 2), (8 * GB, 3)] {
+            assert_eq!(ask(9 * GB, &[GB, 6 * GB, 2 * GB], need), Some(gone), "{need}");
+        }
+        // nothing overflows
+        let _ = parked((u64::MAX, u64::MAX), &[u64::MAX; 3], u64::MAX);
+    }
+
+    #[test]
+    fn experts_go_where_there_is_room() {
+        // 256 experts of 0.25 GB: 64 GB in all, next to 4 GB that have to be on the GPU
+        let ask = |vram: u64, ram: u64, wish| experts(memory(vram), memory(ram), 4 * GB, GB / 4, 256, wish);
+        assert_eq!(ask(68 * GB, 0, None).unwrap(), None);
+        // one byte short: 255 on the GPU, the last one and a few copies in system memory
+        assert_eq!(ask(68 * GB - 1, 64 * GB, None).unwrap(), Some((255, 16)));
+        assert_eq!(ask(68 * GB - 1, 17 * GB / 4, None).unwrap(), Some((255, 16)));
+        assert!(ask(68 * GB - 1, 17 * GB / 4 - 1, None).is_err());
+        // 24 GB beside the 4 are 96 experts; the other 160 take 40 GB
+        assert_eq!(ask(28 * GB, 64 * GB, None).unwrap(), Some((96, 96)));
+        assert_eq!(ask(28 * GB, 50 * GB, None).unwrap(), Some((96, 40)));
+        assert_eq!(ask(28 * GB, 44 * GB, None).unwrap(), Some((96, 16)));
+        assert!(ask(28 * GB, 44 * GB - 1, None).is_err());
+        // a wish counts, all of them too
+        assert_eq!(ask(28 * GB, 64 * GB, Some(50)).unwrap(), Some((50, 50)));
+        assert_eq!(ask(0, 0, Some(256)).unwrap(), None);
+        assert_eq!(ask(0, 0, Some(1000)).unwrap(), None);
+        // so few that all of them have copies
+        assert_eq!(ask(6 * GB, 64 * GB, None).unwrap(), Some((8, 8)));
+        assert!(ask(6 * GB - 1, 64 * GB, None).is_err());
+        assert!(ask(0, 0, None).is_err());
+        // nothing overflows
+        let _ = experts((u64::MAX, u64::MAX), (u64::MAX, 0), u64::MAX, u64::MAX / 256, 256, None);
+        let _ = experts((u64::MAX, 0), (u64::MAX, 0), 0, 0, 256, None);
+    }
+
+    #[test]
+    fn kept_chats_stay_below_the_wish_and_leave_a_tenth_of_the_disk() {
+        // 20 GB free and 5 held, 10 stay free: 15
+        for (wish, may) in [(0, 0), (14, 14), (15, 15), (16, 15)] {
+            assert_eq!(disk((20 * GB, 100 * GB), 5 * GB, wish * GB), may * GB, "{wish}");
+        }
+        for (free, may) in [(5 * GB - 1, 0), (5 * GB, 0), (5 * GB + 1, 1)] {
+            assert_eq!(disk((free, 100 * GB), 5 * GB, GB), may, "{free}");
+        }
+        // a small disk keeps 2 GB
+        assert_eq!(disk((3 * GB, 10 * GB), 0, u64::MAX), GB);
+        assert_eq!(disk((u64::MAX, 0), u64::MAX, u64::MAX), u64::MAX - 2 * GB);
+        let (free, total) = disk_free(&std::env::temp_dir()).expect("a disk");
+        assert!(free <= total && total > 0);
+        assert!(disk_free(Path::new("no such folder here")).is_err());
+    }
+
+    #[test]
+    fn a_full_machine_still_takes_requests() {
+        assert_eq!(share(memory(40 * GB)), 10 * GB);
+        for free in [0, 10 * GB, 10 * GB + 1] {
+            assert_eq!(share((free, 100 * GB)), 64 << 20, "{free}");
+        }
+    }
+
+    #[test]
+    fn as_few_parts_move_as_reach_the_goal_and_slow_ones_only_on_wish() {
+        let parts = [Part { fixed: GB, each: 0, slow: false }, part(KB, false), part(2 * KB, false), part(4 * KB, true)];
+        let ask = |vram: u64, ram: u64, wish| context(memory(vram), memory(ram), 0, KB, wish, 1 << 20, &parts);
+        // all on the GPU: 1 GB fixed and 8 KB per slot
+        let all = |ctx| GB + holds(ctx, 8 * KB);
+        assert_eq!(ask(all(USUAL), 0, 0).unwrap(), (USUAL, 0));
+        assert_eq!(ask(all(USUAL) - 1, GB, 0).unwrap(), (USUAL, 1));
+        assert_eq!(ask(holds(USUAL, 8 * KB) - 1, 4 * GB, 0).unwrap(), (USUAL, 2));
+        assert_eq!(ask(holds(USUAL, 5 * KB), 4 * GB, 0).unwrap(), (USUAL, 3));
+        // the last part is slow: the default gets shorter instead, a wish moves it
+        let tight = holds(USUAL, 5 * KB) - 1;
+        assert_eq!(ask(tight, 4 * GB, 0).unwrap(), ((USUAL - 1) / 256 * 256, 3));
+        assert_eq!(ask(tight, 4 * GB, USUAL).unwrap(), (USUAL, 4));
+        assert_eq!(ask(tight, 4 * GB, usize::MAX).unwrap().1, 4);
+        // system memory holds what moved: one token around its edge
+        let gpu = holds(USUAL, KB);
+        let system = GB + holds(USUAL, 7 * KB);
+        assert_eq!(ask(gpu, system, USUAL).unwrap(), (USUAL, 4));
+        assert!(ask(gpu, system - 1, USUAL).is_err());
+        // no system memory left at all
+        assert_eq!(context(memory(all(5000)), (0, 100 * GB), 0, KB, usize::MAX, 1 << 20, &parts).unwrap(), (4864, 0));
+    }
+}
+</file>
+<file path="src/guess/mod.rs">
+//! Guessing what comes next.  Nothing here knows a model or a GPU: a guesser
+//! says what may follow and how likely it is, `grow` makes the best tree of
+//! it, and `Price` says how much of that tree is worth checking.
+
+mod lattice;
+mod memory;
+mod price;
+
+use std::collections::BinaryHeap;
+
+use crate::rows::{ROOT, Sampling};
+
+pub use lattice::{Lattice, Step, TOP};
+pub use memory::Memory;
+pub use price::Price;
+
+/// How far a drafter is to be believed about a draw, see `chances`.
+const BELIEF: f32 = 0.6;
+/// Tokens at the end of the text that a guesser gets to see.
+const RECENT: usize = memory::LONGEST;
+
+/// Something that can say what may follow.  It names its own guesses, so that
+/// it can be asked what follows one of them.
+pub trait Guesser {
+    /// What may follow its guess `at`, or the text if None, as (its name for
+    /// it, token, how likely it is to be reached when `at` is with `p`).
+    /// `text` ends with the guess.  Nothing if it does not know any further.
+    fn after(&self, at: Option<usize>, p: f32, text: &[u32]) -> Vec<(usize, u32, f32)>;
+}
+
+/// Guesses, most likely first, so every beginning of the lists is a tree too.
+#[derive(Clone, Default)]
+pub struct Tree {
+    /// Index of the guess it follows, or `ROOT`, and the token.
+    pub nodes: Vec<(usize, u32)>,
+    /// How likely each one is to be reached.
+    pub p: Vec<f32>,
+}
+
+impl Tree {
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn truncate(&mut self, n: usize) {
+        self.nodes.truncate(n);
+        self.p.truncate(n);
+    }
+
+    fn push(&mut self, parent: usize, token: u32, p: f32) -> usize {
+        self.nodes.push((parent, token));
+        self.p.push(p);
+        self.len() - 1
+    }
+
+    /// The guesses in any order, parents before children, put into this one.
+    pub fn sorted(all: &[(usize, u32, f32)], most: usize) -> Tree {
+        // a guess is never more likely than its parent and comes after it, so
+        // a stable sort keeps parents in front
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by(|&a, &b| all[b].2.total_cmp(&all[a].2));
+        order.truncate(most);
+        let mut place = vec![ROOT; all.len()];
+        let mut tree = Tree::default();
+        for n in order {
+            let (parent, token, p) = all[n];
+            place[n] = tree.push(if parent == ROOT { ROOT } else { place[parent] }, token, p);
+        }
+        tree
+    }
+
+    /// The guesses that turn out right when the exact model says `next(i)`
+    /// after guess `i`, `next(ROOT)` after the text.
+    pub fn follow(&self, mut next: impl FnMut(usize) -> Option<u32>) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut at = ROOT;
+        while let Some(want) = next(at)
+            && let Some(i) = self.nodes.iter().position(|&g| g == (at, want))
+        {
+            path.push(i);
+            at = i;
+        }
+        path
+    }
+}
+
+impl Guesser for Tree {
+    fn after(&self, at: Option<usize>, _: f32, _: &[u32]) -> Vec<(usize, u32, f32)> {
+        let parent = at.unwrap_or(ROOT);
+        self.nodes.iter().enumerate().filter(|(_, g)| g.0 == parent).map(|(i, g)| (i, g.1, self.p[i])).collect()
+    }
+}
+
+/// What a drafter says about the tokens after the pending one.
+pub enum Draft {
+    /// Candidates per position with a score for every pair of neighbours.
+    Lattice(Lattice),
+    /// A finished tree.
+    Tree(Tree),
+}
+
+impl Guesser for Draft {
+    fn after(&self, at: Option<usize>, p: f32, text: &[u32]) -> Vec<(usize, u32, f32)> {
+        match self {
+            Draft::Lattice(l) => l.after(at, p, text),
+            Draft::Tree(t) => t.after(at, p, text),
+        }
+    }
+}
+
+struct Node {
+    p: f32,
+    parent: usize,
+    token: u32,
+    /// who guessed it, and its name there
+    who: usize,
+    name: Option<usize>,
+}
+impl PartialEq for Node {
+    fn eq(&self, o: &Self) -> bool {
+        self.p == o.p
+    }
+}
+impl Eq for Node {}
+impl PartialOrd for Node {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Node {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.p.total_cmp(&o.p)
+    }
+}
+
+/// The `k` most likely guesses after `text`.  Where the first guesser knows
+/// nothing more, the next one goes on.  Mixing them earlier makes the tree worse.
+///
+/// A pass that checks the set S of guesses yields 1 + sum of p over S tokens on
+/// average, because each guess adds one token exactly when it is reached.  No
+/// guess is likelier than its parent, so taking the likeliest one again and
+/// again gives the set with the largest sum among all trees of that size.
+pub fn grow(guessers: &[&dyn Guesser], text: &[u32], k: usize) -> Tree {
+    let mut out = Tree::default();
+    let mut heap = BinaryHeap::new();
+    let recent = &text[text.len().saturating_sub(RECENT)..];
+    let (mut at, mut who, mut name, mut p) = (ROOT, 0, None, 1.0f32);
+    while out.len() < k {
+        let mut seen = Vec::new();
+        let mut n = at;
+        while n != ROOT {
+            seen.push(out.nodes[n].1);
+            n = out.nodes[n].0;
+        }
+        seen.extend(recent.iter().rev());
+        seen.reverse();
+        while let Some(g) = guessers.get(who) {
+            let kids = g.after(name, p, &seen);
+            if !kids.is_empty() {
+                heap.extend(kids.into_iter().map(|(name, token, p)| Node { p, parent: at, token, who, name: Some(name) }));
+                break;
+            }
+            (who, name) = (who + 1, None);
+        }
+        let Some(n) = heap.pop() else { break };
+        at = out.push(n.parent, n.token, n.p);
+        (who, name, p) = (n.who, n.name, n.p);
+    }
+    out
+}
+
+/// How likely each of a drafter's candidates (logit, token) is to be the next
+/// token after `pos`.  The draw of the exact model is no secret: its noise is
+/// known before, so only the drafter's logits are uncertain.
+pub fn chances<const N: usize>(top: [(f32, u32); N], pos: usize, sm: Sampling) -> [f32; N] {
+    let w = match sm.draws() {
+        true => top.map(|(v, r)| BELIEF * (v / sm.temperature + sm.noise(pos, r))),
+        false => top.map(|t| t.0),
+    };
+    softmax(w)
+}
+
+fn softmax<const N: usize>(w: [f32; N]) -> [f32; N] {
+    let most = w.iter().fold(f32::MIN, |a, &b| a.max(b));
+    let e = w.map(|w| (w - most).exp());
+    let sum: f32 = e.iter().sum();
+    e.map(|e| e / sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn learned(text: &[u32]) -> Memory {
+        let mut m = Memory::default();
+        m.learn(text, 0);
+        m
+    }
+
+    #[test]
+    fn a_known_draw_changes_what_is_likely() {
+        let top = [(3.0, 7), (2.5, 8), (-9.0, 9)];
+        let p = chances(top, 5, Sampling::default());
+        assert!(p[0] > p[1] && p[1] > p[2] && (p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        // over many draws the likeliest guess is as often each token as the
+        // model would draw it: 62% and 38%
+        let first = (0..4000).filter(|&pos| {
+            let p = chances(top, pos, Sampling { temperature: 1.0, seed: 3, ..Default::default() });
+            p[0] > p[1]
+        });
+        let share = first.count() as f32 / 4000.0;
+        assert!((share - 0.622).abs() < 0.03, "{share}");
+    }
+
+    #[test]
+    fn a_drafter_tree_goes_on_with_the_memory() {
+        let m = learned(&[5, 7, 8, 9]);
+        // 7 was followed by 6 in the drafter's tree, so only 6 and 4 are open
+        let t = Tree { nodes: vec![(ROOT, 7), (ROOT, 4), (0, 8)], p: vec![0.9, 0.1, 0.8] };
+        let t = grow(&[&t, &m], &[5], 5);
+        assert_eq!(t.nodes, vec![(ROOT, 7), (0, 8), (1, 9), (ROOT, 4)]);
+        assert!(t.p.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn repeats_what_it_has_seen() {
+        let m = learned(&(10..30).collect::<Vec<u32>>());
+        let t = grow(&[&m], &[10, 11, 12], 5);
+        assert_eq!(t.nodes, vec![(ROOT, 13), (0, 14), (1, 15), (2, 16), (3, 17)]);
+        assert_eq!(grow(&[&m], &[99], 5).len(), 0);
+        assert_eq!(grow(&[], &[10], 5).len(), 0);
+    }
+
+    #[test]
+    fn lattice_guesses_go_on_with_the_memory() {
+        // candidate 3 of both steps is nearly certain
+        let mut score = [[0f32; TOP]; TOP];
+        score.iter_mut().for_each(|r| r[3] = 20.0);
+        let steps = (0..2).map(|s| Step { ids: std::array::from_fn(|c| (100 * (s + 1) + c) as u32), score }).collect();
+        let l = Lattice { steps, sharp: 1.0 };
+        let t = grow(&[&l, &learned(&[103, 203, 7, 8])], &[1, 2], 4);
+        assert_eq!(t.nodes, vec![(ROOT, 103), (0, 203), (1, 7), (2, 8)]);
+        assert!(t.p.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn parents_come_first_and_the_tree_is_bounded() {
+        let t = grow(&[&learned(&[1, 2, 3, 1, 2, 4, 1, 2, 5, 1, 2, 3])], &[1, 2], 9);
+        assert!(t.len() <= 9 && t.nodes.iter().filter(|g| g.0 == ROOT).count() >= 2);
+        assert!(t.nodes.iter().enumerate().all(|(i, g)| g.0 == ROOT || g.0 < i));
+    }
+
+    /// No tree of the same size holds more: against all of them.
+    #[test]
+    fn the_likeliest_guesses_are_the_best_tree() {
+        let all = [(ROOT, 1, 0.6), (ROOT, 2, 0.3), (0, 3, 0.35), (0, 4, 0.2), (1, 5, 0.29), (2, 6, 0.34), (4, 7, 0.1), (5, 8, 0.05)];
+        let whole = Tree::sorted(&all, all.len());
+        for k in 1..=all.len() {
+            let ours: f32 = grow(&[&whole], &[0], k).p.iter().sum();
+            let best = (0u32..1 << all.len())
+                .filter(|s| s.count_ones() as usize == k && all.iter().enumerate().all(|(i, g)| s >> i & 1 == 0 || g.0 == ROOT || s >> g.0 & 1 == 1))
+                .map(|s| all.iter().enumerate().filter(|(i, _)| s >> i & 1 == 1).map(|(_, g)| g.2).sum::<f32>())
+                .fold(0.0, f32::max);
+            assert!((ours - best).abs() < 1e-6, "{k} guesses: {ours} against {best}");
+        }
+    }
+
+    #[test]
+    fn the_right_guesses_are_followed_to_the_end() {
+        let t = Tree { nodes: vec![(ROOT, 7), (ROOT, 4), (0, 8), (1, 8), (2, 9)], p: vec![0.5; 5] };
+        // the exact model: 4 after the text, then 8, then something else
+        assert_eq!(t.follow(|i| Some(if i == ROOT { 4 } else if i == 1 { 8 } else { 9 })), vec![1, 3]);
+        assert!(t.follow(|_| Some(1)).is_empty() && t.follow(|_| None).is_empty());
+    }
+}
+</file>
+<file path="src/rows.rs">
+//! The words every part of the engine shares: a pass checks a tree of rows,
+//! and a row's next token is drawn in a way that is known before.
+
+use std::io;
+use std::time::Instant;
+
+/// Rows one pass takes at most; fixed in the shaders.
+pub const MAX_ROWS: usize = 64;
+/// Parent of a row that follows the committed text directly.
+pub const ROOT: usize = usize::MAX;
+
+/// Parents of `n` rows that follow each other.
+pub fn chain(n: usize) -> Vec<usize> {
+    (0..n).map(|i| if i == 0 { ROOT } else { i - 1 }).collect()
+}
+
+/// One step of a `walk`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Visit {
+    pub row: usize,
+    /// What it goes on from, if not from what is carried already.
+    pub from: Option<Start>,
+    /// Nothing follows it, so what is carried stays as it was before it.
+    pub ends: bool,
+    /// Place where what is known after it has to be kept for later visits.
+    pub keep: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    Text,
+    Place(usize),
+}
+
+/// Places that a `walk` over `MAX_ROWS` rows needs at most.  One takes a row
+/// with two that go on, 5 rows, and every further one more than doubles that:
+/// 11, 23, 47.
+pub const PLACES: usize = MAX_ROWS.ilog2() as usize - 2;
+
+/// An order to visit a tree of rows in, for something that is carried from row
+/// to row: each row once, after its parent.  Rows that nothing follows come
+/// right after their parent and leave alone what is carried; most guesses are
+/// such.  The largest branch comes last, when what its parent left is no longer
+/// needed by another.
+pub fn walk(parents: &[usize]) -> Vec<Visit> {
+    let mut kids = vec![Vec::new(); parents.len() + 1];
+    let mut size = vec![1usize; parents.len()];
+    for (i, &p) in parents.iter().enumerate().rev() {
+        kids[if p == ROOT { parents.len() } else { p }].push(i);
+        if p != ROOT {
+            size[p] += size[i];
+        }
+    }
+    kids.iter_mut().for_each(|k| k.sort_by_key(|&i| size[i]));
+    let mut out = Vec::with_capacity(parents.len());
+    // still to visit, next one last, each with the first free place
+    let mut open: Vec<(usize, Option<Start>, usize)> = Vec::new();
+    let branch = |of: usize, left: Start, free: usize, open: &mut Vec<_>| {
+        let held = matches!(left, Start::Place(_)) as usize;
+        let ends = kids[of].iter().filter(|&&i| size[i] == 1).count();
+        for (n, &i) in kids[of].iter().enumerate().rev() {
+            let last = n + 1 == kids[of].len();
+            open.push((i, (n > ends).then_some(left), if last { free } else { free + held }));
+        }
+    };
+    branch(parents.len(), Start::Text, 0, &mut open);
+    while let Some((row, from, free)) = open.pop() {
+        let go_on = kids[row].iter().filter(|&&i| size[i] > 1).count();
+        out.push(Visit { row, from, ends: size[row] == 1, keep: (go_on > 1).then_some(free) });
+        branch(row, Start::Place(free), free, &mut open);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Sampling {
+    /// 0 picks the most likely token.
+    pub temperature: f32,
+    pub seed: u32,
+    /// Draw only from the `top_k` likeliest tokens, from those that make up
+    /// `top_p` together, and from those with `min_p` of the best one's chance.
+    /// 0 = no limit.  With any limit it is never more than 64 tokens.
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+}
+
+impl Sampling {
+    /// Less than this is as good as nothing, and logits divided by much less
+    /// are too large to be numbers.
+    const COLD: f32 = 1e-6;
+
+    /// Is there chance in it, or is it always the likeliest token?
+    pub fn draws(&self) -> bool {
+        self.temperature > Self::COLD
+    }
+
+    /// What logits are multiplied by before the draw; 0 if there is none.
+    pub fn sharpness(&self) -> f32 {
+        if self.draws() { 1.0 / self.temperature } else { 0.0 }
+    }
+
+    pub fn limited(&self) -> bool {
+        self.draws() && (self.top_k > 0 || self.top_p > 0.0 && self.top_p < 1.0 || self.min_p > 0.0)
+    }
+
+    /// The noise that the exact model adds to token `r` at `pos`, as in
+    /// noise.glsl.  It is known before the model runs, so a guesser can use it.
+    pub fn noise(&self, pos: usize, r: u32) -> f32 {
+        let mut h = self.seed.wrapping_mul(0x9E37_79B1) ^ (pos as u32).wrapping_mul(0x85EB_CA77) ^ r.wrapping_mul(0xC2B2_AE3D);
+        h = (h ^ h >> 15).wrapping_mul(0x2C1B_3C6D);
+        h = (h ^ h >> 12).wrapping_mul(0x297A_2D39);
+        h ^= h >> 15;
+        let u = ((h >> 9) as f32 + 0.5) / 8_388_608.0;
+        -(-u.ln()).ln()
+    }
+}
+
+/// A seed for when nobody asks for a certain one.
+pub fn seed() -> u32 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    (now ^ now >> 32) as u32
+}
+
+/// Median time of `n` runs in ms; the first `skip` do not count.
+pub fn median_ms(skip: usize, n: usize, mut run: impl FnMut() -> io::Result<()>) -> io::Result<f64> {
+    let mut v = Vec::with_capacity(n);
+    for i in 0..skip + n {
+        let t = Instant::now();
+        run()?;
+        if i >= skip {
+            v.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    v.sort_by(f64::total_cmp);
+    Ok(v[n / 2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Carries the path itself from row to row, as the kernel carries a state.
+    #[test]
+    fn a_walk_brings_every_row_its_own_path() {
+        let mut rng = 7u32;
+        let mut next = |n: usize| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 8) as usize % n
+        };
+        let mut trees = vec![vec![], vec![ROOT], chain(MAX_ROWS), vec![ROOT; MAX_ROWS], (0..MAX_ROWS).map(|i| if i == 0 { ROOT } else { (i - 1) / 2 }).collect()];
+        for n in 2..=MAX_ROWS {
+            for near in [2, 5, n] {
+                trees.push((0..n).map(|i| if i == 0 || next(9) == 0 { ROOT } else { i - 1 - next(i.min(near)) }).collect());
+            }
+        }
+        let mut most = 0;
+        for parents in &trees {
+            let (mut now, mut places) = (Vec::new(), vec![None; PLACES]);
+            let mut seen = vec![false; parents.len()];
+            for v in walk(parents) {
+                match v.from {
+                    None => {}
+                    Some(Start::Text) => now.clear(),
+                    Some(Start::Place(k)) => now = Option::clone(&places[k]).expect("something is kept there"),
+                }
+                let before = now.clone();
+                now.push(v.row);
+                let mut path = vec![v.row];
+                while parents[path[path.len() - 1]] != ROOT {
+                    path.push(parents[path[path.len() - 1]]);
+                }
+                path.reverse();
+                assert_eq!(now, path, "row {} of {parents:?}", v.row);
+                assert!(!std::mem::replace(&mut seen[v.row], true), "row {} twice", v.row);
+                if let Some(k) = v.keep {
+                    most = most.max(k + 1);
+                    places[k] = Some(now.clone());
+                }
+                assert_eq!(v.ends, !parents.contains(&v.row), "row {} of {parents:?}", v.row);
+                if v.ends {
+                    now = before;
+                }
+            }
+            assert!(seen.iter().all(|&s| s), "a row is missing of {parents:?}");
+        }
+        // 63 rows in halves after one need all of them
+        assert_eq!(most, PLACES);
+    }
+
+    /// 1 / temperature is infinite below 3e-39, and logits times that are no
+    /// numbers any more: every token would look equally good.
+    #[test]
+    fn a_temperature_next_to_nothing_is_none() {
+        for temperature in [0.0, 1e-45, 1e-40, 1e-37, 1e-8] {
+            let sm = Sampling { temperature, top_k: 20, ..Default::default() };
+            assert!(!sm.draws() && !sm.limited() && sm.sharpness() == 0.0, "{temperature}");
+        }
+        for temperature in [0.01, 0.7, 10.0] {
+            let sm = Sampling { temperature, top_k: 20, ..Default::default() };
+            assert!(sm.draws() && sm.limited() && sm.sharpness() == 1.0 / temperature, "{temperature}");
+        }
+    }
+}
+</file>

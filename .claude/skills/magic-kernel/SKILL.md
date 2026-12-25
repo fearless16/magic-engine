@@ -45,6 +45,10 @@ Order of work:
 - An f32 product that becomes an f16 is rounded once or twice, as the driver likes, and pipelines with other row counts get other last bits. `precise` does not help. Multiply in f16 from the start (`far_sum.comp`).
 - The order of the workgroups decides how fast memory is. A dispatch that walks through the whole text for one head first takes 128 to 512 bytes out of every 2 KB and keeps few memory channels busy. Heads belong in x and the text in y, so that all heads of a position run together: 3113 to 1607 us for one layer at 110,000 tokens (*measured*, `long_attention_speed`).
 - After changing the size of a part (`SEG`): does a test still cross its border, and does a buffer sized for the old one still hold a model with 40 or 64 heads?
+- Choose the factors so that what is worked on after the product lies in few lanes. With the keys left and the queries right, all scores of a query lie in two lanes, and its highest one needs one shuffle (E59).
+- Load a right factor whose columns are far apart with the other layout: 16 bytes in a row per lane instead of 8 single values.
+- Few rows: many small workgroups beat fewer large ones that share a load (3 blocks of queries one by one 520 us, together 880).
+- Deal out parts of a text in turn, not in stretches. With stretches 2 of 8 subgroups did all the work of a short text.
 - The driver crashes while it compiles a shader with two products if the loop around the second is unrolled, or if matrices live on across a barrier. Copy a matrix into plain floats right after its loop.
 - No table lookups in the inner loop: the driver works them out lane by lane. The 16 values of IQ4 as a rounded curve on two packed f16 took its experts from 64 to 36 us (floor 32).
 - Weights within the last 64 MB read come from the cache of the GPU at about 1900 GB/s, 3 times the memory. A pass never sees that, a careless stopwatch does.
@@ -59,6 +63,8 @@ Order of work:
 | Round with `v + 1536 - 1536` in an expression that is not `precise` to its last step | The driver leaves the rounding out. The kernel was fast and IQ4 weights were off by one step |
 | Assume a small slow kernel waits for loads | The delta nets do not: loading 8 rows ahead made 16 rows go from 1.75 to 3.04 ms. Their cost is 16 `subgroupAdd` per row. Take out the loads, then the sums, and time both before rewriting |
 | Give a kernel that lives from many groups at once 20 KB of shared memory, or many more registers | Fewer groups fit on a compute unit. The same states of the delta nets, 32 rows of a chain: in shared memory +5.4 ms per pass, in registers +2.8, in GPU memory +0.3 (E58) |
+| Spread a sum over 64 lanes when the row fits on four | Two sums over all lanes per token and row were half the time of a delta net (E60). One lane per row is too few: 256 registers, slower than before |
+| Trust the pass time that `tune` measures for guessed passes | It knows no text and no tree. Stamp or time real passes by their number of rows: 30.4 ms became 31.7 |
 | Read a list again for every winner you take from it | The first `choose.comp` did, and cost 1.0 ms per pass. Keep the few best of each lane while reading once (`best.glsl`): 0.05 ms |
 | Pass per-block data through shared memory next to the matrix cores | Weights that way: 32 T. Results that way: 11 T. Unpack in registers and let the f32 sums stay in the matrix |
 | Write a timestamp after the barrier | The time lands on the next step, and you optimise the wrong one |

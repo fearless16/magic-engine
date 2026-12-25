@@ -180,6 +180,7 @@ fn real_main() -> io::Result<()> {
         ["probe", spv, kind, parts @ ..] => probe::kernel(spv, weights::Kind::named(kind).ok_or_else(|| bad(format!("{kind} is not a weight type")))?, &numbers(parts)?),
         ["bench"] => bench::run(session(None)?, ""),
         ["bench", m] | ["bench", m, "profile"] => bench::run(session(Some(m))?, ""),
+        ["bench", m, "work"] => bench::work(&mut session(Some(m))?),
         ["bench", m, "long", file] => bench::long(session(Some(m))?, file),
         ["bench", m, only] => bench::run(session(Some(m))?, only),
         ["guess", m, file] => bench::guess(session(Some(m))?, file),

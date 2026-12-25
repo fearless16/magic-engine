@@ -17,6 +17,18 @@ const LONG_NEW: usize = 128;
 
 const CODE: &str = "fn total(items: &[Item]) -> f64 {\n    let mut sum = 0.0;\n    for item in items {\n        if item.price > 0.0 {\n            sum += item.price * item.count as f64;\n        }\n    }\n    sum\n}\n\nfn average(items: &[Item]) -> f64 {\n    if items.is_empty() {\n        return 0.0;\n    }\n    total(items) / items.len() as f64\n}\n\nfn largest(items: &[Item]) -> Option<&Item> {\n    let mut best: Option<&Item> = None;\n    for item in items {\n        if best.map_or(true, |b| item.price > b.price) {\n            best = Some(item);\n        }\n    }\n    best\n}";
 
+/// What a coding agent has read by the time it answers: some files of this
+/// engine as they were on 2026-12-26.  It stays as it is, so that numbers of
+/// different builds can be compared.
+const FILES: &str = include_str!("samples/code.txt");
+const TASKS: [&str; 3] = [
+    "Read these files. Find the two places most likely to be wrong, say what input breaks each, and show the fix.",
+    "Read these files. Then add a command that writes the statistics of every answer to a CSV file. Show the changed functions.",
+    "Read these files. Explain to a new colleague what happens from the moment a prompt arrives until the last token is written, and what can go wrong on the way.",
+];
+/// Tokens of an answer of an agent, most of them thoughts.
+const WORK_NEW: usize = 1500;
+
 /// The same picture on every machine: a house under a sun, as a BMP file.
 fn drawing() -> Vec<u8> {
     let (w, h) = (640i32, 448i32);
@@ -229,6 +241,27 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
     if changed > 0 {
         return Err(io::Error::other("guessing changed the text"));
     }
+    Ok(())
+}
+
+/// `magic bench <model> work`: what a coding agent such as opencode sees.  Long
+/// text before the answer, much thinking, tokens drawn as the server does when
+/// the client asks for nothing else.  Only with guesses, the way people use it.
+pub fn work(s: &mut Session) -> io::Result<()> {
+    let mut sum = Stats::default();
+    println!("\n{:<18}{:>9}{:>11}{:>11}{:>16}", "coding agent", "tokens", "read", "written", "tokens per pass");
+    for (i, task) in TASKS.iter().enumerate() {
+        let ask = Message::user(&format!("{FILES}\n{task}"));
+        let prompt = s.words.chat(&[ask], &[], Effort::Most)?;
+        let st = s.dec.generate(&prompt, WORK_NEW, Sampling { seed: 7 + i as u32, ..s.usual.sampling }, &|_| true, |_, _| true)?;
+        let read = match st.prompt - st.reused {
+            new if new >= MAX_ROWS => format!("{:.0} t/s", new as f64 / st.prompt_s),
+            _ => "-".into(),
+        };
+        println!("{:<18}{:>9}{read:>11}{:>8.0} t/s{:>16.2}", format!("  task {}", i + 1), st.prompt, st.speed(), st.per_pass());
+        sum.add(&st);
+    }
+    println!("{:<18}{:>9}{:>11}{:>8.0} t/s{:>16.2}", "  all", "", "", sum.speed(), sum.per_pass());
     Ok(())
 }
 
@@ -451,5 +484,5 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
     if same != n {
         return Err(io::Error::other("guessing changed the text"));
     }
-    Ok(())
+    if only.is_empty() { work(&mut s) } else { Ok(()) }
 }
