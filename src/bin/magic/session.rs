@@ -42,6 +42,8 @@ pub struct Usual {
     /// Most tokens.
     pub max: usize,
     pub effort: Effort,
+    /// The server shows the reading of a long prompt as a thought.
+    pub progress: bool,
 }
 
 /// What the file says about sampling; nothing said is the likeliest token.
@@ -53,13 +55,13 @@ fn advice(idx: &GgufFileIndex) -> Sampling {
 
 impl Session {
     /// `vision`: the file with the encoder of pictures.
-    pub fn load(path: &Path, ctx: usize, drafter: Option<&Path>, vision: Option<&Path>) -> io::Result<Session> {
+    pub fn load(path: &Path, ctx: usize, held: Option<usize>, drafter: Option<&Path>, vision: Option<&Path>) -> io::Result<Session> {
         let idx = scan_gguf(path)?;
         let tok = Gpt2BpeTokenizer::from_gguf(&idx)?;
         let stop = tok.stop_token_ids().into_iter().map(|t| t as u32).collect();
         let vision = vision.map(|p| Source::open(p, scan_gguf(p)?)).transpose()?;
         let lens = vision.as_ref().map(Lens::open).transpose()?;
-        let model = model::load(path, ctx, drafter, lens.as_ref().map_or((0, 0), Eyes::bytes))?;
+        let model = model::load(path, ctx, held, drafter, lens.as_ref().map_or((0, 0), Eyes::bytes))?;
         let eyes = match (&vision, &lens) {
             (Some(file), Some(lens)) => {
                 let mut up = Loader::new(model.gpu())?;
@@ -76,12 +78,18 @@ impl Session {
             _ => None,
         };
         let dec = Decoder::new(model, eyes, stop)?;
-        let style = Style::of(idx.architecture());
-        Ok(Session { dec, words: Words { tok: Arc::new(tok), style }, shelf: lens.map(|l| Arc::new(Shelf::new(l))), usual: Usual { sampling: advice(&idx), max: usize::MAX, effort: style.usual_effort() } })
+        let style = Style::of(idx.architecture(), idx.metadata("tokenizer.chat_template").and_then(|t| t.as_str()));
+        Ok(Session { dec, words: Words { tok: Arc::new(tok), style }, shelf: lens.map(|l| Arc::new(Shelf::new(l))), usual: Usual { sampling: advice(&idx), max: usize::MAX, effort: style.usual_effort(), progress: false } })
     }
 }
 
 impl Words {
+    /// For tests: a token per byte, then these control tokens.
+    #[cfg(test)]
+    pub fn of_bytes(control: &[&str], architecture: &str) -> Words {
+        Words { tok: Arc::new(Gpt2BpeTokenizer::of_bytes(control)), style: Style::of(Some(architecture), None) }
+    }
+
     /// The tokens of a text that stands on its own.
     pub fn encode(&self, text: &str) -> io::Result<Vec<u32>> {
         // only adds the token that starts a text, for models that want one

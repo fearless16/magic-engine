@@ -139,13 +139,9 @@ impl Page {
 
     /// `start`: tokens that come before the page.
     fn prompt(&self, tok: &Gpt2BpeTokenizer, start: Vec<usize>) -> io::Result<Prompt> {
-        // plain text is cut only at control tokens, so a word may span parts
-        let (mut ids, mut plain, mut pictures) = (start, String::new(), Vec::new());
-        let flush = |plain: &mut String, ids: &mut Vec<usize>| -> io::Result<()> {
-            ids.extend(tok.encode_plain(plain)?);
-            plain.clear();
-            Ok(())
-        };
+        // plain text is cut only at control tokens, so a word may span parts:
+        // the text before each of them, its ID, and the picture it stands for
+        let (mut cuts, mut plain) = (Vec::new(), String::new());
         for part in &self.parts {
             match part {
                 Part::Text(s) => plain.push_str(s),
@@ -153,22 +149,25 @@ impl Page {
                     for (piece, special) in tok.pieces(s) {
                         match special {
                             None => plain.push_str(piece),
-                            Some(id) => {
-                                flush(&mut plain, &mut ids)?;
-                                ids.push(id);
-                            }
+                            Some(id) => cuts.push((std::mem::take(&mut plain), id, None)),
                         }
                     }
                 }
                 Part::Picture(place, p) => {
                     let id = tok.token_id(place).ok_or_else(|| bad(format!("the model has no token {place}")))?;
-                    flush(&mut plain, &mut ids)?;
-                    pictures.push((ids.len(), p.clone()));
-                    ids.extend(std::iter::repeat_n(id, p.tokens()));
+                    cuts.push((std::mem::take(&mut plain), id, Some(p)));
                 }
             }
         }
-        flush(&mut plain, &mut ids)?;
+        let texts: Vec<&str> = cuts.iter().map(|c| &c.0[..]).chain([&plain[..]]).collect();
+        let mut texts = tok.encode_each(&texts)?.into_iter();
+        let (mut ids, mut pictures) = (start, Vec::new());
+        for ((_, id, picture), text) in cuts.iter().zip(&mut texts) {
+            ids.extend(text);
+            pictures.extend(picture.map(|p| (ids.len(), p.clone())));
+            ids.extend(std::iter::repeat_n(*id, picture.map_or(1, |p| p.tokens())));
+        }
+        ids.extend(texts.flatten()); // what follows the last one
         Ok(Prompt { tokens: ids.into_iter().map(|t| t as u32).collect(), pictures })
     }
 }
@@ -209,11 +208,13 @@ fn in_order(msgs: &[Message]) -> Vec<&Message> {
 }
 
 impl Style {
-    pub fn of(architecture: Option<&str>) -> Style {
+    pub fn of(architecture: Option<&str>, template: Option<&str>) -> Style {
+        // Qwen3.8-Flash-Next is built like Qwen4 and was taught to write like Qwen3.8
+        let older = template.is_some_and(|t| t.contains("Reasoning effort is set to xhigh."));
         match architecture {
             Some("muse-glimmer") => Style::Glimmer,
-            Some("qwen4exp") => Style::Qwen4,
-            Some("qwen35") => Style::Qwen35,
+            Some("qwen4exp") if !older => Style::Qwen4,
+            Some("qwen4exp" | "qwen35") => Style::Qwen35,
             _ => Style::ChatMl,
         }
     }
@@ -433,12 +434,15 @@ fn glimmer(msgs: &[Message], effort: Effort) -> io::Result<Page> {
     }
     p.mark("Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>");
     for m in rest {
-        let role = role(m)?;
-        if role != "assistant" {
-            p.mark(&format!("<|start|>{role}<|message|>")).text(&m.content).mark("<|eot|>");
+        if role(m)? != "assistant" {
+            p.mark(&format!("<|start|>{}<|message|>", m.role)).text(&m.content).mark("<|eot|>");
             continue;
         }
-        let (thought, said) = thought_and_text(m);
+        // its template trims nothing
+        let (thought, said) = match parts(&m.content) {
+            (thought, said) if m.thought.is_empty() && !thought.is_empty() => (thought, said),
+            _ => (&m.thought[..], &m.content[..]),
+        };
         if !thought.is_empty() {
             p.mark("<|start|>assistant to=self<|message|>").text(thought).mark("<|eom|>");
         }
@@ -529,6 +533,8 @@ enum At {
     Call,
 }
 
+/// References in the schema of a tool that are followed for one value.
+const MAX_REFS: usize = 64;
 const NAME: &str = "<function=";
 
 impl Reader {
@@ -577,9 +583,10 @@ impl Reader {
         // letters that might have begun a mark are text after all
         self.say(self.held.len(), out);
         match (m, self.at) {
-            (Mark::Think, At::Start) => (self.at, self.fresh) = (At::Thought, true),
-            (Mark::Think, At::Text) if self.headed => (self.at, self.fresh) = (At::Thought, true),
-            (Mark::Thought, At::Thought) => (self.at, self.fresh) = (At::Text, true),
+            // white space after a header is not the format's
+            (Mark::Think, At::Start) => (self.at, self.fresh) = (At::Thought, !self.headed),
+            (Mark::Think, At::Text) if self.headed => self.at = At::Thought,
+            (Mark::Thought, At::Thought) => (self.at, self.fresh) = (At::Text, !self.headed),
             // in a thought: the model forgot to close it
             (Mark::Call, at) if !self.tools.is_empty() => {
                 self.before = if at == At::Thought { At::Thought } else { At::Text };
@@ -718,7 +725,7 @@ impl Reader {
     /// Like `say`, but the end of a tight thought waits: it may be the format's.
     fn hand(&mut self, n: usize, out: &mut Vec<Piece>) {
         let keep = self.tight && self.at == At::Thought;
-        self.say(if keep { n.min(self.held.trim_end().len()) } else { n }, out);
+        self.say(if keep { self.held[..n].trim_end().len() } else { n }, out);
     }
 
     /// Hands out the first `n` bytes.
@@ -761,7 +768,7 @@ impl Reader {
         let (name, mut rest) = body.trim().strip_prefix(NAME)?.split_once('>')?;
         let name = name.trim();
         let tool = self.tools.iter().map(|t| t.get("function").unwrap_or(t)).find(|f| f["name"].as_str() == Some(name));
-        let kinds = tool.map_or(&Value::Null, |f| &f["parameters"]["properties"]);
+        let schema = tool.map_or(&Value::Null, |f| &f["parameters"]);
         let mut args = Vec::new();
         while let Some((_, r)) = rest.split_once("<parameter=") {
             let (key, r) = r.split_once('>')?;
@@ -780,27 +787,38 @@ impl Reader {
             let v = v.strip_prefix('\n').unwrap_or(v);
             let v = v.strip_suffix('\n').unwrap_or(v);
             let key = key.trim();
-            args.push((key.to_string(), value_of(v, &kinds[key])));
+            args.push((key.to_string(), value_of(v, &schema["properties"][key], schema)));
             rest = &r[next..];
         }
         Some((name.to_string(), Value::Obj(args)))
     }
 }
 
-/// May a value be of this type?
-fn allows(schema: &Value, kind: &str) -> bool {
-    let named = match &schema["type"] {
-        Value::Str(s) => s == kind,
-        Value::Arr(a) => a.iter().any(|s| s.as_str() == Some(kind)),
-        _ => false,
-    };
-    named || ["anyOf", "oneOf"].iter().any(|k| schema[k].as_array().is_some_and(|a| a.iter().any(|s| allows(s, kind))))
+/// The types a value may have.  `all`: where the schema's references point into.
+fn types<'a>(schema: &'a Value, all: &'a Value) -> Vec<&'a str> {
+    // a list and not calls: a client decides how long a chain of references is
+    let (mut todo, mut seen, mut out) = (vec![schema], Vec::new(), Vec::new());
+    while let Some(s) = todo.pop() {
+        match &s["type"] {
+            Value::Str(t) => out.push(t.as_str()),
+            Value::Arr(a) => out.extend(a.iter().filter_map(Value::as_str)),
+            _ => {}
+        }
+        todo.extend(["anyOf", "oneOf", "allOf"].iter().filter_map(|k| s[k].as_array()).flatten());
+        // one may lead back to itself
+        if let Some(path) = s["$ref"].as_str().and_then(|r| r.strip_prefix("#/")).filter(|r| seen.len() < MAX_REFS && !seen.contains(r)) {
+            seen.push(path);
+            todo.push(path.split('/').fold(all, |v, k| &v[k]));
+        }
+    }
+    out
 }
 
 /// Text stays text unless the tool asks for something else.
-fn value_of(v: &str, schema: &Value) -> Value {
-    let wants = |k: &str| allows(schema, k);
-    let known = schema.get("type").is_some() || schema.get("anyOf").is_some() || schema.get("oneOf").is_some();
+fn value_of(v: &str, schema: &Value, all: &Value) -> Value {
+    let kinds = types(schema, all);
+    let wants = |k: &str| kinds.contains(&k);
+    let known = !kinds.is_empty() || ["type", "anyOf", "oneOf"].iter().any(|k| schema.get(k).is_some());
     if !known || wants("string") && !(wants("null") && v.trim() == "null") {
         return v.into();
     }
@@ -887,6 +905,16 @@ mod tests {
     }
 
     #[test]
+    fn the_line_end_before_a_spelled_mark_is_the_formats() {
+        for step in [1, 3, 100] {
+            let mut r = Reader::new(Vec::new(), &Mark::ALL).tight(true);
+            let said = "<think>a\n\nb\n</think>".as_bytes().chunks(step).flat_map(|c| r.push(Said::Text(String::from_utf8_lossy(c).into()))).collect::<Vec<_>>();
+            let thought: String = said.iter().map(|p| if let Piece::Thought(s) = p { s } else { "?" }).collect();
+            assert_eq!(thought, "a\n\nb", "{step}");
+        }
+    }
+
+    #[test]
     fn nothing_is_lost_without_tools_or_with_broken_calls() {
         assert_eq!(read("[]", "a <tool_call> b", 1), [Piece::Text("a <tool_call> b".into())]);
         assert_eq!(read(r#"[{"name":"x"}]"#, "a <tool_call>b", 1), [Piece::Text("a <tool_call>b".into())]);
@@ -931,7 +959,7 @@ mod tests {
 
     #[test]
     fn values_get_the_type_the_tool_asks_for() {
-        let of = |schema: &str, v: &str| value_of(v, &json::parse(schema.as_bytes()).expect("json")).to_string();
+        let of = |schema: &str, v: &str| value_of(v, &json::parse(schema.as_bytes()).expect("json"), &Value::Null).to_string();
         // what Python tools write for an optional text
         let maybe = r#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#;
         assert_eq!(of(maybe, "{\"a\": 1}"), r#""{\"a\": 1}""#);
@@ -940,6 +968,52 @@ mod tests {
         assert_eq!(of(r#"{"anyOf":[{"type":"integer"},{"type":"null"}]}"#, "12"), "12");
         assert_eq!(of(r#"{"oneOf":[{"type":"boolean"}]}"#, "True"), "true");
         assert_eq!(of(r#"{"type":"integer"}"#, "12345678901234567890"), "12345678901234567890");
+    }
+
+    /// What Pydantic writes for a parameter that is a class or an enum.
+    #[test]
+    fn a_type_may_stand_somewhere_else_in_the_schema() {
+        let tools = r##"[{"name":"f","parameters":{"$defs":{"Point":{"type":"object"},"Color":{"type":"string","enum":["1","2"]},"Round":{"$ref":"#/$defs/Round"}},"properties":{"p":{"$ref":"#/$defs/Point"},"c":{"$ref":"#/$defs/Color"},"d":{"allOf":[{"$ref":"#/$defs/Point"}],"default":{}},"o":{"anyOf":[{"$ref":"#/$defs/Color"},{"type":"null"}]},"r":{"$ref":"#/$defs/Round"},"n":{"$ref":"#/$defs/None"}}}}]"##;
+        let args = |v: &str| "pdcorn".chars().map(|k| format!("<parameter={k}>\n{v}\n</parameter>\n")).collect::<String>();
+        let got = read(tools, &format!("<tool_call>\n<function=f>\n{}</function>\n</tool_call>", args("{\"x\": 1}")), 1000);
+        let [Piece::Call(c)] = &got[..] else { panic!("{got:?}") };
+        let text = r#""{\"x\": 1}""#;
+        assert_eq!(c.args.to_string(), format!(r#"{{"p":{{"x":1}},"d":{{"x":1}},"c":{text},"o":{text},"r":{text},"n":{text}}}"#));
+    }
+
+    /// Followed by calls it would use up the stack, and with it the server.
+    #[test]
+    fn a_long_chain_of_references_ends() {
+        let chain = |n: usize| {
+            let defs: String = (0..n).map(|i| format!(r##""a{i}":{{"$ref":"#/$defs/a{}"}},"##, i + 1)).collect();
+            json::parse(format!(r#"{{"$defs":{{{defs}"a{n}":{{"type":"integer"}}}}}}"#).as_bytes()).expect("json")
+        };
+        let first = json::parse(br##"{"$ref":"#/$defs/a0"}"##).expect("json");
+        assert_eq!(value_of("12", &first, &chain(10)).to_string(), "12");
+        let (t, long) = (std::time::Instant::now(), chain(50_000));
+        assert_eq!(value_of("12", &first, &long).to_string(), r#""12""#);
+        assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
+    }
+
+    /// Qwen3.8-Flash-Next is built like Qwen4 and was taught the format of Qwen3.8.
+    #[test]
+    fn the_template_in_the_file_decides_between_formats() {
+        let old = "{%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully";
+        let new = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}";
+        assert!(Style::of(Some("qwen4exp"), Some(old)) == Style::Qwen35);
+        assert!(Style::of(Some("qwen4exp"), Some(new)) == Style::Qwen4);
+        assert!(Style::of(Some("qwen4exp"), None) == Style::Qwen4);
+        assert!(Style::of(Some("qwen35"), None) == Style::Qwen35);
+    }
+
+    /// Its template trims nothing and keeps the name of the role.
+    #[test]
+    fn glimmer_gets_messages_as_they_are() {
+        let dev = Message { role: "developer".into(), content: "Be brief.".into(), ..Default::default() };
+        let old = Message::assistant("    x = 1\n".into(), " hm\n".into());
+        let all = glimmer(&[Message::user("hi"), old, dev], Effort::High).expect("page").all();
+        let want = "<|start|>user<|message|>hi<|eot|><|start|>assistant to=self<|message|> hm\n<|eom|><|start|>assistant to=user<|message|>    x = 1\n<|eot|><|start|>developer<|message|>Be brief.<|eot|><|start|>assistant";
+        assert!(all.ends_with(want), "{all}");
     }
 
     #[test]

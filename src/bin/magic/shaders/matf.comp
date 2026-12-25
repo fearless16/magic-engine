@@ -6,9 +6,10 @@
 #extension GL_GOOGLE_include_directive : require
 #define WAVES
 #include "common.glsl"
+#include "half.glsl"
 layout(constant_id = 0) const uint NT = 1;
 layout(constant_id = 1) const uint BF16 = 0; // two bf16 per word instead of one f32
-layout(buffer_reference, scalar, buffer_reference_align = 16) restrict readonly buffer U32x4 { uvec4 v[]; };
+layout(constant_id = 2) const uint HALF = 0; // x is f16 in tiles, as the matrix cores read it
 layout(buffer_reference, scalar, buffer_reference_align = 16) restrict readonly buffer F32x4 { vec4 v[]; };
 layout(push_constant, scalar) uniform P {
     U32x4 w; F32x4 x; RwF32 y;
@@ -17,6 +18,12 @@ layout(push_constant, scalar) uniform P {
 shared float part[WAVES_N * 64 * NT];
 const uint AHEAD = 8; // loads on the way
 const uint EACH = 1 + BF16; // fours of columns per load
+
+// Columns 4 * i to 4 * i + 3 of row t of x.
+vec4 four(uint t, uint i) {
+    if (HALF == 1) return vec4(F16x4(uint64_t(p.x)).v[tile(t, i * 4, p.xstride) / 2]);
+    return p.x.v[t * p.xstride / 4 + i];
+}
 
 void main() {
     const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
@@ -31,7 +38,7 @@ void main() {
         vec4 x[AHEAD * EACH * NT];
         [[unroll]] for (uint n = 0; n < AHEAD; n++) w[n] = p.w.v[(g * loads + i + n) * 64 + lane];
         [[unroll]] for (uint n = 0; n < AHEAD * EACH; n++)
-            [[unroll]] for (uint j = 0; j < NT; j++) x[n * NT + j] = p.x.v[(t0 + j) * p.xstride / 4 + i * EACH + n];
+            [[unroll]] for (uint j = 0; j < NT; j++) x[n * NT + j] = four(t0 + j, i * EACH + n);
         [[unroll]] for (uint n = 0; n < AHEAD; n++)
             [[unroll]] for (uint e = 0; e < EACH; e++) {
                 const uvec4 b = BF16 == 0 ? w[n] : uvec4(w[n][e * 2] << 16, w[n][e * 2] & 0xffff0000u, w[n][e * 2 + 1] << 16, w[n][e * 2 + 1] & 0xffff0000u);

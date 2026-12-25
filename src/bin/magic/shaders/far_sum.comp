@@ -1,0 +1,147 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_quad : require
+#pragma use_vulkan_memory_model
+#define WAVES
+#include "common.glsl"
+#include "far.glsl"
+// Second half of attention over the older part of a long text: the values
+// times the weights of far_score.comp.  One workgroup does SEG positions, 64
+// values of one key head and QB * 16 queries, and writes per query the highest
+// score, the sum of the weights and the weighted values; attn.comp puts the
+// parts together.
+//
+// Sums are f32.  Where a row sees less than others, its weights are zero, so
+// its result does not depend on which rows share the pass.
+layout(constant_id = 0) const uint HD = 128; // values per head
+layout(constant_id = 1) const uint QB = 4;   // blocks of 16 queries
+// How the values are loaded.  1: four lanes take four values of a position
+// each and swap them, a quarter of the loads.  Faster while few queries leave
+// the matrix cores waiting for memory, slower with many.  Same bits.
+layout(constant_id = 4) const uint SWAP = 0;
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer U32x2 { uvec2 v[]; };
+layout(push_constant, scalar) uniform P {
+    F16 v; F16 weights; F32 tops; RwF32 parts; Pass ps; uint nh; uint nkv;
+    uint window; uint rows;
+    uint from;   // part of the text this stretch starts with
+    uint tiles;  // FINE positions each, room for that many in a stretch
+    uint blocks; // of 16 queries per key head, all workgroups together
+    uint segs;   // parts per query
+} p;
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+const uint TEAM = LANES_ALL / 32;        // subgroups that share SEG
+const uint PER = SEG / FINE / TEAM;      // tiles of FINE positions for each
+const uint DB = 4;                       // blocks of 16 values
+const uint SPLIT = LANES_ALL / (QB * 16);
+shared float acc[TEAM * 256];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID, me = wave * 32 + lane;
+    const uint row = lane & 15, half8 = lane / 16 * 8;
+    const uint g = p.nh / p.nkv, at_once = p.blocks / QB, z = gl_WorkGroupID.x / at_once, kh = z / (HD / 64), piece = z % (HD / 64);
+    const uint block = gl_WorkGroupID.x % at_once * QB;
+    const uint start = first_seg(p.ps.past, p.window) + p.from, seg = start + gl_WorkGroupID.y;
+    const uint tile0 = gl_WorkGroupID.y * (SEG / FINE);
+    // tiles that are committed; no row sees another one
+    const uint whole = p.ps.past / FINE - start * (SEG / FINE);
+    const uint last = min(whole, tile0 + SEG / FINE);
+
+    // the highest score of every query
+    float top = -3.4e38;
+    if (me < SPLIT * QB * 16)
+        for (uint i = tile0 + me / (QB * 16); i < last; i += SPLIT)
+            top = max(top, p.tops.v[((kh * p.tiles + i) * p.blocks + block) * 16 + me % (QB * 16)]);
+    acc[me] = top;
+    barrier();
+    float best[QB];
+    [[unroll]] for (uint j = 0; j < QB; j++) {
+        best[j] = acc[j * 16 + row];
+        [[unroll]] for (uint i = 1; i < SPLIT; i++) best[j] = max(best[j], acc[(i * QB + j) * 16 + row]);
+    }
+    barrier();
+
+    precise float sum[QB];
+    MC o[QB * DB];
+    [[unroll]] for (uint j = 0; j < QB; j++) sum[j] = 0.0;
+    [[unroll]] for (uint i = 0; i < QB * DB; i++) o[i] = MC(0.0);
+    const uint end = min(last, tile0 + (wave + 1) * PER);
+    [[dont_unroll]] for (uint tile = tile0 + wave * PER; tile < end; tile++) {
+        const uint mine = (kh * p.tiles + tile) * p.blocks + block;
+        uint at[FINE / 2];
+        float16_t less[QB];
+        [[unroll]] for (uint i = 0; i < FINE / 2; i++) at[i] = p.ps.slots[start * SEG + tile * FINE + i / 8 * 16 + half8 + i % 8];
+        [[unroll]] for (uint j = 0; j < QB; j++) {
+            precise const float below = p.tops.v[(mine + j) * 16 + row] - best[j];
+            less[j] = float16_t(exp(below));
+        }
+        [[dont_unroll]] for (uint i = 0; i < FINE / 16; i++) {
+            float16_t w[DB * 8];
+            if (SWAP == 0) {
+                [[unroll]] for (uint e = 0; e < DB * 8; e++) w[e] = p.v.v[(at[i * 8 + e % 8] * p.nkv + kh) * HD + piece * 64 + e / 8 * 16 + row];
+            } else {
+                uvec2 raw[DB * 2]; // two f16 per word: values row / 4 * 4 .. + 3 of position row % 4
+                [[unroll]] for (uint e = 0; e < DB * 2; e++) raw[e] = U32x2(uint64_t(p.v)).v[(p.ps.slots[start * SEG + tile * FINE + i * 16 + half8 + e % 2 * 4 + row % 4] * p.nkv + kh) * (HD / 4) + piece * 16 + e / 2 * 4 + row / 4];
+                [[unroll]] for (uint e = 0; e < DB * 2; e++) {
+                    // x[f] comes from the lane whose number differs by f
+                    const uvec2 x[4] = {raw[e], subgroupQuadSwapHorizontal(raw[e]), subgroupQuadSwapVertical(raw[e]), subgroupQuadSwapDiagonal(raw[e])};
+                    float16_t mine[4];
+                    [[unroll]] for (uint f = 0; f < 4; f++) mine[f] = unpackFloat2x16(x[f][row % 4 / 2])[row % 2];
+                    [[unroll]] for (uint f = 0; f < 4; f++) w[e / 2 * 8 + e % 2 * 4 + f] = mine[f ^ row % 4];
+                }
+            }
+            MA a[QB];
+            [[unroll]] for (uint j = 0; j < QB; j++) {
+                coopMatLoad(a[j], p.weights.v, (((kh * p.tiles + tile) * (FINE / 16) + i) * p.blocks + block + j) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint e = 0; e < 8; e++) {
+                    // all in f16: from an f32 product the driver rounds once
+                    // or twice, as it likes, and other row counts get other bits
+                    precise const float16_t f = a[j][e] * less[j];
+                    a[j][e] = f;
+                    precise const float more = sum[j] + float(f);
+                    sum[j] = more;
+                }
+            }
+            [[unroll]] for (uint d = 0; d < DB; d++) {
+                MB v;
+                [[unroll]] for (uint e = 0; e < 8; e++) v[e] = w[d * 8 + e];
+                [[unroll]] for (uint j = 0; j < QB; j++) o[j * DB + d] = coopMatMulAdd(a[j], v, o[j * DB + d]);
+            }
+        }
+    }
+    // The AMD driver crashes if a matrix lives on across a barrier.
+    float fo[QB * DB * 8];
+    [[unroll]] for (uint i = 0; i < QB * DB; i++) [[unroll]] for (uint e = 0; e < 8; e++) fo[i * 8 + e] = o[i][e];
+
+    // [query][highest score, sum, values]
+    #define OUT(n) (((n) / g * p.nh + kh * g + (n) % g) * p.segs + seg) * (HD + 2)
+    if (piece == 0) {
+        [[unroll]] for (uint j = 0; j < QB; j++) acc[(wave * 2 + lane / 16) * QB * 16 + j * 16 + row] = sum[j];
+        barrier();
+        if (me < QB * 16) {
+            const uint n = block * 16 + me;
+            precise float all = 0.0;
+            [[unroll]] for (uint i = 0; i < TEAM * 2; i++) all += acc[i * QB * 16 + me];
+            if (n < p.rows * g) {
+                p.parts.v[OUT(n)] = best[me / 16];
+                p.parts.v[OUT(n) + 1] = all;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0; i < QB * DB; i++) {
+        [[unroll]] for (uint e = 0; e < 8; e++) acc[wave * 256 + (half8 + e) * 16 + row] = fo[i * 8 + e];
+        barrier();
+        for (uint c = me; c < 256; c += LANES_ALL) {
+            const uint n = (block + i / DB) * 16 + c / 16;
+            precise float all = 0.0;
+            [[unroll]] for (uint w = 0; w < TEAM; w++) all += acc[w * 256 + c];
+            if (n < p.rows * g) p.parts.v[OUT(n) + 2 + piece * 64 + i % DB * 16 + c % 16] = all;
+        }
+        barrier();
+    }
+}

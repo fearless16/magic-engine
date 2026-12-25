@@ -6,7 +6,8 @@ use std::io;
 
 use super::dflash::{Desk, Flash, Host};
 use super::park::{self, Parked};
-use super::{Copied, Facts, Family, Model, Plan, Recorded};
+use super::kept::Group;
+use super::{Copied, Facts, Family, Model, Plan, Recorded, Saved, Shelf};
 use crate::gpu::{ADD, Acts, Answers, Buf, Cmd, Far, Gpu, Heads, Input, Loader, Mat, Pass, Pipes, Place, Quant, STRETCH, Slots, Tape, Turn, WIDEST_HEAD, WRITE};
 use crate::guess::{Draft, Lattice};
 use crate::loader::gguf::GgufFileIndex;
@@ -14,7 +15,7 @@ use crate::mem;
 use crate::rows::{MAX_ROWS, Sampling};
 use crate::weights::{Kind, Raw, Source, invalid};
 
-pub const FAMILY: Family = Family { names: &["qwen3", "muse-glimmer"], supports, sees: false, load: |p| Ok(Box::new(Dense::load(p)?)) };
+pub const FAMILY: Family = Family { names: &["qwen3", "muse-glimmer"], supports, sees: false, own_layer: false, load: |p| Ok(Box::new(Dense::load(p)?)) };
 
 /// Positions beyond its window that a layer keeps, so that a chat can go back
 /// that far without being read again.
@@ -107,6 +108,12 @@ fn cut_to(near: &Slots, len: usize, n: usize) -> usize {
     }
 }
 
+/// Is a copy of the text `old` worth nothing next to one of `text`, whose
+/// layers with a window have the slots `near`?
+fn replaces(near: &Slots, text: &[u32], old: &[u32]) -> bool {
+    text.starts_with(old) && cut_to(near, text.len(), old.len()) == old.len()
+}
+
 struct Dense {
     gpu: Gpu,
     shape: Shape,
@@ -118,8 +125,8 @@ struct Dense {
     p: Pipes,
     w: Work,
     answers: Answers,
-    /// by rows, whether the draw is limited and the text long
-    cmds: Recorded<(usize, bool, bool)>,
+    /// by rows, whether the draw is limited, and as `long` of `record`
+    cmds: Recorded<(usize, bool, usize)>,
     long: Option<Far>,
     text: Vec<u32>,
     /// for layers that look at the whole text
@@ -152,8 +159,8 @@ fn supports(idx: &GgufFileIndex) -> Result<(), String> {
 impl Dense {
     fn load(plan: Plan) -> io::Result<Dense> {
         let arch = plan.idx.architecture().unwrap_or("unknown").to_string();
-        let tied = plan.idx.tensor("output.weight").is_none();
         let src = Source::open(&plan.path, plan.idx)?;
+        let tied = !src.has("output.weight");
         let mut s = Shape::read(&src, &arch)?;
         let windows: Vec<u32> = match (src.int("attention.sliding_window"), src.list("attention.sliding_window_pattern")) {
             (Ok(w), Ok(p)) if p.len() == s.layers => p.iter().map(|&on| if on == 1 { w as u32 } else { 0 }).collect(),
@@ -171,7 +178,7 @@ impl Dense {
         let mut near_each = near_layers * each;
         // the rotation and two lists of slots
         let mut far_each = (s.layers as u64 - near_layers) * each + s.hd as u64 * 4 + 12 + Far::each(s.nh, s.hd);
-        let mut need = src.size() + (256 << 20);
+        let mut need = src.size(None) + (256 << 20) + Far::work(s.nh);
         if let Some(d) = &plan.drafter {
             need += std::fs::metadata(d)?.len() + (256 << 20);
             let (w, bytes) = Flash::cache(d)?;
@@ -227,7 +234,7 @@ impl Dense {
 
         let seen = kv_slots.min(STRETCH);
         let mut p = Pipes::new(&gpu, seen, false)?;
-        let long = Far::new(&up, (s.nh, s.hd), kv_slots, seen)?;
+        let long = Far::new(&up, (s.nh, s.nkv, s.hd), kv_slots, seen)?;
         let answers = Answers::new(&gpu, &mut p, &head)?;
         let into_x = if s.gated { WRITE } else { ADD };
         for l in &layers {
@@ -286,8 +293,9 @@ impl Dense {
     }
 
     /// Records the whole pass for `t` rows.  `limited` as in `Answers::record`,
-    /// `long`: the matrix cores read the older part of the text.
-    fn record(&self, (t, limited, long): (usize, bool, bool), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
+    /// `long`: in how many stretches the matrix cores read the older part of
+    /// the text (`reach_far`).
+    fn record(&self, (t, limited, long): (usize, bool, usize), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
         let (g, s, desk) = (&self.gpu, &self.shape, self.w.desk());
         let Desk { x: xs, y: ys, to, .. } = desk;
         let c = g.cmd()?;
@@ -318,7 +326,7 @@ impl Dense {
             r.split(ys, wide, h);
             r.mark("split heads");
             match &self.long {
-                Some(far) if long => far.attn(&r, h),
+                Some(far) if long > 0 => far.attn(&r, h, long),
                 _ => r.attn(h, 0),
             }
             r.mark("attention");
@@ -365,8 +373,8 @@ impl Dense {
     /// `park` in a system memory of (free, total).
     fn park_in(&mut self, keep: Option<usize>, memory: (u64, u64)) -> io::Result<()> {
         let need = self.in_use().iter().map(|c| c.1).sum();
-        let text = &self.text;
-        let Some(gone) = park::room(&mut self.parked, keep, memory, need, |old| text.starts_with(&old.text), Parked::bytes) else { return Ok(()) };
+        let (near, text) = (&self.near, &self.text);
+        let Some(gone) = park::room(&mut self.parked, keep, memory, need, |old| replaces(near, text, &old.text), Parked::bytes) else { return Ok(()) };
         gone.into_iter().for_each(|old| {
             old.free(&self.gpu);
         });
@@ -392,15 +400,38 @@ impl Dense {
         own.chain(drafters).collect()
     }
 
-    /// Could a row of the next pass leave something to the matrix cores?
-    fn is_long(&self) -> bool {
-        self.long.is_some() && Far::useful(self.text.len())
+    /// The caches by the slots they use: far, and near if any layer has a
+    /// window.  Without one nobody writes down who has the near slots.
+    fn groups<'a>(&'a self, far: &'a Slots, near: &'a Slots) -> Vec<Group<'a>> {
+        let of = |wanted: bool| self.caches().into_iter().filter(|c| c.1 == wanted).map(|c| c.0).collect();
+        let mut all = vec![Group { slots: far, caches: of(false) }];
+        if near.window() > 0 {
+            all.push(Group { slots: near, caches: of(true) });
+        }
+        all
+    }
+
+    /// The rows of `text` are in the caches, in these slots.
+    fn go_on_from(&mut self, text: Vec<u32>, far: Slots, near: Slots) {
+        (self.text, self.far, self.near) = (text, far, near);
+        self.far.restore(&self.far_pass);
+        self.near.restore(&self.near_pass);
+        if let Some(f) = &self.flash {
+            if f.near { &self.near } else { &self.far }.restore(&f.pass);
+        }
+    }
+
+    /// Before a pass of `t` rows: tells the matrix cores how much of the text
+    /// they have to read, and says in how many stretches.
+    fn reach_far(&self, t: usize) -> usize {
+        let s = &self.shape;
+        self.long.as_ref().map_or(0, |far| far.prepare(self.text.len(), self.near.window(), t, (s.nh, s.nkv, s.hd)))
     }
 }
 
 impl Model for Dense {
     fn facts(&self) -> Facts {
-        Facts { ctx: self.ctx, weight_bytes: self.weight_bytes, batch: if self.head.wide { 16 } else { 1 }, drafts: self.flash.is_some(), rewinds: true }
+        Facts { ctx: self.ctx, weight_bytes: self.weight_bytes, batch: if self.head.wide { 16 } else { 1 }, drafts: self.flash.is_some(), rewinds: true, fetches: false }
     }
 
     fn gpu(&self) -> &Gpu {
@@ -433,11 +464,7 @@ impl Model for Dense {
             }
             to.copy_from_slice(&row);
         }
-        let long = self.is_long();
-        if let Some(far) = self.long.as_ref().filter(|_| long) {
-            far.prepare(past, self.near.window(), t, (s.nh, s.nkv));
-        }
-        let key = (t, sm.limited(), long);
+        let key = (t, sm.limited(), self.reach_far(t));
         if !self.cmds.contains_key(&key) {
             self.cmds.insert(key, self.record(key, None)?);
         }
@@ -489,15 +516,40 @@ impl Model for Dense {
         let into: Vec<&Buf> = self.caches().into_iter().map(|c| c.0).collect();
         let p = &self.parked[i];
         p.load(&self.gpu, &self.copies, &into)?;
-        self.text.clone_from(&p.text);
-        (self.far, self.near) = p.rest.clone();
-        self.far.restore(&self.far_pass);
-        self.near.restore(&self.near_pass);
-        if let Some(f) = &self.flash {
-            if f.near { &self.near } else { &self.far }.restore(&f.pass);
-        }
+        let (text, (far, near)) = (p.text.clone(), p.rest.clone());
+        self.go_on_from(text, far, near);
         let p = self.parked.remove(i);
         self.parked.push(p);
+        Ok(())
+    }
+
+    fn keep(&mut self, shelf: &mut Shelf, stop: &mut dyn FnMut() -> bool) -> io::Result<Saved> {
+        if self.text.is_empty() {
+            return Ok(Saved::Unfit);
+        }
+        shelf.save(&self.gpu, &self.text, &self.groups(&self.far, &self.near), &[], stop)
+    }
+
+    fn recall(&mut self, shelf: &Shelf, i: usize, n: usize) -> io::Result<()> {
+        // should anything fail, no text is left, rather than a broken one
+        self.truncate(0)?;
+        let none = || invalid("the kept chat has nothing to go on from");
+        let head = &shelf.kept.chats.get(i).ok_or_else(none)?.head;
+        let left = head.left(n);
+        let sets = if self.near.window() > 0 { 2 } else { 1 };
+        if left == 0 || head.slots.len() != sets {
+            return Err(none());
+        }
+        let mut far = self.far.again(head.slots[0].from, head.slots[0].used.clone()).ok_or_else(none)?;
+        let mut near = match head.slots.get(1) {
+            Some(s) => self.near.again(s.from, s.used.clone()).ok_or_else(none)?,
+            None => self.near.clone(),
+        };
+        shelf.load(&self.gpu, i, left, &self.groups(&far, &near))?;
+        if !far.truncate(left) || !near.truncate(left) {
+            return Err(none());
+        }
+        self.go_on_from(head.text[..left].to_vec(), far, near);
         Ok(())
     }
 
@@ -517,7 +569,7 @@ impl Model for Dense {
     }
 
     fn stamped(&self, t: usize, stamps: &mut Vec<&'static str>) -> io::Result<Cmd> {
-        self.record((t, false, self.is_long()), Some(stamps))
+        self.record((t, false, self.reach_far(t)), Some(stamps))
     }
 }
 
@@ -534,6 +586,28 @@ mod tests {
         assert!([0, 48, 544, 1024].into_iter().all(|hd| shape(hd).check().is_err()));
     }
 
+    /// A chat that went on for longer than its window layers keep cannot go
+    /// back to the start that other chats share: the copy of that start stays.
+    #[test]
+    fn a_copy_of_a_start_goes_only_if_the_longer_text_can_go_back_to_it() {
+        let text: Vec<u32> = (0..2000).collect();
+        let near = |keep: usize, window: usize| {
+            let mut s = Slots::new(keep + MAX_ROWS, keep, window);
+            (0..text.len()).for_each(|_| drop(s.commit(&[0])));
+            s
+        };
+        // positions 1500 to 1999 are there, and a row sees 100
+        let s = near(500, 100);
+        for (n, goes) in [(1600, true), (1999, true), (2000, true), (1599, false), (300, false)] {
+            assert_eq!(cut_to(&s, text.len(), n) == n, goes, "{n}");
+            assert_eq!(replaces(&s, &text, &text[..n]), goes, "a copy of {n}");
+        }
+        assert!(!replaces(&s, &text, &[7, 8]), "another text");
+        // all of it is there, or no layer has a window
+        assert!(replaces(&near(2000, 100), &text, &text[..300]));
+        assert!(replaces(&Slots::new(MAX_ROWS, 0, 0), &text, &text[..300]));
+    }
+
     /// A parked text, taken up again, has to say and draft what it said before.
     /// Needs a model: MAGIC_DENSE=<file> and `--ignored`; MAGIC_DRAFTER and
     /// MAGIC_DEPTH as wanted.
@@ -544,7 +618,7 @@ mod tests {
         let drafter = std::env::var_os("MAGIC_DRAFTER").map(std::path::PathBuf::from);
         let depth: usize = std::env::var("MAGIC_DEPTH").map_or(3000, |d| d.parse().expect("a length"));
         let idx = crate::loader::gguf::scan_gguf(&path).expect("a model file");
-        let mut m = Dense::load(Plan { path, idx, ctx: depth.max(5000) + 1000, drafter, eyes: (0, 0) }).expect("a model");
+        let mut m = Dense::load(Plan { path, idx, ctx: depth.max(5000) + 1000, drafter, held: None, eyes: (0, 0) }).expect("a model");
         let text = |n: usize, k: usize| (0..n).map(|i| 300 + ((i / 7 * k + i % 7 * 1013) % 40_000) as u32).collect::<Vec<u32>>();
         let (a, a2, b) = (text(depth + 200, 97)[..depth].to_vec(), text(depth + 200, 97)[depth..].to_vec(), text(5000, 131));
         let sm = Sampling::default();
@@ -617,6 +691,80 @@ mod tests {
         }
     }
 
+    /// A text kept on the disk says and drafts after a new start what it said
+    /// before.  Needs a model, as above.
+    #[test]
+    #[ignore]
+    fn a_kept_text_reads_the_same() {
+        let path = std::path::PathBuf::from(std::env::var("MAGIC_DENSE").expect("the model file in MAGIC_DENSE"));
+        let drafter = std::env::var_os("MAGIC_DRAFTER").map(std::path::PathBuf::from);
+        let depth: usize = std::env::var("MAGIC_DEPTH").map_or(3000, |d| d.parse().expect("a length"));
+        let ctx = depth + 1000;
+        let root = std::env::temp_dir().join(format!("magic-kept-dense-{}", std::process::id()));
+        let start = || {
+            let idx = crate::loader::gguf::scan_gguf(&path).expect("a model file");
+            let m = Dense::load(Plan { path: path.clone(), idx, ctx, drafter: drafter.clone(), held: None, eyes: (0, 0) }).expect("a model");
+            let shelf = Shelf::open(&m.gpu, &root, &[&path], ctx, 30 << 30).expect("a shelf");
+            (m, shelf)
+        };
+        let sm = Sampling::default();
+        let full: Vec<u32> = (0..depth + 200).map(|i| 300 + ((i / 7 * 97 + i % 7 * 1013) % 40_000) as u32).collect();
+        // a wrong guess first, so that the slots are not simply in order
+        let guessed = |m: &mut Dense, t: &[u32]| {
+            m.truncate(0).expect("cut");
+            let rows = [t[0], 7, t[1]];
+            m.forward(&rows, &[ROOT, ROOT, 0], sm).expect("a tree");
+            m.commit(&rows, &[0, 2]);
+            m.feed(&t[2..], sm).expect("read");
+        };
+        let say = |m: &mut Dense, t: &[u32]| {
+            let next = m.feed(t, sm).expect("read");
+            let draft = m.draft(next[next.len() - 1], sm).expect("draft").map(|d| {
+                let Draft::Lattice(l) = d else { panic!("another kind of draft") };
+                l.steps.iter().map(|s| (s.ids, s.score.map(|r| r.map(f32::to_bits)))).collect::<Vec<_>>()
+            });
+            (next, draft)
+        };
+        let (mut m, mut shelf) = start();
+        guessed(&mut m, &full[..depth]);
+        let keep = |m: &mut Dense, shelf: &mut Shelf| {
+            let t = std::time::Instant::now();
+            let Saved::Whole { rows, .. } = m.keep(shelf, &mut || false).expect("keep") else { panic!("not kept") };
+            println!("keep: {rows:?} rows in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            rows
+        };
+        let sets = if m.near.window() > 0 { 2 } else { 1 };
+        let rows = keep(&mut m, &mut shelf);
+        assert_eq!((rows.len(), rows[0]), (sets, depth));
+        assert_eq!(m.text(), &full[..depth], "keeping leaves the present text");
+        let want = say(&mut m, &full[depth..]);
+        assert_eq!(keep(&mut m, &mut shelf)[0], 200, "old rows written twice");
+
+        shelf.free(&m.gpu);
+        drop(m);
+        let (mut m, shelf) = start();
+        let same = |have: &[u32]| have.iter().zip(&full[..depth]).take_while(|(a, b)| a == b).count();
+        for n in [depth, depth - 100] {
+            m.truncate(0).expect("cut");
+            m.feed(&full[depth - 300..depth], sm).expect("another text");
+            let (i, best) = shelf.kept.best(|t| same(t).min(n)).expect("a kept chat");
+            assert_eq!(best, n);
+            let t = std::time::Instant::now();
+            m.recall(&shelf, i, n).expect("recall");
+            println!("recall: {n} tokens in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(m.text(), &full[..n]);
+            for (pass, slots) in [(&m.far_pass, &m.far), (&m.near_pass, &m.near)] {
+                assert!(slots.window() == 0 || pass.kept(n) == slots.used().1, "the table of the slots");
+            }
+            m.feed(&full[n..depth], sm).expect("read");
+            let got = say(&mut m, &full[depth..]);
+            assert_eq!(got.0, want.0, "after {n}");
+            assert!(got.1 == want.1, "the draft differs after {n}");
+        }
+        shelf.free(&m.gpu);
+        std::fs::remove_dir_all(&root).expect("the folder");
+    }
+
     /// Many texts in turn with room for three: the newest stay and the rest is
     /// given back.  Needs a model, as above.
     #[test]
@@ -626,7 +774,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("MAGIC_DENSE").expect("the model file in MAGIC_DENSE"));
         let drafter = std::env::var_os("MAGIC_DRAFTER").map(std::path::PathBuf::from);
         let idx = crate::loader::gguf::scan_gguf(&path).expect("a model file");
-        let mut m = Dense::load(Plan { path, idx, ctx: 5000, drafter, eyes: (0, 0) }).expect("a model");
+        let mut m = Dense::load(Plan { path, idx, ctx: 5000, drafter, held: None, eyes: (0, 0) }).expect("a model");
         let text = |k: usize| (0..3000).map(|i| 300 + ((i / 7 * (97 + k) + i % 7 * 1013) % 40_000) as u32).collect::<Vec<u32>>();
         let sm = Sampling::default();
         let read = |m: &mut Dense, k: usize| {

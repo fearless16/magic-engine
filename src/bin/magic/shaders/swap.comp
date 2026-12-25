@@ -1,0 +1,45 @@
+#version 460
+// Brings the experts that hold.comp chose into their slots.  What was there and
+// has no copy goes to a cell that nobody reads now, so the bus carries both ways
+// at once.  One workgroup per 16 KB of an expert: its first matrix, then its
+// second.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "held.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Part { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    Held held; uint64_t cells1; uint64_t cells2; uint64_t slots1; uint64_t slots2; uint each1; uint each2;
+} p;
+const uint STEPS = 16;
+
+void main() {
+    const uint job = gl_WorkGroupID.y * 3, cell = p.held.job[job], slot = p.held.job[job + 1], back = p.held.job[job + 2];
+    const uint first = p.each1 / 16, all = first + p.each2 / 16;
+    const uint start = gl_WorkGroupID.x * 64 * STEPS + gl_SubgroupInvocationID;
+    Part far1 = Part(p.cells1 + uint64_t(cell) * p.each1), far2 = Part(p.cells2 + uint64_t(cell) * p.each2);
+    Part back1 = Part(p.cells1 + uint64_t(back - 1) * p.each1), back2 = Part(p.cells2 + uint64_t(back - 1) * p.each2);
+    Part near1 = Part(p.slots1 + uint64_t(slot) * p.each1), near2 = Part(p.slots2 + uint64_t(slot) * p.each2);
+    uvec4 go[STEPS], come[STEPS];
+    // what goes is loaded first, and on its way before the far loads arrive
+    if (back > 0) [[unroll]] for (uint i = 0; i < STEPS; i++) {
+        const uint at = start + i * 64;
+        if (at < first) go[i] = near1.v[at];
+        else if (at < all) go[i] = near2.v[at - first];
+    }
+    // all loads on the way at once: the bus is far
+    [[unroll]] for (uint i = 0; i < STEPS; i++) {
+        const uint at = start + i * 64;
+        if (at < first) come[i] = far1.v[at];
+        else if (at < all) come[i] = far2.v[at - first];
+    }
+    if (back > 0) [[unroll]] for (uint i = 0; i < STEPS; i++) {
+        const uint at = start + i * 64;
+        if (at < first) back1.v[at] = go[i];
+        else if (at < all) back2.v[at - first] = go[i];
+    }
+    [[unroll]] for (uint i = 0; i < STEPS; i++) {
+        const uint at = start + i * 64;
+        if (at < first) near1.v[at] = come[i];
+        else if (at < all) near2.v[at - first] = come[i];
+    }
+}

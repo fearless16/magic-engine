@@ -1,0 +1,98 @@
+#version 460
+// Finds a slot on the GPU for every expert that a pass needs: the ones used
+// longest ago make room.  Where an expert lies never changes what it says, so
+// this may depend on other rows and passes.  One workgroup.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "experts.glsl"
+#include "held.glsl"
+layout(constant_id = 0) const uint PARTS = 4; // 64 slots each
+layout(push_constant, scalar) uniform P {
+    RwPlan plan; Held held; uint64_t cells1; uint64_t cells2; uint64_t slots1; uint64_t slots2;
+    uint each1; uint each2; uint slots; uint pieces;
+} p;
+// marks a copy that this pass still reads
+const uint BUSY = 0x80000000u;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint now = p.held.clock + 1, n = p.plan.args[2];
+    // slot lane + 64 i: when it was used, and its copy
+    uint v[PARTS], c[PARTS];
+    [[unroll]] for (uint i = 0; i < PARTS; i++) {
+        const bool own = lane + i * 64 < p.slots;
+        v[i] = own ? p.held.used[lane + i * 64] : 0xffffffffu;
+        c[i] = own ? p.held.copy[lane + i * 64] : 0;
+    }
+    // what is here already must not make room for the others
+    for (uint z = 0; z < n; z++) {
+        const uint at = p.held.place[p.plan.experts[z]];
+        if (at < CELL && at % 64 == lane) v[at / 64] = now;
+    }
+    uint jobs = 0, direct = 0;
+    for (uint z = 0; z < n; z++) {
+        const uint e = p.plan.experts[z];
+        uint at = subgroupBroadcastFirst(p.held.place[e]);
+        if (at >= CELL) {
+            const uint cell = at - CELL;
+            uint oldest = v[0];
+            [[unroll]] for (uint i = 1; i < PARTS; i++) oldest = min(oldest, v[i]);
+            oldest = subgroupMin(oldest);
+            uint mine = 0xffffffffu;
+            [[unroll]] for (int i = int(PARTS) - 1; i >= 0; i--) if (v[i] == oldest) mine = lane + i * 64;
+            const uint slot = subgroupMin(mine);
+            uint copy = subgroupMax(slot % 64 == lane ? c[slot / 64] : 0), write = 0;
+            bool room = oldest < now;
+            if (room && copy == 0) {
+                // the copy of the expert used last goes: that one stays longest
+                uint last = 0;
+                [[unroll]] for (uint i = 0; i < PARTS; i++) if (c[i] - 1 < BUSY - 1) last = max(last, v[i] + 1);
+                last = subgroupMax(last);
+                room = last > 0;
+                if (room) {
+                    uint from = 0xffffffffu;
+                    [[unroll]] for (int i = int(PARTS) - 1; i >= 0; i--) if (c[i] - 1 < BUSY - 1 && v[i] + 1 == last) from = lane + i * 64;
+                    from = subgroupMin(from);
+                    write = subgroupMax(from % 64 == lane ? c[from / 64] : 0);
+                    if (from % 64 == lane) c[from / 64] = 0;
+                    copy = write;
+                }
+            }
+            if (!room) {
+                direct++;
+                if (lane == 0) {
+                    p.plan.at[z] = p.cells1 + uint64_t(cell) * p.each1;
+                    p.plan.at[512 + z] = p.cells2 + uint64_t(cell) * p.each2;
+                }
+                continue;
+            }
+            if (slot % 64 == lane) {
+                v[slot / 64] = now;
+                c[slot / 64] = (cell + 1) | BUSY;
+            }
+            if (lane == 0) {
+                p.held.place[p.held.who[slot]] = CELL + copy - 1;
+                p.held.who[slot] = e;
+                p.held.place[e] = slot;
+                p.held.job[jobs * 3] = cell;
+                p.held.job[jobs * 3 + 1] = slot;
+                p.held.job[jobs * 3 + 2] = write;
+            }
+            jobs++;
+            at = slot;
+        }
+        if (lane == 0) {
+            p.plan.at[z] = p.slots1 + uint64_t(at) * p.each1;
+            p.plan.at[512 + z] = p.slots2 + uint64_t(at) * p.each2;
+        }
+    }
+    [[unroll]] for (uint i = 0; i < PARTS; i++) if (lane + i * 64 < p.slots) {
+        p.held.used[lane + i * 64] = v[i];
+        p.held.copy[lane + i * 64] = c[i] & ~BUSY;
+    }
+    if (lane == 0) {
+        p.held.args[0] = p.pieces; p.held.args[1] = jobs; p.held.args[2] = 1;
+        p.held.clock = now;
+        p.held.asked += n; p.held.missed += jobs; p.held.direct += direct;
+    }
+}

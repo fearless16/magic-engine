@@ -36,12 +36,15 @@ Order of work:
 
 ## Matrix cores (`matmul_f16.comp`), measured on the R9700
 
-- They reach 125 T mult/s in int8 and about 66 in f16; dot products stop near 23 for Q4_K.
+- They reach 125 T mult/s in int8 and about 66 in f16; dot products stop near 23 for Q4_K. Multiplications alone, without loads (E55): 174 and 87. int8 still loses on Q4_K, because every 32 columns need a scale outside the cores.
 - 16 rows cost the same as one, 32 rows 1.2x, 64 rows 1.8x on Glimmer. Passes are filled up to a multiple of 16.
 - Store x in blocks of 16 rows by 16 columns. Row after row costs a third of the speed.
 - Which lane holds which element is up to the driver. `owner.comp` checks it at start; without a match the engine uses the dot-product kernel. Keep that fallback working.
 - Measured on the R9700, 32 lanes, 16x16: of a left factor, lane `r + 16h` owns **row** `r`, columns `8h..8h+7`. Of a right factor and of a result it owns **column** `r`, rows `8h..8h+7`. The two are not the same; `owner.comp` checks all three.
-- Attention over a long text (`attn_cm.comp`) runs here too: 64 rows over 12000 positions took 0.27 ms per layer instead of 2.2. Which positions go there depends only on the row's own position (`far.glsl`), so guessing cannot change a bit.
+- Attention over a long text (`far_score.comp`, then `far_sum.comp`) runs here too. Which positions go there depends only on the row's own position (`far.glsl`), so guessing cannot change a bit.
+- An f32 product that becomes an f16 is rounded once or twice, as the driver likes, and pipelines with other row counts get other last bits. `precise` does not help. Multiply in f16 from the start (`far_sum.comp`).
+- The order of the workgroups decides how fast memory is. A dispatch that walks through the whole text for one head first takes 128 to 512 bytes out of every 2 KB and keeps few memory channels busy. Heads belong in x and the text in y, so that all heads of a position run together: 3113 to 1607 us for one layer at 110,000 tokens (*measured*, `long_attention_speed`).
+- After changing the size of a part (`SEG`): does a test still cross its border, and does a buffer sized for the old one still hold a model with 40 or 64 heads?
 - The driver crashes while it compiles a shader with two products if the loop around the second is unrolled, or if matrices live on across a barrier. Copy a matrix into plain floats right after its loop.
 - No table lookups in the inner loop: the driver works them out lane by lane. The 16 values of IQ4 as a rounded curve on two packed f16 took its experts from 64 to 36 us (floor 32).
 - Weights within the last 64 MB read come from the cache of the GPU at about 1900 GB/s, 3 times the memory. A pass never sees that, a careless stopwatch does.
@@ -55,6 +58,7 @@ Order of work:
 |---|---|
 | Round with `v + 1536 - 1536` in an expression that is not `precise` to its last step | The driver leaves the rounding out. The kernel was fast and IQ4 weights were off by one step |
 | Assume a small slow kernel waits for loads | The delta nets do not: loading 8 rows ahead made 16 rows go from 1.75 to 3.04 ms. Their cost is 16 `subgroupAdd` per row. Take out the loads, then the sums, and time both before rewriting |
+| Give a kernel that lives from many groups at once 20 KB of shared memory, or many more registers | Fewer groups fit on a compute unit. The same states of the delta nets, 32 rows of a chain: in shared memory +5.4 ms per pass, in registers +2.8, in GPU memory +0.3 (E58) |
 | Read a list again for every winner you take from it | The first `choose.comp` did, and cost 1.0 ms per pass. Keep the few best of each lane while reading once (`best.glsl`): 0.05 ms |
 | Pass per-block data through shared memory next to the matrix cores | Weights that way: 32 T. Results that way: 11 T. Unpack in registers and let the f32 sums stay in the matrix |
 | Write a timestamp after the barrier | The time lands on the next step, and you optimise the wrong one |

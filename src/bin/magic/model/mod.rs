@@ -4,6 +4,7 @@
 
 mod dense;
 mod dflash;
+mod kept;
 mod park;
 mod qwen4;
 
@@ -11,12 +12,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use kept::{Saved, Shelf};
+
 use crate::gpu::{Cmd, Gpu, Steps, profile};
 use crate::guess::Draft;
 use crate::loader::gguf::{GgufFileIndex, scan_gguf};
 use crate::rows::{MAX_ROWS, Sampling, chain};
 use crate::vision::{Album, View};
-use crate::weights::invalid;
+use crate::weights::{Source, invalid};
 
 /// Tokens between the places a long text can be cut back to.
 const EVERY: usize = 8192;
@@ -37,6 +40,9 @@ pub struct Facts {
     pub drafts: bool,
     /// Cutting the text anywhere costs next to nothing.
     pub rewinds: bool,
+    /// Weights come from system memory as the text needs them, so the time of
+    /// a pass depends on the text.
+    pub fetches: bool,
 }
 
 /// A text and the exact model that continues it.
@@ -56,6 +62,18 @@ pub trait Model: Send {
     /// next token after each row.  `parents[i]` is an earlier row or `ROOT`.
     fn forward(&mut self, tokens: &[u32], parents: &[usize], sm: Sampling) -> io::Result<Vec<u32>>;
 
+    /// Reads a chain that stays: `forward` and `commit` when nobody asks what
+    /// the model says after these rows.
+    fn swallow(&mut self, tokens: &[u32]) -> io::Result<()> {
+        self.forward(tokens, &chain(tokens.len()), Sampling::default())?;
+        self.commit(tokens, &(0..tokens.len()).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// These tokens will probably be read right after the next pass, one after
+    /// the other.  Only a hint: the model may look them up while the GPU works.
+    fn expect(&mut self, _tokens: &[u32]) {}
+
     /// Keep `rows` of the last pass, in this order, as part of the text.
     fn commit(&mut self, tokens: &[u32], rows: &[usize]);
 
@@ -73,6 +91,13 @@ pub trait Model: Send {
         Ok(None)
     }
 
+    /// If the GPU holds only some of the experts: how many the passes since the
+    /// last call needed, how many of these were brought in, and how many were
+    /// read from system memory in place.
+    fn moved(&self) -> Option<[u64; 3]> {
+        None
+    }
+
     /// The pictures in the text, if this model can see any.
     fn album(&self) -> Option<&Album> {
         None
@@ -87,8 +112,14 @@ pub trait Model: Send {
     /// The text will probably be cut back to where it ends now.
     fn remember(&mut self) {}
 
+    /// Other chats have the text up to these places too, so new ones will
+    /// probably start by cutting it there.
+    fn hold(&mut self, _places: Vec<usize>) {}
+
     /// Sets a copy of the text aside in system memory; the text stays.  A
-    /// copy of a start of it is replaced, and the oldest go if memory is short.
+    /// copy of a start of it is replaced if the new one can be cut back to it;
+    /// if memory is short, copies that a newer one nearly holds go first, then
+    /// the oldest.
     /// Copy `keep` is wanted next: it never goes, and is the newest of the old
     /// ones afterwards.
     fn park(&mut self, _keep: Option<usize>) -> io::Result<()> {
@@ -109,6 +140,17 @@ pub trait Model: Send {
         Ok(())
     }
 
+    /// Writes the text to the disk, where another process finds it; the text
+    /// stays.  `stop` is asked between the writes.
+    fn keep(&mut self, _shelf: &mut Shelf, _stop: &mut dyn FnMut() -> bool) -> io::Result<Saved> {
+        Ok(Saved::Unfit)
+    }
+
+    /// The text becomes what kept chat `i` has left of its first `n` tokens.
+    fn recall(&mut self, _shelf: &Shelf, _i: usize, _n: usize) -> io::Result<()> {
+        Err(invalid("this model keeps no chats"))
+    }
+
     /// Work for the background.  Call once, after the pass times have been measured.
     fn warm(&self) -> io::Result<()> {
         Ok(())
@@ -117,25 +159,35 @@ pub trait Model: Send {
     /// Runs a plain chain of tokens after the committed text and keeps it.
     /// Returns the model's next token after each one.
     fn feed(&mut self, tokens: &[u32], sm: Sampling) -> io::Result<Vec<u32>> {
-        self.feed_while(tokens, sm, &|| true)
+        self.feed_while(tokens, sm, true, &|_| true)
     }
 
-    /// The same, but asks `go_on` before every pass and ends early when it says
-    /// no.  What was fed until then is part of the text.
-    fn feed_while(&mut self, tokens: &[u32], sm: Sampling, go_on: &dyn Fn() -> bool) -> io::Result<Vec<u32>> {
-        let mut next = Vec::with_capacity(tokens.len());
+    /// The same, but asks `go_on` before every pass, with the length of the
+    /// text by then, and ends early when it says no.  What was fed until then
+    /// is part of the text.  Not `all`: returns only what the model says after
+    /// the last of these tokens, or nothing if it did not get there.
+    fn feed_while(&mut self, tokens: &[u32], sm: Sampling, all: bool, go_on: &dyn Fn(usize) -> bool) -> io::Result<Vec<u32>> {
+        let mut next = Vec::new();
         for (i, ch) in tokens.chunks(MAX_ROWS).enumerate() {
-            if !go_on() {
+            if !go_on(self.text().len()) {
                 break;
             }
             // the next request most likely starts with the same prompt, or
             // goes back somewhere inside it
             let past = self.text().len();
-            if (i + 1) * MAX_ROWS >= tokens.len() || past / EVERY != (past + ch.len()) / EVERY {
+            let last = (i + 1) * MAX_ROWS >= tokens.len();
+            if last || past / EVERY != (past + ch.len()) / EVERY {
                 self.remember();
             }
-            next.extend(self.forward(ch, &chain(ch.len()), sm)?);
+            let end = (i * MAX_ROWS) + ch.len();
+            self.expect(&tokens[end..tokens.len().min(end + MAX_ROWS)]);
+            if !all && !last {
+                self.swallow(ch)?;
+                continue;
+            }
+            let says = self.forward(ch, &chain(ch.len()), sm)?;
             self.commit(ch, &(0..ch.len()).collect::<Vec<_>>());
+            next.extend(&says[if all { 0 } else { ch.len() - 1 }..]);
         }
         self.remember();
         Ok(next)
@@ -156,6 +208,8 @@ struct Plan {
     /// 0: the usual one, `usize::MAX`: as much as possible
     ctx: usize,
     drafter: Option<PathBuf>,
+    /// experts per layer that the GPU holds; None: as many as fit
+    held: Option<usize>,
     /// bytes of the encoder of pictures, (weights, work); zeros: there is none
     eyes: (u64, u64),
 }
@@ -167,6 +221,9 @@ struct Family {
     supports: fn(&GgufFileIndex) -> Result<(), String>,
     /// It can take pictures.
     sees: bool,
+    /// It guesses with a layer of its own, which a newer file may replace, and
+    /// not with a drafter.
+    own_layer: bool,
     load: fn(Plan) -> io::Result<Box<dyn Model>>,
 }
 
@@ -188,11 +245,19 @@ pub fn sees(idx: &GgufFileIndex) -> bool {
     family(idx).is_ok_and(|f| f.sees)
 }
 
+/// Does the model guess with a layer of its own, and not with a drafter?
+pub fn own_layer(idx: &GgufFileIndex) -> bool {
+    family(idx).is_ok_and(|f| f.own_layer)
+}
+
 /// `eyes`: what the encoder of pictures will need, see `Plan`.
-pub fn load(path: &Path, ctx: usize, drafter: Option<&Path>, eyes: (u64, u64)) -> io::Result<Box<dyn Model>> {
+pub fn load(path: &Path, ctx: usize, held: Option<usize>, drafter: Option<&Path>, eyes: (u64, u64)) -> io::Result<Box<dyn Model>> {
+    // the model may come in several files, and any of them may hold what we
+    // do not know
+    family(&Source::open(path, scan_gguf(path)?)?.idx).map_err(invalid)?;
     let idx = scan_gguf(path)?;
     let f = family(&idx).map_err(invalid)?;
-    (f.load)(Plan { path: path.into(), idx, ctx, drafter: drafter.map(Path::to_path_buf), eyes })
+    (f.load)(Plan { path: path.into(), idx, ctx, drafter: drafter.map(Path::to_path_buf), held, eyes })
 }
 
 /// A buffer that holds these many recorded passes, by what they are for.

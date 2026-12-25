@@ -6,7 +6,7 @@ Needs a 64-bit Windows PC, Rust, and a GPU with a current Vulkan 1.3 driver. Not
 cargo install --path . --bin magic --locked
 ```
 
-Put `.gguf` files in `~/models`, then:
+Put `.gguf` files in `~/models`, or in folders inside it, then:
 
 ```powershell
 magic
@@ -20,7 +20,10 @@ magic chat qwen3-0.6b
 magic run qwen3-0.6b "Why is the sky blue?"
 magic serve qwen3-0.6b --port 9000
 magic bench qwen3-0.6b
+magic bench qwen3-0.6b long book.txt
 ```
+
+The last one shows how reading and writing slow down as a chat gets longer.
 
 In `magic chat` Enter sends, and Enter stops an answer that is being written. Several lines pasted at once are one message. `/new` starts over, `/bye` ends.
 
@@ -39,6 +42,10 @@ ctx    = max
 `magic help` lists all of them. `magic` uses the file in the current folder, otherwise the one in your home folder (`C:\Users\<you>\magic.ini`), and says which one it read. `--config <file>` names another. An option on the command line counts more than the file, and a mistake in the file is an error with its line number.
 
 `temp`, `max` and `think` also hold for the server, for requests that do not say anything else. `think` is `no`, `low`, `medium`, `high`, `xhigh`, or `yes` for what the model's makers use.
+
+`progress = yes` helps with clients that show nothing while a long prompt is read: after 5 seconds a stream then says how far the reading is, as a thought that is no part of the answer (`no`).
+
+`keep` is how many GB of long chats the server keeps on the disk (`30`), so that a chat of yesterday goes on without being read again. They lie in `.magic\chats` in your home folder, **with their text in plain form, not encrypted**; the oldest go first when the room is used up. `keep = 0` keeps none and leaves those already there; delete the folder while magic is not running to be rid of them. Chats with pictures are not kept, and a new version of magic reads each chat once more.
 
 ## Coding with it
 
@@ -174,8 +181,9 @@ Every answer has `timings`, by the names llama.cpp uses. In a stream they come w
 | Architecture | Weights | Speed for one chat (measured) |
 |---|---|---|
 | `qwen3` | Q8_0 | 0.6B: 774 tok/s free chat, 1584 tok/s code edit |
-| `qwen4exp` | Q4_K_M | Qwen4-35B-A3B: 187 tok/s free chat, 228 tok/s code edit. Reads a prompt at about 1400 tok/s |
-| `qwen35` | Q4_K_M | RVN 27B: 84 tok/s free chat, 171 tok/s code edit, with the layer that guesses inside its file. Reads a prompt at about 740 tok/s. No pictures yet; a system message is allowed at the start only |
+| `qwen4exp` | Q4_K_M | Qwen4-35B-A3B: 187 tok/s free chat, 228 tok/s code edit. Reads a prompt at about 1400 tok/s. Still writes 87 tok/s without guesses at 128,000 tokens |
+| `qwen4exp` | Q2_0 | Qwen3.8-Flash-Next 125B (66 GB, needs 64 GB of RAM): 73 to 77 tok/s free chat. No pictures |
+| `qwen35` | Q4_K_M, Q6_K | RVN 27B (Q4_K_M): 85 tok/s free chat, 171 tok/s code edit, with the layer that guesses inside its file. Qwen3.8-27B (Q6_K): 68 tok/s free chat. Reads a prompt at about 740 tok/s. No pictures yet; a system message is allowed at the start only |
 | `muse-glimmer` | Q4_K | 30B: 80 tok/s free chat, 213 tok/s code edit, with its DFlash file |
 
 Put a `dflash-*.gguf` file next to its model and it is used by itself. It changes the speed, never the text.

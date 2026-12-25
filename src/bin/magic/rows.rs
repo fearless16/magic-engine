@@ -14,6 +14,57 @@ pub fn chain(n: usize) -> Vec<usize> {
     (0..n).map(|i| if i == 0 { ROOT } else { i - 1 }).collect()
 }
 
+/// One step of a `walk`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Visit {
+    pub row: usize,
+    /// What it goes on from, if not from the row visited before it.
+    pub from: Option<Start>,
+    /// Place where what is known after it has to be kept for later visits.
+    pub keep: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    Text,
+    Place(usize),
+}
+
+/// Places that a `walk` over `MAX_ROWS` rows needs at most: every one that is
+/// in use more than doubles the rows there have to be.
+pub const PLACES: usize = MAX_ROWS.ilog2() as usize - 1;
+
+/// An order to visit a tree of rows in, for something that is carried from row
+/// to row: each row once, after its parent.  The largest branch comes last,
+/// when what its parent left is no longer needed by another.
+pub fn walk(parents: &[usize]) -> Vec<Visit> {
+    let mut kids = vec![Vec::new(); parents.len() + 1];
+    let mut size = vec![1usize; parents.len()];
+    for (i, &p) in parents.iter().enumerate().rev() {
+        kids[if p == ROOT { parents.len() } else { p }].push(i);
+        if p != ROOT {
+            size[p] += size[i];
+        }
+    }
+    kids.iter_mut().for_each(|k| k.sort_by_key(|&i| size[i]));
+    let mut out = Vec::with_capacity(parents.len());
+    // still to visit, next one last, each with the first free place
+    let mut open: Vec<(usize, Option<Start>, usize)> = Vec::new();
+    let branch = |of: usize, left: Start, free: usize, open: &mut Vec<_>| {
+        let held = matches!(left, Start::Place(_)) as usize;
+        for (n, &i) in kids[of].iter().enumerate().rev() {
+            let last = n + 1 == kids[of].len();
+            open.push((i, (n > 0).then_some(left), if last { free } else { free + held }));
+        }
+    };
+    branch(parents.len(), Start::Text, 0, &mut open);
+    while let Some((row, from, free)) = open.pop() {
+        out.push(Visit { row, from, keep: (kids[row].len() > 1).then_some(free) });
+        branch(row, Start::Place(free), free, &mut open);
+    }
+    out
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Sampling {
     /// 0 picks the most likely token.
@@ -81,6 +132,49 @@ pub fn median_ms(skip: usize, n: usize, mut run: impl FnMut() -> io::Result<()>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Carries the path itself from row to row, as the kernel carries a state.
+    #[test]
+    fn a_walk_brings_every_row_its_own_path() {
+        let mut rng = 7u32;
+        let mut next = |n: usize| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 8) as usize % n
+        };
+        let mut trees = vec![vec![], vec![ROOT], chain(MAX_ROWS), vec![ROOT; MAX_ROWS], (0..MAX_ROWS).map(|i| if i == 0 { ROOT } else { (i - 1) / 2 }).collect()];
+        for n in 2..=MAX_ROWS {
+            for near in [2, 5, n] {
+                trees.push((0..n).map(|i| if i == 0 || next(9) == 0 { ROOT } else { i - 1 - next(i.min(near)) }).collect());
+            }
+        }
+        let mut most = 0;
+        for parents in &trees {
+            let (mut now, mut places) = (Vec::new(), vec![None; PLACES]);
+            let mut seen = vec![false; parents.len()];
+            for v in walk(parents) {
+                match v.from {
+                    None => {}
+                    Some(Start::Text) => now.clear(),
+                    Some(Start::Place(k)) => now = Option::clone(&places[k]).expect("something is kept there"),
+                }
+                now.push(v.row);
+                let mut path = vec![v.row];
+                while parents[path[path.len() - 1]] != ROOT {
+                    path.push(parents[path[path.len() - 1]]);
+                }
+                path.reverse();
+                assert_eq!(now, path, "row {} of {parents:?}", v.row);
+                assert!(!std::mem::replace(&mut seen[v.row], true), "row {} twice", v.row);
+                if let Some(k) = v.keep {
+                    most = most.max(k + 1);
+                    places[k] = Some(now.clone());
+                }
+            }
+            assert!(seen.iter().all(|&s| s), "a row is missing of {parents:?}");
+        }
+        // 63 rows in halves after one need all of them
+        assert_eq!(most, PLACES);
+    }
 
     /// 1 / temperature is infinite below 3e-39, and logits times that are no
     /// numbers any more: every token would look equally good.

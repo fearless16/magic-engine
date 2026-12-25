@@ -2,7 +2,10 @@
 // Gated delta net.  The state of a head is a 128 x 128 matrix whose rows never
 // touch each other, so a subgroup keeps R of them in registers and walks
 // through all rows of the pass: exactly the arithmetic of one token at a time,
-// for any tree of guesses, with the state read once.
+// for any tree of guesses, with the state read once.  Where the tree branches
+// it writes the state to a place in memory, so every row is taken in only once.
+// Not to shared memory or more registers: both leave room for fewer groups on a
+// compute unit, and 32 rows of RVN took 5.4 and 2.8 ms longer.
 // One workgroup per (value head, R state rows).
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
@@ -14,6 +17,7 @@ layout(push_constant, scalar) uniform P {
     F32 kv;       // [slot][keys, values, forget, beta]
     RwF32 o;      // [row][values]
     Past ps;
+    RwF32 left;   // [place][head][128][128]
     uint nk; uint nv; uint rows;
 } p;
 
@@ -37,27 +41,32 @@ void take(uint slot) {
     }
 }
 
+void load(RwF32 from, uint at) {
+    [[unroll]] for (uint r = 0; r < R; r++) s[r] = vec2(from.v[at + r * 128], from.v[at + r * 128 + 1]);
+}
+
+void store(RwF32 to, uint at) {
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        to.v[at + r * 128] = s[r].x;
+        to.v[at + r * 128 + 1] = s[r].y;
+    }
+}
+
 void main() {
     const uint lane = gl_SubgroupInvocationID;
     head = gl_WorkGroupID.x;
     first = gl_WorkGroupID.y * R;
     const uint at = (head * 128 + first) * 128 + lane * 2;
-    [[unroll]] for (uint r = 0; r < R; r++) s[r] = vec2(p.state.v[at + r * 128], p.state.v[at + r * 128 + 1]);
+    const uint place = p.nv * 128 * 128;
+    load(p.state, at);
     for (uint i = 0; i < p.ps.kept; i++) take(p.ps.keep[i]);
-    if (p.ps.kept > 0)
-        [[unroll]] for (uint r = 0; r < R; r++) {
-            p.state.v[at + r * 128] = s[r].x;
-            p.state.v[at + r * 128 + 1] = s[r].y;
-        }
-    const vec2 text[R] = s;
-    for (uint t = 0; t < p.rows; t++) {
-        const uint parent = p.ps.parent[t];
-        if (t > 0 && parent != t - 1) {
-            // another branch: start again from the text
-            s = text;
-            for (uint i = 0; i < p.ps.depth[t]; i++) take(p.ps.own[p.ps.path[t * 64 + i]]);
-        }
+    if (p.ps.kept > 0) store(p.state, at);
+    for (uint i = 0; i < p.rows; i++) {
+        const uint t = p.ps.order[i], from = p.ps.from[i], save = p.ps.save[i];
+        if (from == PLACES) load(p.state, at);
+        else if (from != NONE) load(p.left, from * place + at);
         take(p.ps.own[t]);
+        if (save != NONE) store(p.left, save * place + at);
         const uint q0 = (t * p.nk + head % p.nk) * 128 + lane * 2;
         const vec2 q = vec2(p.q.v[q0], p.q.v[q0 + 1]);
         [[unroll]] for (uint r = 0; r < R; r++) {
@@ -66,4 +75,5 @@ void main() {
             if (lane == 0) p.o.v[(t * p.nv + head) * 128 + first + r] = a / sqrt(128.0);
         }
     }
+    if (p.ps.stay > 0) store(p.state, at);
 }

@@ -19,15 +19,21 @@ pub struct Settings {
     pub port: u16,
     /// 0: what suits the model, `usize::MAX`: as much as possible.
     pub ctx: usize,
+    /// Experts per layer that the GPU holds; None: as many as fit.
+    pub experts: Option<usize>,
     pub temp: Option<f32>,
     pub max: Option<usize>,
     /// None: as much as the model's makers advise.
     pub think: Option<Effort>,
+    /// The server shows the reading of a long prompt as a thought.
+    pub progress: bool,
+    /// Bytes on the disk for the chats of the server; 0: none are kept.
+    pub keep: u64,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { model: None, models: Vec::new(), host: "127.0.0.1".into(), port: 8111, ctx: 0, temp: None, max: None, think: None }
+        Settings { model: None, models: Vec::new(), host: "127.0.0.1".into(), port: 8111, ctx: 0, experts: None, temp: None, max: None, think: None, progress: false, keep: 30 << 30 }
     }
 }
 
@@ -56,6 +62,12 @@ const ALL: &[Setting] = &[
         put: |s, v| fill(&mut s.ctx, if v == "max" { usize::MAX } else { v.parse().ok().filter(|&n| n >= 256)? }),
     },
     Setting {
+        name: "experts",
+        value: "<n>",
+        help: "experts per layer of a mixture that the GPU holds, 8 or more; the others stay in system memory (as many as fit), or `all`",
+        put: |s, v| fill(&mut s.experts, Some(if v == "all" { usize::MAX } else { v.parse().ok().filter(|&n| n >= 8)? })),
+    },
+    Setting {
         name: "temp",
         value: "<x>",
         help: "temperature, 0 to 10 (`run`: 0, else as the model's makers advise)",
@@ -67,6 +79,18 @@ const ALL: &[Setting] = &[
         value: "<how much>",
         help: "no, low, medium, high, xhigh, or yes for the model's usual; --no-think is short for no",
         put: |s, v| fill(&mut s.think, if v == "yes" { None } else { Some(Effort::named(if v == "no" { "off" } else { v })?) }),
+    },
+    Setting {
+        name: "progress",
+        value: "<yes|no>",
+        help: "show the reading of a long prompt as a thought, for clients that show nothing else (no)",
+        put: |s, v| fill(&mut s.progress, match v { "yes" => true, "no" => false, _ => return None }),
+    },
+    Setting {
+        name: "keep",
+        value: "<GB>",
+        help: "most GB in .magic/chats in your home folder, where the server keeps long chats so that a new start need not read them again (30), or 0 for none",
+        put: |s, v| fill(&mut s.keep, v.parse::<u64>().ok().filter(|&n| n <= 1 << 20)? << 30),
     },
 ];
 
@@ -137,7 +161,7 @@ impl Line {
             s.read(&text, file.parent().unwrap_or(Path::new(""))).map_err(named)?;
             eprintln!("settings from {}", file.display());
         }
-        if let Some(dirs) = std::env::var_os("MAGIC_MODELS") {
+        if let Some(dirs) = std::env::var_os("MAGIC_MODELS").filter(|d| !d.is_empty()) {
             s.models = std::env::split_paths(&dirs).collect();
         }
         for (setting, value) in &self.options {
@@ -171,6 +195,11 @@ impl Settings {
         Ok(())
     }
 
+    /// The folder of the kept chats, if any are to be kept.
+    pub fn chats(&self) -> Option<PathBuf> {
+        home().filter(|_| self.keep > 0).map(|h| h.join(".magic").join("chats"))
+    }
+
     /// Where to look for models, in this order.
     pub fn folders(&self) -> Vec<PathBuf> {
         self.models.iter().cloned().chain(home().map(|h| h.join("models"))).chain([PathBuf::from("models")]).collect()
@@ -188,14 +217,15 @@ mod tests {
 
     #[test]
     fn a_file_says_the_same_as_options() {
-        let file = read("\u{feff}# mine\r\n\r\nmodel = glimmer\r\nport=9000\r\n ctx = max\r\n; more\r\ntemp = 0.7\r\nmax = 50\r\nthink = no\r\nhost = ::1\r\n").unwrap();
+        let file = read("\u{feff}# mine\r\n\r\nmodel = glimmer\r\nport=9000\r\n ctx = max\r\n; more\r\ntemp = 0.7\r\nmax = 50\r\nthink = no\r\nprogress = yes\r\nkeep = 5\r\nhost = ::1\r\n").unwrap();
         let mut line = Settings::default();
-        let words = "chat --model glimmer --port 9000 --ctx max --temp 0.7 --max 50 --no-think --host ::1";
+        let words = "chat --model glimmer --port 9000 --ctx max --temp 0.7 --max 50 --no-think --progress yes --keep 5 --host ::1";
         let l = Line::read(words.split(' ').map(String::from)).unwrap();
         l.options.iter().for_each(|(s, v)| s.set(&mut line, v).unwrap());
         assert_eq!(file, line);
         assert_eq!(l.words, ["chat"]);
-        assert_eq!((file.port, file.ctx, file.think), (9000, usize::MAX, Some(Effort::Off)));
+        assert_eq!((file.port, file.ctx, file.think, file.progress, file.keep), (9000, usize::MAX, Some(Effort::Off), true, 5 << 30));
+        assert!(file.chats().is_some_and(|c| c.ends_with(".magic/chats")) && read("keep = 0").unwrap().chats().is_none());
     }
 
     #[test]
@@ -207,6 +237,8 @@ mod tests {
             ("temp = NaN", "temp"),
             ("temp = -1", "temp"),
             ("think = maybe", "think"),
+            ("progress = maybe", "progress"),
+            ("keep = -1", "keep"),
             ("model =", "model"),
             ("glimmer", "not `name = value`"),
             ("[server]", "not `name = value`"),

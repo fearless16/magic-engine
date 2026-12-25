@@ -10,12 +10,14 @@ macro_rules! spv {
 }
 pub(crate) use spv;
 
+mod find;
 mod mat;
 mod pass;
 mod pipes;
 mod tape;
 mod vk;
 
+pub use find::Finder;
 pub use mat::{Loader, Mat, Tall};
 pub use pass::{Pass, Slots};
 pub use pipes::{ADD, Acts, FIRST, Pipes, SECOND, STRETCH, WIDEST_HEAD, WRITE};

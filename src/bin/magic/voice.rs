@@ -23,6 +23,10 @@ pub struct Voice {
     tight: bool,
     to: String,
     thinking: bool,
+    /// Nothing of the present message was heard yet.
+    new: bool,
+    /// Something was said, something was thought.
+    before: [bool; 2],
 }
 
 impl Voice {
@@ -63,7 +67,7 @@ impl Voice {
             }
             Some([_, message, _]) if t == message => {
                 self.to += &self.utf.finish();
-                self.header = false;
+                (self.header, self.new) = (false, true);
                 let was = std::mem::replace(&mut self.thinking, self.to.contains("to=self"));
                 if was != self.thinking {
                     out(Said::Mark(if was { Mark::Thought } else { Mark::Think }));
@@ -99,6 +103,11 @@ impl Voice {
         if self.header {
             self.to += &s;
         } else if !s.is_empty() {
+            let before = std::mem::replace(&mut self.before[usize::from(self.thinking)], true);
+            // nothing else keeps two messages apart
+            if std::mem::take(&mut self.new) && before {
+                out(Said::Text("\n\n".into()));
+            }
             out(Said::Text(s));
         }
     }
@@ -252,7 +261,28 @@ mod tests {
             Piece::Text(s) if !thoughts => Some(s.as_str()),
             _ => None,
         }).collect::<String>();
-        assert_eq!((of(true), of(false)), ("onetwo".into(), "A <think>B".into()));
+        assert_eq!((of(true), of(false)), ("one\n\ntwo".into(), "A <think>\n\nB".into()));
+    }
+
+    /// Its messages are apart also when nothing else stands between them.
+    #[test]
+    fn messages_to_the_user_do_not_run_together() {
+        let tok = Gpt2BpeTokenizer::of_bytes(&["<|start|>", "<|message|>", "<|eom|>"]);
+        let answer = " to=self<|message|>one<|eom|><|start|>assistant to=self<|message|>two<|eom|><|start|>assistant to=commentary<|message|>I look.<|eom|><|start|>assistant to=user<|message|>Here.<|eom|><|start|>assistant to=self<|message|>three<|eom|><|start|>assistant to=user<|message|>Done.";
+        let got = hear_as(Style::Glimmer, &tok, &tokens(&tok, &[(false, answer)]), true);
+        assert_eq!(got, [thought("one\n\ntwo"), text("I look.\n\nHere."), thought("\n\nthree"), text("\n\nDone.")]);
+    }
+
+    /// Glimmer writes no white space of its own around its messages.
+    #[test]
+    fn white_space_of_glimmer_comes_back() {
+        let tok = Gpt2BpeTokenizer::of_bytes(&["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]);
+        let answer = tokens(&tok, &[(false, " to=self<|message|> hm\n<|eom|><|start|>assistant to=user<|message|>    x = 1\n")]);
+        let got = hear_as(Style::Glimmer, &tok, &answer, true);
+        assert_eq!(got, [thought(" hm\n"), text("    x = 1\n")]);
+        let prompt = |msgs: &[Message]| Style::Glimmer.prompt(&tok, msgs, &[], Effort::High).expect("prompt").tokens;
+        let want = [prompt(&[Message::user("hi")]), answer].concat();
+        assert!(prompt(&[Message::user("hi"), Message::assistant("    x = 1\n".into(), " hm\n".into())]).starts_with(&want));
     }
 
     /// What a client got and sends back gives the tokens the model wrote.

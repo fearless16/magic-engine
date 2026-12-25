@@ -1,0 +1,45 @@
+#version 460
+// Finds the rows of a large matrix whose products with x are largest from one
+// bit per weight: its sign.  One workgroup looks at 64 rows, which lie far
+// apart in the matrix, and hands on its best two for every row of x.
+// `rescore.comp` then does those that stay in the race exactly.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(constant_id = 0) const uint NT = 1; // rows of x
+layout(push_constant, scalar) uniform P {
+    U32 signs; F32 scale; U32x4 x; RwF32 best; OutU32 id;
+    uint words; uint rows; uint groups;
+} p;
+
+void main() {
+    const uint g = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID, row = lane * p.groups + g;
+    uint ones = 0, both[NT];
+    [[unroll]] for (uint t = 0; t < NT; t++) both[t] = 0;
+    for (uint j = 0; j < p.words; j += 8) {
+        uint s[8];
+        [[unroll]] for (uint k = 0; k < 8; k++) s[k] = p.signs.v[(g * p.words + j + k) * 64 + lane];
+        [[unroll]] for (uint k = 0; k < 8; k++) ones += bitCount(s[k]);
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            [[unroll]] for (uint k = 0; k < 8; k++) {
+                const uvec4 b = p.x.v[t * (p.words + 1) + j + k];
+                both[t] += bitCount(s[k] & b.x) + (bitCount(s[k] & b.y) << 1) + (bitCount(s[k] & b.z) << 2) + (bitCount(s[k] & b.w) << 3);
+            }
+        }
+    }
+    const float scale = row < p.rows ? p.scale.v[g * 64 + lane] : 0.0;
+    [[unroll]] for (uint t = 0; t < NT; t++) {
+        // sum of (2 s - 1) (u - 7.5)
+        const int twice = 4 * int(both[t]) - 2 * int(p.x.v[t * (p.words + 1) + p.words].x) - 30 * int(ones) + 15 * int(32 * p.words);
+        float v = row < p.rows ? scale * float(twice) : -3.4e38;
+        [[unroll]] for (uint k = 0; k < 2; k++) {
+            const float m = subgroupMax(v);
+            const uint id = subgroupMin(v == m ? row : 0xffffffffu);
+            if (subgroupElect()) {
+                const uint at = (t * p.groups + g) * 2 + k;
+                p.best.v[at] = m;
+                p.id.v[at] = id;
+            }
+            if (row == id) v = -3.4e38;
+        }
+    }
+}

@@ -7,7 +7,7 @@
 #include "common.glsl"
 // Which lane holds which element of a matrix?  The Vulkan spec leaves it to
 // the driver, so the engine asks once and compares with what matmul_f16 and
-// attn_cm need: left factor, right factor, result.
+// far_score.comp need: left factor, right factor, result.
 layout(push_constant, scalar) uniform P { F16 idx; OutU32 o; F32 wide; } p;
 void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;

@@ -3,10 +3,10 @@
 use std::io;
 
 use super::vk::{Buf, Cmd, Gpu, Place};
-use crate::weights::{Kind, LANES, Raw, f32_to_f16, interleave, interleave_rows, interleave_wide, invalid};
+use crate::weights::{Kind, LANES, Raw, f32_to_f16, interleave, interleave_rows, interleave_wide, invalid, wide_bytes};
 
 /// Subgroups a matmul should keep busy to reach full memory speed.
-const BUSY: usize = 512;
+const BUSY: usize = 2400;
 /// Weight rows per workgroup of matmul_f16.comp.
 const TEAM: usize = 16;
 
@@ -51,7 +51,7 @@ pub struct Tall {
 
 /// Asks the GPU how it spreads a 16x16 matrix over 32 lanes.  The Vulkan spec
 /// leaves that open.  matmul_f16.comp needs lane r + 16h to hold 8 neighbours of
-/// row r in the left factor (first answer); attn_cm.comp also needs it to hold
+/// row r in the left factor (first answer); far_score.comp also needs it to hold
 /// 8 neighbours of column r in the right factor and in the result (second).
 fn matrix_cores(gpu: &Gpu) -> io::Result<[bool; 2]> {
     if !gpu.matrix_cores {
@@ -87,7 +87,7 @@ pub struct Loader<'a> {
     up: Cmd,
     /// The GPU has matrix cores that work the way matmul_f16.comp needs.
     pub wide: bool,
-    /// Also the way attn_cm.comp needs.
+    /// Also the way far_score.comp and far_sum.comp need.
     pub far: bool,
     /// Where what it uploads goes.
     pub place: Place,
@@ -145,6 +145,19 @@ impl<'a> Loader<'a> {
             return Err(invalid(format!("a matrix of {rows} x {cols} does not fit the matrix cores")));
         }
         self.wide_mat(&interleave_rows(kind, count * rows, cols, row), kind, count, rows, cols)
+    }
+
+    /// As `cores`, but the first `near` matrices go into a buffer of their own
+    /// on the GPU, and the `Mat` holds the others, in system memory, and after
+    /// them copies of the first `copies`.
+    pub fn cores_apart<'b>(&mut self, kind: Kind, (count, near, copies): (usize, usize, usize), rows: usize, cols: usize, row: impl Fn(usize) -> Option<&'b [u8]> + Sync) -> io::Result<(Mat, Buf)> {
+        assert!(copies <= near && near < count && rows.is_multiple_of(LANES));
+        self.place = Place::Ram;
+        let far = self.cores(kind, count - near + copies, rows, cols, |r| row((near * rows + r) % (count * rows)));
+        self.place = Place::Vram;
+        let near = self.put(&interleave_rows(kind, near * rows, cols, &row))?;
+        self.weights += near.size - (copies * wide_bytes(kind, rows, cols)) as u64;
+        Ok((far?, near))
     }
 
     /// As `cores` for one matrix, but every row says its weight type: a new

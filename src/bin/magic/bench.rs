@@ -8,10 +8,12 @@ use crate::chat::{Effort, Message};
 use crate::decode::{Prompt, Stats};
 use crate::guess::{Draft, Guesser, Memory, Price, Tree, grow};
 use crate::json;
-use crate::rows::{ROOT, Sampling};
+use crate::rows::{MAX_ROWS, ROOT, Sampling};
 use crate::session::Session;
 
 const NEW: usize = 256;
+/// The same at every depth of a long text.
+const LONG_NEW: usize = 128;
 
 const CODE: &str = "fn total(items: &[Item]) -> f64 {\n    let mut sum = 0.0;\n    for item in items {\n        if item.price > 0.0 {\n            sum += item.price * item.count as f64;\n        }\n    }\n    sum\n}\n\nfn average(items: &[Item]) -> f64 {\n    if items.is_empty() {\n        return 0.0;\n    }\n    total(items) / items.len() as f64\n}\n\nfn largest(items: &[Item]) -> Option<&Item> {\n    let mut best: Option<&Item> = None;\n    for item in items {\n        if best.map_or(true, |b| item.price > b.price) {\n            best = Some(item);\n        }\n    }\n    best\n}";
 
@@ -134,13 +136,17 @@ fn both_ways(s: &mut Session, prompt: &Prompt, max: usize, sm: Sampling, sum: &m
         s.dec.guesses = if mode == 0 { 0 } else { most };
         s.dec.mem = Memory::default(); // nothing carried over between runs
         s.dec.model.truncate(0)?;
-        let st = s.dec.generate(prompt, max, sm, &|| true, |t, _| {
+        let st = s.dec.generate(prompt, max, sm, &|_| true, |t, _| {
             out[mode].push(t);
             true
         });
         s.dec.guesses = most;
         each[mode] = st?;
         sum[mode].add(&each[mode]);
+        if let Some([asked, came, direct]) = s.dec.model.moved() {
+            let of = |n: u64| 100.0 * n as f64 / asked.max(1) as f64;
+            println!("  {}: {asked} experts needed, {:.1}% brought in, {:.1}% read from system memory", ["plain", "guessed"][mode], of(came), of(direct));
+        }
     }
     Ok((out, each))
 }
@@ -182,7 +188,7 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
         let equal = ours == *p && c.long.is_none_or(|n| n == p.len());
         s.dec.model.truncate(0)?;
         let t = Instant::now();
-        let (_, picks) = s.dec.read(&whole, Sampling::default(), &|| true)?;
+        let (_, picks) = s.dec.read(&whole, Sampling::default(), true, &|_| true)?;
         let read = ids.len() as f64 / t.elapsed().as_secs_f64();
         let off: Vec<String> = (p.len()..ids.len()).filter(|&i| picks[i - 1] != ids[i]).map(|i| {
             let at = i - p.len();
@@ -224,6 +230,43 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
         return Err(io::Error::other("guessing changed the text"));
     }
     Ok(())
+}
+
+/// `magic bench <model> long <file>`: how fast a long text is read and, at
+/// each depth, written on, and where the time of a pass goes there.
+pub fn long(mut s: Session, file: &str) -> io::Result<()> {
+    let text = std::fs::read_to_string(file)?;
+    let mut ids = Vec::new();
+    s.words.encode_more(&text, &mut ids)?;
+    ids.truncate(s.dec.model.facts().ctx.saturating_sub(LONG_NEW + MAX_ROWS));
+    println!("\n{:>8}{:>12}{:>14}{:>12}{:>12}{:>16}", "tokens", "read", "64 rows", "plain", "guessed", "tokens per pass");
+    let mut done = 0;
+    let depths = (0..).map(|i| 2000usize << i).take_while(|&n| n < ids.len()).collect::<Vec<_>>();
+    for depth in depths.into_iter().chain([ids.len()]) {
+        let t = Instant::now();
+        s.dec.model.feed(&ids[done..depth], Sampling::default())?;
+        let read = (depth - done) as f64 / t.elapsed().as_secs_f64();
+        let whole: Prompt = ids[..depth].to_vec().into();
+        let most = s.dec.guesses;
+        let mut each = [Stats::default(); 2];
+        for (mode, st) in each.iter_mut().enumerate() {
+            s.dec.guesses = if mode == 0 { 0 } else { most };
+            let made = s.dec.generate(&whole, LONG_NEW, Sampling::default(), &|_| true, |_, _| true);
+            s.dec.guesses = most;
+            *st = made?;
+            s.dec.model.truncate(depth - 1)?;
+        }
+        let left = s.dec.model.text().len();
+        s.dec.model.feed(&ids[left..depth], Sampling::default())?;
+        let [plain, fast] = each;
+        println!("{depth:>8}{read:>8.0} t/s{:>11.1} ms{:>8.0} t/s{:>8.0} t/s{:>16.2}", s.dec.pass_ms(MAX_ROWS)?, plain.speed(), fast.speed(), fast.per_pass());
+        done = depth;
+    }
+    println!("where a {MAX_ROWS}-row pass goes after {done} tokens:");
+    steps(&s, MAX_ROWS)?;
+    println!("where a 1-row pass goes there:");
+    s.dec.pass_ms(1)?;
+    steps(&s, 1)
 }
 
 /// A text of the exact model, and what the drafter guessed after each token.

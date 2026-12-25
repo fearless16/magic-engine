@@ -3,6 +3,11 @@ use super::*;
 /// 3 x 2: red, green, blue / dark, brown, white.
 const SIX: [u8; 18] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30, 200, 100, 50, 255, 255, 255];
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAGElEQVR4nGP4z8DAAMFcInInUoz+//8PADwZB5XvwsbYAAAAAElFTkSuQmCC";
+/// The same, held as in `TURNED`: notes in either order of bytes.
+const PNG_TURNED: [&str; 2] = [
+    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAJmVYSWZJSSoACAAAAAIAAAEEAAEAAAADAAAAEgEDAAEAAAAGAAAAAAAAAGZW0+AAAAAYSURBVHicY/jPwMAAwVwicidSjP7//w8APBkHle/CxtgAAAAASUVORK5CYII=",
+    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAJmVYSWZNTQAqAAAACAACAQAABAAAAAEAAAADARIAAwAAAAEABgAAAAAAAML+gZsAAAAYSURBVHicY/jPwMAAwVwicidSjP7//w8APBkHle/CxtgAAAAASUVORK5CYII=",
+];
 const BMP: &str = "Qk1OAAAAAAAAADYAAAAoAAAAAwAAAAIAAAABABgAAAAAABgAAADEDgAAxA4AAAAAAAAAAAAAHhQKMmTI////AAAAAAD/AP8A/wAAAAAA";
 const GIF: &str = "R0lGODdhAwACAIIAAP///wD/AMhkMgoUHv8AAAAA/wAAAAAAACwAAAAAAwACAAAICQAJBCgwQACAgAA7";
 const WEBP: &str = "UklGRkIAAABXRUJQVlA4TDYAAAAvAkAAAC9AkG2zQdzr/jLTIJO2yV//dmZtZNI2rYf986+y8x9o5JGs+wYEApSx4oFtIvof4wU=";
@@ -70,6 +75,15 @@ fn a_turned_photo_stands_upright() {
 }
 
 #[test]
+fn a_turned_png_stands_upright() {
+    let want = turn(open(&file(PNG)).expect("png"), 6);
+    for code in PNG_TURNED {
+        let got = open(&file(code)).expect("png");
+        assert_eq!((got.w, got.h, &got.rgb), (2, 3, &want.rgb));
+    }
+}
+
+#[test]
 fn every_way_to_hold_a_camera() {
     let six = || Image { w: 3, h: 2, rgb: SIX.to_vec() };
     let letters = |i: &Image| -> String { i.rgb.chunks(3).map(|p| char::from(b'a' + SIX.chunks(3).position(|q| p == q).expect("one of six") as u8)).collect() };
@@ -113,7 +127,7 @@ fn a_file_that_was_cut_off_is_not_shown() {
 /// Whatever arrives, the answer is a picture or an error.
 #[test]
 fn damaged_files_do_no_harm() {
-    for code in [PNG, BMP, GIF, WEBP, TURNED, CLEAR] {
+    for code in [PNG, PNG_TURNED[0], BMP, GIF, WEBP, TURNED, CLEAR] {
         let whole = file(code);
         for i in 0..whole.len() {
             let mut bad = whole.clone();

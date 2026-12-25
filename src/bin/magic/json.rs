@@ -323,4 +323,33 @@ mod tests {
         }
         assert!(parse("[".repeat(100_000).as_bytes()).is_err());
     }
+
+    /// Any damage gives a value or an error, and a value reads back as itself.
+    #[test]
+    fn damaged_json_never_crashes() {
+        let whole = r#"{"a":[1,-2.5e3,true,null,{"b":"x\"\\\n\u0001 \ud83d\ude00 é"}],"c":"\ud83d","d":1.0}"#.as_bytes();
+        let mut state = 5u64;
+        let mut draw = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let mut good = 0;
+        for _ in 0..100_000 {
+            let mut s = whole.to_vec();
+            for _ in 0..1 + draw(3) {
+                let i = draw(s.len());
+                match draw(3) {
+                    0 => drop(s.remove(i)),
+                    1 => s[i] = whole[draw(whole.len())],
+                    _ => s.insert(i, whole[draw(whole.len())]),
+                }
+            }
+            if let Ok(v) = parse(&s) {
+                good += 1;
+                assert_eq!(parse(v.to_string().as_bytes()).as_ref(), Ok(&v));
+                assert_eq!(parse(v.spaced().as_bytes()).as_ref(), Ok(&v));
+            }
+        }
+        assert!(good > 1000, "{good}");
+    }
 }

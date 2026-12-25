@@ -9,24 +9,40 @@ pub struct Price {
     draft: f64,
     /// Rows that cost the same as one.
     batch: usize,
+    /// ms that every row takes on top, as `seen` found out.
+    more: f64,
 }
+
+/// How much one pass changes what is believed about the next.
+const LEARN: f64 = 0.05;
 
 impl Price {
     pub fn new(cost: Vec<(usize, f64)>, draft: f64, batch: usize) -> Price {
         assert!(!cost.is_empty() && batch > 0, "a price needs a measurement");
-        Price { cost, draft, batch }
+        Price { cost, draft, batch, more: 0.0 }
     }
 
     /// Time of a pass with `rows` rows and the guessing before it, in ms;
     /// between the measured points on a line.
     pub fn ms(&self, rows: usize) -> f64 {
+        self.pass(rows) + self.more * rows as f64 + self.draft
+    }
+
+    /// A pass of real text took this long.  Tell it only if the time depends
+    /// on the text: else what was measured at the start is better.
+    pub fn seen(&mut self, rows: usize, ms: f64) {
+        let more = ((ms - self.pass(rows)) / rows as f64).max(0.0);
+        self.more += LEARN * (more - self.more);
+    }
+
+    /// A pass alone, as measured at the start.
+    fn pass(&self, rows: usize) -> f64 {
         let at = self.cost.partition_point(|c| c.0 < rows).min(self.cost.len() - 1);
         let (b, tb) = self.cost[at];
-        let pass = match at.checked_sub(1).map(|i| self.cost[i]) {
+        match at.checked_sub(1).map(|i| self.cost[i]) {
             Some((a, ta)) => ta + (tb - ta) * (rows as f64 - a as f64) / (b - a) as f64,
             None => tb,
-        };
-        pass + self.draft
+        }
     }
 
     /// The measured points: (rows, ms) of a pass without the guessing.
@@ -76,6 +92,22 @@ mod tests {
         assert_eq!(p.worth(&[0.01; 63]), 15);
         assert_eq!(p.worth(&[0.2; 20]), 20);
         assert_eq!((p.worth(&[]), p.worth(&[0.5; 3])), (0, 3));
+    }
+
+    #[test]
+    fn slow_passes_make_guesses_dearer() {
+        let mut p = price(1);
+        // 31 guesses: 2.55 tokens in 16 ms; 40: 3 in 19.5; 15: 1.75 in 12
+        assert_eq!(p.worth(&[0.05; 40]), 31);
+        // every row takes 1 ms more than at the start: 16 rows 26 ms instead of 10
+        (0..200).for_each(|_| p.seen(16, 26.0));
+        assert!((p.ms(16) - 28.0).abs() < 0.01 && (p.ms(1) - 13.0).abs() < 0.01, "{} {}", p.ms(16), p.ms(1));
+        // now 1 token in 13 ms beats 1.75 in 28 and 2.55 in 48
+        assert_eq!(p.worth(&[0.05; 40]), 0);
+        // a pass that was faster never makes rows cheaper than measured
+        (0..400).for_each(|_| p.seen(16, 1.0));
+        assert!((p.ms(16) - 12.0).abs() < 0.01);
+        assert_eq!(p.worth(&[0.05; 40]), 31);
     }
 
     /// Unlikely guesses are checked where they are free, and only there.

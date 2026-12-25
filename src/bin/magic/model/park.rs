@@ -61,39 +61,36 @@ pub fn newest<T>(list: &mut Vec<Parked<T>>, keep: Option<usize>) {
     }
 }
 
+/// Does a newer copy hold nearly all of text `i`?  A chat whose thoughts are
+/// dropped every turn leaves such copies.
+fn outdone<T>(list: &[Parked<T>], i: usize) -> bool {
+    let text = &list[i].text;
+    let same = |p: &Parked<T>| p.text.iter().zip(text).take_while(|(a, b)| a == b).count();
+    list[i + 1..].iter().any(|p| same(p) >= text.len() - text.len() / 8)
+}
+
 /// Makes room for a new copy of `need` bytes, in a `memory` of (free, total):
 /// takes out of the list those it replaces and the oldest that have to go, for
-/// the caller to free before the new one is made.  `bytes`: what one holds.
+/// the caller to free before the new one is made.  Those that a newer one
+/// nearly holds go before all others.  `bytes`: what one holds.
 /// None: the new one may not stay, and all are still there.  Copy `keep` never
 /// goes.
 pub fn room<T>(list: &mut Vec<Parked<T>>, keep: Option<usize>, memory: (u64, u64), need: u64, replaces: impl Fn(&Parked<T>) -> bool, bytes: impl Fn(&Parked<T>) -> u64) -> Option<Vec<Parked<T>>> {
     newest(list, keep);
     let wanted = keep.map(|_| list.len() - 1);
     let replaced: Vec<bool> = list.iter().enumerate().map(|(i, p)| Some(i) != wanted && replaces(p)).collect();
-    let (mut free, mut held) = (memory.0, Vec::new());
-    for (p, &replaced) in list.iter().zip(&replaced) {
-        match replaced {
-            true => free = free.saturating_add(bytes(p)),
-            false => held.push(bytes(p)),
-        }
-    }
-    let mut oldest = mem::parked((free, memory.1), &held, need)?;
-    // the wanted one is the last that would go
-    if wanted.is_some() && oldest == held.len() {
+    let free = list.iter().zip(&replaced).filter(|p| *p.1).fold(memory.0, |a, (p, _)| a.saturating_add(bytes(p)));
+    // in the order in which they would go, the wanted one last
+    let mut held: Vec<usize> = (0..list.len()).filter(|&i| !replaced[i]).collect();
+    held.sort_by_cached_key(|&i| !outdone(list, i));
+    let sizes: Vec<u64> = held.iter().map(|&i| bytes(&list[i])).collect();
+    let go = mem::parked((free, memory.1), &sizes, need)?;
+    if wanted.is_some() && go == held.len() {
         return None;
     }
-    let mut gone = Vec::new();
-    for (p, replaced) in std::mem::take(list).into_iter().zip(replaced) {
-        if replaced {
-            gone.push(p);
-        } else if oldest > 0 {
-            oldest -= 1;
-            gone.push(p);
-        } else {
-            list.push(p);
-        }
-    }
-    Some(gone)
+    let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().enumerate().partition(|(i, _)| replaced[*i] || held[..go].contains(i));
+    list.extend(stay.into_iter().map(|p| p.1));
+    Some(gone.into_iter().map(|p| p.1).collect())
 }
 
 /// (from, to, bytes), all in one command.
@@ -147,6 +144,27 @@ mod tests {
         assert_eq!(ask(3, Some(0), 12 * GB, 4 * GB, 0), (Some(vec![2]), vec![3, 1]));
         // a wanted one is not replaced either
         assert_eq!(ask(3, Some(0), 12 * GB, 4 * GB, 1), (Some(vec![2]), vec![3, 1]));
+    }
+
+    /// A chat whose thoughts are dropped every turn leaves a copy each time.
+    /// They must not push out the only copy of another chat.
+    #[test]
+    fn a_text_that_a_newer_copy_nearly_holds_goes_before_an_older_one() {
+        let chat = |id: u32, n: usize, own: u32| [vec![id; n], vec![own; 100]].concat();
+        // chat 1 waits; chat 2 went on, each time without its last 100 tokens
+        let texts = [chat(1, 5000, 1), chat(2, 5000, 90), chat(2, 5300, 91), chat(3, 50, 92)];
+        let go = |keep: Option<usize>, free: u64| {
+            let mut l: Vec<Parked<u64>> = texts.iter().map(|t| Parked { text: t.clone(), rest: 4 * GB, bufs: Vec::new() }).collect();
+            let gone = room(&mut l, keep, (free, 100 * GB), 4 * GB, |_| false, |p| p.rest).expect("room");
+            let place = |p: &Parked<u64>| texts.iter().position(|t| *t == p.text).expect("one of them");
+            (gone.iter().map(place).collect::<Vec<_>>(), l.iter().map(place).collect::<Vec<_>>())
+        };
+        // half of (free + 16 - 10) GB for all of them: four, then three
+        assert_eq!(go(None, 26 * GB), (vec![1], vec![0, 2, 3]));
+        assert_eq!(go(None, 18 * GB), (vec![0, 1], vec![2, 3]));
+        assert_eq!(go(Some(0), 26 * GB), (vec![1], vec![2, 3, 0]));
+        // the wanted one is the newest, and holds most of the other
+        assert_eq!(go(Some(1), 26 * GB), (vec![2], vec![0, 3, 1]));
     }
 
     #[test]

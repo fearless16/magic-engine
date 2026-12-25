@@ -1,0 +1,31 @@
+#version 460
+// Rows of x with 4 bits per value, one bit plane after the other, for signs.comp:
+// value = STEP * rms * (u - 7.5) with u from 0 to 15.  x is f16 as the matrix
+// cores read it.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "half.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict writeonly buffer Planes { uvec4 v[]; };
+layout(push_constant, scalar) uniform P { F16 x; Planes o; uint n; uint first; } p;
+const float STEP = 0.335; // the best one for 16 levels if values spread like noise
+
+void main() {
+    const uint t = gl_WorkGroupID.x, words = p.n / 32, lane = gl_SubgroupInvocationID;
+    // f16 values lie two by two
+    float sum = 0.0;
+    for (uint c = lane; c < p.n; c += 64) { const float v = float(p.x.v[tile(p.first + t, c, p.n) * 2 + (c & 1)]); sum += v * v; }
+    const float to = 1.0 / (STEP * sqrt(subgroupAdd(sum) / float(p.n)) + 1e-30);
+    uint all = 0;
+    for (uint j = lane; j < words; j += 64) {
+        uvec4 o = uvec4(0);
+        for (uint i = 0; i < 32; i++) {
+            const uint c = j * 32 + i;
+            const uint u = uint(clamp(float(p.x.v[tile(p.first + t, c, p.n) * 2 + (c & 1)]) * to + 8.0, 0.0, 15.0));
+            o |= ((uvec4(u) >> uvec4(0, 1, 2, 3)) & 1u) << i;
+            all += u;
+        }
+        p.o.v[t * (words + 1) + j] = o;
+    }
+    const uint sum_u = subgroupAdd(all);
+    if (lane == 0) p.o.v[t * (words + 1) + words] = uvec4(sum_u);
+}

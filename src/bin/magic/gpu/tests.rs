@@ -4,12 +4,9 @@ use super::pass::Pass;
 use super::pipes::{Acts, FIRST, Pipes, SECOND, STRETCH, WRITE};
 use super::tape::{Far, Heads, Input, Quant, Tape, Turn};
 use super::vk::{Buf, Gpu, Place};
-use super::Loader;
+use super::{Finder, Loader};
 use crate::rows::{Sampling, chain};
 use crate::weights::{Kind, Raw, f16_to_f32, f32_to_f16, interleave_wide, wide_bytes};
-
-/// Values per head attn_cm.comp is written for.
-const HD: usize = 128;
 
 /// `n` rows that follow each other, each in the slot `slot` gives it.
 fn row_chain(n: usize, slot: impl Fn(usize) -> usize) -> Vec<(usize, u32)> {
@@ -234,7 +231,7 @@ fn long_attention_matches_plain_arithmetic() {
         assert!(!gpu.matrix_cores, "this GPU has matrix cores, but spreads matrices in an unknown way");
         return;
     }
-    const SLOTS: usize = 6400;
+    const SLOTS: usize = 17_000;
     let mut seed = 1u32;
     let mut next = || {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -242,7 +239,7 @@ fn long_attention_matches_plain_arithmetic() {
     };
     // position i sits in slot 7 * i
     let slot = |i: usize| i * 7 % SLOTS;
-    for (nh, nkv, hd) in [(4, 2, HD), (8, 1, HD), (24, 4, 256)] {
+    for (nh, nkv, hd) in [(4, 2, 128), (8, 1, 128), (24, 4, 256), (4, 4, 64), (40, 8, 128)] {
         let b = |n: usize| gpu.buffer(n as u64 * 4, Place::VramMapped).expect("buffer");
         let (q, att, pass) = (b(64 * nh * hd), b(64 * nh * hd), Pass::new(&gpu, SLOTS).expect("buffer"));
         let (k, v) = (b(SLOTS * nkv * hd / 2), b(SLOTS * nkv * hd / 2));
@@ -251,26 +248,26 @@ fn long_attention_matches_plain_arithmetic() {
         // queries by position, close to one of the keys so that some weights are large
         let ask: Vec<f32> = (0..SLOTS * nh * hd).map(|i| next() + 2.0 * keys[i % keys.len()]).collect();
         let p = Pipes::new(&gpu, STRETCH, false).expect("pipelines");
-        let far = Far::new(&up, (nh, hd), SLOTS, STRETCH).expect("pipelines").expect("matrix cores");
-        for (at, window) in [(1090, 0), (1300, 0), (5000, 0), (6143, 0), (5000, 2048), (4159, 2048), (900, 0)] {
-            let run = |past: usize, t: usize| -> Vec<f32> {
-                // what comes after `at` must not matter, not even if it is no number
-                for i in 0..SLOTS {
-                    for c in 0..nkv * hd {
-                        let (from, to) = (i * nkv * hd + c, slot(i) * nkv * hd + c);
-                        k.slice::<u16>()[to] = if i > at { 0x7e00 } else { f32_to_f16(keys[from]) };
-                        v.slice::<u16>()[to] = if i > at { 0x7e00 } else { f32_to_f16(vals[from]) };
-                    }
+        let far = Far::new(&up, (nh, nkv, hd), SLOTS, STRETCH).expect("pipelines").expect("matrix cores");
+        for (at, window) in [(1090, 0), (1300, 0), (5000, 0), (8191, 0), (8255, 0), (16_500, 0), (5000, 2048), (9000, 2048), (10_303, 2048), (900, 0)] {
+            // what comes after `at` must not matter, not even if it is no number
+            for i in 0..SLOTS {
+                for c in 0..nkv * hd {
+                    let (from, to) = (i * nkv * hd + c, slot(i) * nkv * hd + c);
+                    k.slice::<u16>()[to] = if i > at { 0x7e00 } else { f32_to_f16(keys[from]) };
+                    v.slice::<u16>()[to] = if i > at { 0x7e00 } else { f32_to_f16(vals[from]) };
                 }
+            }
+            let run = |past: usize, t: usize| -> Vec<f32> {
                 q.slice::<f32>()[..t * nh * hd].copy_from_slice(&ask[past * nh * hd..(past + t) * nh * hd]);
                 pass.write(past, Sampling::default(), (1.0, 0.0), &row_chain(t, |i| slot(past + i)));
                 pass.keep(0, &(0..past).map(|i| slot(i) as u32).collect::<Vec<_>>());
-                far.prepare(past, window, t, (nh, nkv));
+                let stretches = far.prepare(past, window, t, (nh, nkv, hd));
                 let c = gpu.cmd().expect("commands");
                 let r = Tape { g: &gpu, c: &c, p: &p, rope: 0, ps: pass.addr(), t: t as u32, eps: 1e-6, stamps: None };
                 let h = Heads { nh, nkv, hd, window: window as u32, turn: Turn::None, qk_norm: 0, q: q.addr, att: att.addr, k: k.addr, v: v.addr, ps: pass.addr() };
                 gpu.begin(&c).expect("begin");
-                far.attn(&r, h);
+                far.attn(&r, h, stretches);
                 gpu.end(&c).expect("end");
                 gpu.run(&c).expect("run");
                 att.slice::<f32>()[(at - past) * nh * hd..][..nh * hd].to_vec()
@@ -299,44 +296,77 @@ fn long_attention_matches_plain_arithmetic() {
     }
 }
 
-/// Time of attn_cm.comp alone; SPV names the files to try, PAST the length.
+/// One range of addresses over two memories: what goes in at any place comes
+/// out again, for a copy and for a shader.
+#[test]
+fn a_buffer_in_two_memories_is_one() {
+    let gpu = Gpu::open().expect("a GPU");
+    if !gpu.two_memories {
+        return;
+    }
+    const PAGE: u64 = 1 << 16;
+    let used = gpu.vram_used();
+    for (size, near) in [(40 * PAGE, 13 * PAGE), (40 * PAGE + 400, 13 * PAGE + 77), (3 * PAGE, 0), (3 * PAGE, 3 * PAGE), (5000, 4000)] {
+        let both = gpu.split_buffer(size, near).expect("buffer");
+        assert!(gpu.vram_used() - used <= near, "{size} {near}");
+        let n = size as usize / 4;
+        let (from, to) = (gpu.buffer(size, Place::Ram).expect("buffer"), gpu.buffer(size, Place::Readback).expect("buffer"));
+        from.slice::<u32>()[..n].iter_mut().enumerate().for_each(|(i, v)| *v = i as u32 * 7 + 1);
+        let c = gpu.cmd().expect("commands");
+        gpu.begin(&c).expect("begin");
+        gpu.copy(&c, &from, 0, &both, 0, size);
+        gpu.barrier(&c);
+        gpu.copy(&c, &both, 0, &to, 0, size);
+        gpu.end(&c).expect("end");
+        gpu.run(&c).expect("run");
+        assert!(to.slice::<u32>()[..n].iter().enumerate().all(|(i, &v)| v == i as u32 * 7 + 1), "{size} {near}");
+        [both, from, to].into_iter().for_each(|b| gpu.free(b));
+        assert_eq!(gpu.vram_used(), used);
+    }
+}
+
+/// Time of the attention of one layer over a long text, and of its last step
+/// alone (attn.comp).  PAST=12000,40000 names the lengths.
 #[test]
 #[ignore = "a stopwatch, not a check"]
 fn long_attention_speed() {
     let gpu = Gpu::open().expect("a GPU");
-    let past: usize = std::env::var("PAST").ok().and_then(|v| v.parse().ok()).unwrap_or(12000);
-    let slots = past + 64;
-    let b = |n: usize, p| gpu.buffer(n as u64 * 4, p).expect("buffer");
-    for (nh, nkv, name) in [(16, 8, "0.6B"), (16, 2, "Glimmer")] {
-        let segs = slots.div_ceil(2048);
-        let (q, k, v, parts) = (b(64 * nh * HD, Place::Vram), b(slots * nkv * HD / 2, Place::Vram), b(slots * nkv * HD / 2, Place::Vram), b(64 * nh * segs * (HD + 2), Place::Vram));
+    let up = Loader::new(&gpu).expect("a look at the matrix cores");
+    let p = Pipes::new(&gpu, STRETCH, false).expect("pipelines");
+    let lengths = std::env::var("PAST").unwrap_or("12000,40000,110000".into());
+    for past in lengths.split(',').map(|v| v.parse::<usize>().expect("a length")) {
+        let slots = past + 64;
         let pass = Pass::new(&gpu, slots).expect("buffer");
-        for file in std::env::var("SPV").expect("SPV=a.spv,b.spv").split(',') {
-            let pipe = gpu.pipeline(&std::fs::read(file).expect(file), 32, &[0, 0, 0, 512]).expect("pipeline");
-            let mut line = format!("{name:<8} {file:<40}");
-            for t in [1, 16, 64] {
+        pass.keep(0, &(0..past as u32).collect::<Vec<_>>());
+        for (heads, name) in [((16, 8, 128), "0.6B"), ((16, 2, 128), "Glimmer"), ((24, 4, 256), "RVN")] {
+            let (nh, nkv, hd) = heads;
+            let b = |n: usize| gpu.buffer(n as u64 * 4, Place::Vram).expect("buffer");
+            let (q, att, k, v) = (b(64 * nh * hd), b(64 * nh * hd), b(slots * nkv * hd / 2), b(slots * nkv * hd / 2));
+            let far = Far::new(&up, heads, slots, STRETCH).expect("pipelines").expect("matrix cores");
+            let mut line = format!("{past:>6} {name:<8} floor {:>5.0} us", (past * nkv * hd * 4) as f64 / 630e3);
+            for t in [1, 8, 16, 64] {
                 pass.write(past, Sampling::default(), (1.0, 0.0), &row_chain(t, |i| past + i));
-                pass.keep(0, &(0..past as u32).collect::<Vec<_>>());
+                let n = far.prepare(past, 0, t, heads);
                 let c = gpu.cmd().expect("commands");
+                let r = Tape { g: &gpu, c: &c, p: &p, rope: 0, ps: pass.addr(), t: t as u32, eps: 1e-6, stamps: None };
+                let h = Heads { nh, nkv, hd, window: 0, turn: Turn::None, qk_norm: 0, q: q.addr, att: att.addr, k: k.addr, v: v.addr, ps: pass.addr() };
                 gpu.begin(&c).expect("begin");
-                gpu.zero(&c, &q);
-                gpu.zero(&c, &k);
-                gpu.zero(&c, &v);
+                [&q, &k, &v].into_iter().for_each(|b| gpu.zero(&c, b));
                 gpu.barrier(&c);
                 gpu.reset_stamps(&c);
                 gpu.stamp(&c, 0);
-                for i in 0..10 {
-                    gpu.dispatch(&c, pipe, [q.addr, k.addr, v.addr, parts.addr, pass.addr()], [nh as u32, nkv as u32, HD as u32, 0, t as u32, segs as u32], Far::runs(past, 0, t, (nh, nkv)));
+                for i in 0..16 {
+                    far.attn(&r, h, if i < 8 { n } else { 0 });
                     gpu.stamp(&c, i + 1);
                     gpu.barrier(&c);
                 }
                 gpu.end(&c).expect("end");
                 gpu.run(&c).expect("run");
-                let ts = gpu.stamps(11).expect("stamps");
-                let us = (ts[10] - ts[2]) / 8e3;
-                line += &format!("{t:>4} rows {us:>7.1} us {:>5.1} T/s", (past * t * nh * HD * 2) as f64 / us / 1e6);
+                let ts = gpu.stamps(17).expect("stamps");
+                line += &format!(" | {t:>2} rows {:>6.0} us, last step {:>5.0}", (ts[8] - ts[2]) / 6e3, (ts[16] - ts[10]) / 6e3);
             }
             println!("{line}");
+            [q, att, k, v].into_iter().for_each(|b| gpu.free(b));
         }
     }
 }
@@ -353,7 +383,9 @@ struct Cores {
 impl Cores {
     const N: usize = 1536;
     const R: usize = 128;
-    const KINDS: [Kind; 5] = [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Iq4, Kind::Q8];
+    /// Word where the last part of experts.glsl starts.
+    const AT: usize = 8 + 512 + 512 * 64 + 3136;
+    const KINDS: [Kind; 7] = [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Iq4, Kind::Q8, Kind::Q2, Kind::F16];
 
     /// None if this GPU has no matrix cores.
     fn new() -> Option<Cores> {
@@ -364,7 +396,7 @@ impl Cores {
         }
         let b = |n: usize, place: Place| gpu.buffer(n as u64, place).expect("buffer");
         // expert matrices of 64 rows, and up to 8 answers per row of x
-        Some(Cores { x: b(64 * Self::N * 4, Place::VramMapped), half: b(64 * Self::N * 2, Place::Vram), y: b(64 * 8 * Self::R * 4, Place::Readback), plan: b((8 + 256 + 256 * 64) * 4, Place::VramMapped), gpu })
+        Some(Cores { x: b(64 * Self::N * 4, Place::VramMapped), half: b(64 * Self::N * 2, Place::Vram), y: b(64 * 8 * Self::R * 4, Place::Readback), plan: b((Self::AT + 2048) * 4, Place::VramMapped), gpu })
     }
 
     /// `x` times the matrix `w`: `nt` rows, columns in `parts`, and what the
@@ -377,7 +409,7 @@ impl Cores {
         let pipe = gpu.pipeline(spv!("matmul_f16"), 32, &[nt, mode, 0, 32 * parts, kind.code()]).expect("pipeline");
         let c = gpu.cmd().expect("commands");
         gpu.begin(&c).expect("begin");
-        gpu.dispatch(&c, quant, [self.x.addr, 0, self.half.addr, 0, 0, 0], [n, n, 0, 0, 1e-6f32.to_bits()], [64, 1, 1]);
+        gpu.dispatch(&c, quant, [self.x.addr, 0, self.half.addr, 0, 0, 0], [n, n, 0, n / 32, 1e-6f32.to_bits()], [64, 1, 1]);
         gpu.barrier(&c);
         gpu.dispatch(&c, pipe, [w.addr, self.plan.addr, self.half.addr, 0, self.y.addr, 0, 0], [n / 32, rows as u32, rows as u32, rows as u32 / 64, batch], [1, rows as u32 / 16, z]);
         gpu.end(&c).expect("end");
@@ -471,7 +503,8 @@ fn a_tall_matrix_of_mixed_kinds_matches_plain_arithmetic() {
     x.slice::<f32>().copy_from_slice(&x0);
     use Kind::{Iq4, Q4K, Q5K, Q6K, Q8};
     // the matrices of a stack, and the rows where its parts have to start
-    let stacks: [(&[(Kind, usize)], &[usize]); 5] = [
+    type Stack = (&'static [(Kind, usize)], &'static [usize]);
+    let stacks: [Stack; 5] = [
         (&[(Q4K, 128), (Q6K, 64), (Q4K, 192)], &[0, 128, 192]),
         (&[(Q8, 64), (Q4K, 96)], &[0, 64]),
         (&[(Q5K, 128)], &[0]),
@@ -555,9 +588,14 @@ fn chosen_experts_match_plain_matrices() {
     let chosen = [1usize, 0];
     let rank = |z: usize, t: usize| if z == 0 && t.is_multiple_of(3) { None } else { Some((t + z) % 8) };
     let plan = cores.plan.slice::<u32>();
+    // room for 8 answers per row
+    plan[3] = 8;
     for (z, &e) in chosen.iter().enumerate() {
         plan[8 + z] = e as u32;
-        (0..64).for_each(|t| plan[8 + 256 + z * 64 + t] = rank(z, t).map_or(255, |r| r as u32));
+        // the last part of experts.glsl: where the first and second matrices lie
+        let at = w.addr + (e * wide_bytes(Kind::Q5K, R, N)) as u64;
+        cores.plan.slice::<u64>()[Cores::AT / 2..][..1024].iter_mut().skip(z).step_by(512).for_each(|v| *v = at);
+        (0..64).for_each(|t| plan[8 + 512 + z * 64 + t] = rank(z, t).map_or(255, |r| r as u32));
     }
     for parts in [1, 4] {
         let plain = cores.run(&w, Kind::Q5K, (32, WRITE, parts), x, (2 * R, 1, 0))[..32 * 2 * R].to_vec();
@@ -582,8 +620,8 @@ fn chosen_experts_match_plain_matrices() {
 /// than the blocks they are made of.
 #[test]
 fn small_matrices_are_shared_out() {
-    // weight rows, columns, and the subgroups per workgroup measured as best
-    for (rows, cols, want) in [(64, 2048, 4), (1024, 2048, 4), (1280, 2048, 4), (2048, 4096, 4), (2048, 512, 2), (8192, 256, 1), (6656, 4096, 2), (9216, 2048, 1), (12288, 2048, 1), (256 * 1024, 2048, 1)] {
+    // weight rows, columns, and the subgroups per workgroup
+    for (rows, cols, want) in [(64, 2048, 4), (1024, 2048, 4), (1280, 2048, 4), (2048, 4096, 4), (2048, 512, 2), (8192, 256, 1), (6656, 4096, 4), (9216, 2048, 4), (12288, 2048, 4), (20480, 2048, 2), (256 * 1024, 2048, 1)] {
         assert_eq!(1 << super::mat::waves(rows / 16, cols / 32, 8, 2), want, "{rows} x {cols}");
     }
 }
@@ -594,5 +632,94 @@ fn noise() -> impl FnMut() -> u32 {
     move || {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         seed >> 13
+    }
+}
+
+/// What the search with one bit per weight has to return for a row `x`, in
+/// plain arithmetic: the best 16 of the 48 rows that it multiplies exactly.
+fn by_signs(w: &[f32], x: &[f32], dot: impl Fn(u32) -> f32) -> Vec<u32> {
+    let n = x.len();
+    let rms = (x.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt();
+    let u: Vec<f32> = x.iter().map(|v| (v / (0.335 * rms) + 8.0).floor().clamp(0.0, 15.0) - 7.5).collect();
+    let score: Vec<f32> = w
+        .chunks_exact(n)
+        .map(|w| {
+            let (square, size) = w.iter().fold((0.0, 0.0), |(a, b), v| (a + v * v, b + v.abs()));
+            w.iter().zip(&u).map(|(&w, u)| if w > 0.0 { *u } else { -u }).sum::<f32>() * square / size
+        })
+        .collect();
+    let groups = score.len().div_ceil(64);
+    let better = |a: &u32, b: &u32| score[*b as usize].total_cmp(&score[*a as usize]);
+    let mut left: Vec<u32> = (0..groups)
+        .flat_map(|g| {
+            let mut of: Vec<u32> = (g..score.len()).step_by(groups).map(|r| r as u32).collect();
+            of.sort_by(better);
+            of.truncate(2);
+            of
+        })
+        .collect();
+    left.sort_by(better);
+    left.truncate(48);
+    left.sort_by(|&a, &b| dot(b).total_cmp(&dot(a)));
+    left.truncate(16);
+    left
+}
+
+/// The search with one bit per weight: what it returns are exact products, of
+/// the rows that plain arithmetic finds in the same way.
+#[test]
+fn the_finder_returns_exact_products() {
+    let gpu = Gpu::open().expect("a GPU");
+    let mut up = Loader::new(&gpu).expect("loader");
+    let mut next = noise();
+    const N: usize = 1024;
+    const ROWS: usize = 5000;
+    const T: usize = 20;
+    let p = Pipes::new(&gpu, 64, false).expect("pipelines");
+    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Iq4, Kind::Q8, Kind::Q2, Kind::F16] {
+        let raw = Raw::noise(kind, ROWS, N, &mut next);
+        let m = up.cores(kind, 1, ROWS, N, |r| raw.row(r)).expect("matrix");
+        let f = Finder::new(&mut up, &raw, &m, 8).expect("finder");
+        let mut w = vec![0f32; ROWS * N];
+        w.chunks_exact_mut(N).enumerate().for_each(|(r, w)| assert!(raw.read(r, w)));
+        // rows that look like one row of the matrix each, with noise on top
+        let like = |t: usize| t * 263 % ROWS;
+        let mut rows = vec![0f32; T * N];
+        for (t, x) in rows.chunks_exact_mut(N).enumerate() {
+            let w = &w[like(t) * N..][..N];
+            let size = (w.iter().map(|v| v * v).sum::<f32>() / N as f32).sqrt();
+            x.iter_mut().zip(w).for_each(|(x, w)| *x = f16_to_f32(f32_to_f16(w / size + (next() % 2001) as f32 / 1000.0 - 1.0)));
+        }
+        let x = gpu.buffer((T.next_multiple_of(16) * N * 2) as u64, Place::VramMapped).expect("buffer");
+        for (i, v) in rows.iter().enumerate() {
+            let (t, c) = (i / N, i % N);
+            x.slice::<u16>()[(t / 16 * (N / 16) + c / 16) * 256 + t % 16 * 16 + c % 16] = f32_to_f16(*v);
+        }
+        for (first, t) in [(0, 1), (3, 8), (15, 3), (19, 1)] {
+            let c = gpu.cmd().expect("commands");
+            let mut r = Tape { g: &gpu, c: &c, p: &p, rope: 0, ps: 0, t: t as u32, eps: 1e-6, stamps: None };
+            r.begin().expect("begin");
+            f.record(&mut r, &m, &x, (first as u32, t as u32));
+            gpu.end(&c).expect("end");
+            gpu.run(&c).expect("run");
+            for k in 0..t {
+                let x = &rows[(first + k) * N..][..N];
+                let dot = |r: u32| w[r as usize * N..][..N].iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
+                let got = f.read::<16>(k);
+                let size = got[0].0.abs();
+                let mut seen: Vec<u32> = got.iter().map(|g| g.1).collect();
+                for (v, r) in got {
+                    assert!((r as usize) < ROWS && (v - dot(r)).abs() < size * 2e-3, "{kind:?} row {} token {r}: {v}, not {}", first + k, dot(r));
+                }
+                // by value, because the noise holds some rows twice; one at the
+                // edge may differ, where the GPU rounds in another way
+                let want: Vec<f32> = by_signs(&w, x, dot).into_iter().map(dot).collect();
+                let same = got.iter().filter(|g| want.iter().any(|v| (v - g.0).abs() < size * 2e-3)).count();
+                assert!(same >= 15, "{kind:?} row {}: {same} of 16 as in plain arithmetic", first + k);
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen.len(), 16, "no row twice");
+            }
+        }
     }
 }

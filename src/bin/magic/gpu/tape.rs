@@ -4,13 +4,13 @@
 use std::io;
 
 use super::mat::{Loader, Mat, Tall};
-use super::pipes::{Acts, PICK, Pipes, WRITE, attention};
+use super::pipes::{Acts, PICK, Pipes, WIDEST_HEAD, WRITE, attention};
 use super::vk::{Buf, Cmd, Gpu, Pipe, Place};
 use crate::rows::MAX_ROWS;
 
-/// As in far.glsl: positions per workgroup of attn_cm.comp, and how many a
+/// As in far.glsl: positions per workgroup of far_sum.comp, and how many a
 /// row has to see before it is worth it.
-const SEG: usize = 2048;
+const SEG: usize = 8192;
 const LEAST: usize = 1024;
 
 /// Where rows wait for a matrix: as f16 for the matrix cores, or as int8 with
@@ -114,12 +114,13 @@ impl Tape<'_> {
 
     /// Makes the input of `m`, in the form it wants.
     pub fn input(&self, m: &Mat, how: Acts, q: Quant, to: Input) {
-        self.quant(how, m.wide, q, to, q.n);
+        // a matrix for the matrix cores may be wider than its input: zeros follow
+        self.quant(how, m.wide, q, to, if m.wide { m.nb as usize * 32 } else { q.n });
     }
 
-    /// The same in a given form; int8 rows are `width` values apart.
+    /// The same in a given form; rows are `width` values apart.
     pub fn quant(&self, how: Acts, half: bool, q: Quant, to: Input, width: usize) {
-        let ([a, b], width) = if half { ([to.half, 0], 0) } else { ([to.ints, to.scales], width) };
+        let [a, b] = if half { [to.half, 0] } else { [to.ints, to.scales] };
         let nums = [q.n as u32, q.stride as u32, q.stride2 as u32, (width / 32) as u32, self.eps.to_bits()];
         self.go(self.p.quant(how, q.n, half), [q.x, q.gain, a, b, q.y, q.post], nums, [self.t, 1, 1]);
     }
@@ -180,39 +181,83 @@ impl Tape<'_> {
     }
 }
 
-/// Attention over a long text: the older part runs on the matrix cores.
+/// Attention over a long text: the older part runs on the matrix cores, in
+/// two steps.  far_score.comp says how much every query looks at every
+/// position, far_sum.comp adds up the values.  Up to 64 queries share what is
+/// read.  The weights in between take `weights` bytes, little enough for the
+/// cache of the GPU, so a long text goes through in stretches.
 pub struct Far {
-    cores: Pipe,
+    /// by blocks of 16 queries that a workgroup takes, less one
+    score: [Pipe; 4],
+    sum: [Pipe; 4],
+    /// the same with other loads, for `MANY` blocks and more
+    sum_many: Pipe,
     rest: Pipe,
-    /// what the first step hands to the second, and how many parts per query
+    /// from the first step to the second: weights, then the highest scores
+    weights: Buf,
+    /// what the second step hands to `rest`, and how many parts per query
     parts: Buf,
     segs: u32,
-    /// how often the first step has to run: for layers that look at the whole
-    /// text, then for those with a window
+    /// how often the two steps have to run, by stretch: for layers that look
+    /// at the whole text, then for those with a window
     args: Buf,
+    most: usize,
+}
+
+/// How the queries of a pass share the work.
+#[derive(Clone, Copy)]
+struct Share {
+    /// blocks of 16 queries per workgroup, and workgroups per key head
+    at_once: usize,
+    groups: usize,
+    /// parts of the text in a stretch
+    segs: usize,
 }
 
 impl Far {
     /// None if the GPU or the model cannot do it.  `seen` as in `Pipes::new`.
-    pub fn new(up: &Loader, (nh, hd): (usize, usize), kv_slots: usize, seen: usize) -> io::Result<Option<Far>> {
-        // the shader as built for so many values per head, and its lanes
-        let (cores, lanes) = match hd {
-            128 => (&spv!("attn_cm")[..], 512),
-            256 => (&spv!("attn_cm_256")[..], 256),
-            _ => return Ok(None),
-        };
-        if !up.far {
+    pub fn new(up: &Loader, (nh, nkv, hd): (usize, usize, usize), kv_slots: usize, seen: usize) -> io::Result<Option<Far>> {
+        if !up.far || hd % 64 != 0 || hd > WIDEST_HEAD || nh % nkv != 0 {
             return Ok(None);
         }
+        let one = |spv: &[u8], lanes: u32, blocks: u32, swap: u32| up.gpu.pipeline(spv, 32, &[hd as u32, blocks, 0, lanes, swap]);
+        let each = |spv: &[u8], lanes: u32| -> io::Result<[Pipe; 4]> {
+            let [a, b, c, d] = [1, 2, 3, 4].map(|blocks| one(spv, lanes, blocks, 1));
+            Ok([a?, b?, c?, d?])
+        };
         let segs = kv_slots.div_ceil(SEG);
+        let most = segs.div_ceil(Self::share(MAX_ROWS, (nh, nkv)).segs);
         Ok(Some(Far {
-            cores: up.gpu.pipeline(cores, 32, &[0, 0, 0, lanes])?,
+            score: each(spv!("far_score"), 32)?,
+            sum: each(spv!("far_sum"), 256)?,
+            sum_many: one(spv!("far_sum"), 256, 4, 0)?,
             rest: attention(up.gpu, seen, false, true)?,
+            weights: up.gpu.buffer(Self::work(nh), Place::Vram)?,
             parts: up.gpu.buffer((segs * Self::part(nh, hd)) as u64, Place::Vram)?,
             segs: segs as u32,
-            args: up.gpu.buffer(32, Place::VramMapped)?,
+            args: up.gpu.buffer((2 * most) as u64 * Self::ARGS, Place::VramMapped)?,
+            most,
         }))
     }
+
+    /// Bytes of weights, f16: what the GPU's cache holds well, but at least
+    /// one part of the text for a full pass.
+    fn weights(nh: usize) -> usize {
+        (32 << 20).max(MAX_ROWS * nh * 2 * SEG)
+    }
+
+    /// Bytes it takes besides those per position: the weights, and an f32 for
+    /// every `MAX_ROWS` of them.
+    pub fn work(nh: usize) -> u64 {
+        (Self::weights(nh) + Self::weights(nh) / MAX_ROWS * 2) as u64
+    }
+
+    /// Blocks of 16 queries per key head from which arithmetic is the limit,
+    /// not memory (R9700, 110,000 positions: 3 blocks gain, 24 lose 1.3x).
+    const MANY: usize = 8;
+
+    /// Bytes per stretch in `args`: x, y, z and nothing, for both steps.
+    const ARGS: u64 = 32;
 
     /// Bytes for one part of the text: a score, a sum and the values.
     fn part(nh: usize, hd: usize) -> usize {
@@ -224,33 +269,54 @@ impl Far {
         Self::part(nh, hd).div_ceil(SEG) as u64
     }
 
-    /// Could a row after `past` positions have anything to do for it?
-    pub fn useful(past: usize) -> bool {
-        past >= LEAST
+    fn share(t: usize, (nh, nkv): (usize, usize)) -> Share {
+        let blocks = (t * (nh / nkv)).div_ceil(16);
+        let at_once = blocks.min(4);
+        let groups = blocks.div_ceil(at_once);
+        Share { at_once, groups, segs: Self::weights(nh) / (groups * at_once * 16 * nkv * 2 * SEG) }
     }
 
-    /// How often attn_cm.comp runs for `t` rows after `past` positions: 16 queries
-    /// at a time, parts of the text, and key heads.  Queries change fastest, so
-    /// those that read the same keys run together and share the cache.
-    pub(super) fn runs(past: usize, window: usize, t: usize, (nh, nkv): (usize, usize)) -> [u32; 3] {
-        // the first position any row of this pass sees
-        let from = if window == 0 { 0 } else { (past + 1).saturating_sub(window).next_multiple_of(MAX_ROWS) };
-        [(t * (nh / nkv)).div_ceil(16), past.div_ceil(SEG) - from / SEG, nkv].map(|v| v as u32)
-    }
-
-    /// Before a pass of `t` rows that uses it.
-    pub fn prepare(&self, past: usize, window: usize, t: usize, heads: (usize, usize)) {
-        for (at, window) in [(0, 0), (4, window)] {
-            self.args.slice::<u32>()[at..at + 3].copy_from_slice(&Self::runs(past, window, t, heads));
+    /// Before a pass of `t` rows after `past` positions: writes down how much
+    /// there is to do, and says in how many stretches.  0: nothing for it.
+    pub fn prepare(&self, past: usize, window: usize, t: usize, (nh, nkv, hd): (usize, usize, usize)) -> usize {
+        if past < LEAST {
+            return 0;
         }
+        let share = Self::share(t, (nh, nkv));
+        let args = self.args.slice::<[[u32; 4]; 2]>();
+        args.fill([[0; 4]; 2]);
+        let [whole, _] = [0, window].map(|window| {
+            // the first position any row of this pass sees
+            let from = if window == 0 { 0 } else { (past + 1).saturating_sub(window).next_multiple_of(MAX_ROWS) / SEG * SEG };
+            let tiles = (past.saturating_sub(from)) / MAX_ROWS;
+            let each = share.segs * SEG / MAX_ROWS;
+            let n = tiles.div_ceil(each);
+            for i in 0..n {
+                let tiles = (tiles - i * each).min(each);
+                let runs = [[share.groups * nkv, tiles, 1, 0], [share.groups * nkv * (hd / 64), tiles.div_ceil(SEG / MAX_ROWS), 1, 0]];
+                args[if window == 0 { 0 } else { self.most } + i] = runs.map(|r| r.map(|v| v as u32));
+            }
+            n
+        });
+        whole
     }
 
-    /// Takes the place of `Tape::attn`.
-    pub fn attn(&self, r: &Tape, h: Heads) {
-        let nums = [h.nh as u32, h.nkv as u32, h.hd as u32, h.window, r.t, self.segs];
-        let at = if h.window > 0 { 16 } else { 0 };
-        r.g.dispatch_from(r.c, self.cores, [h.q, h.k, h.v, self.parts.addr, h.ps], nums, &self.args, at);
-        r.g.barrier(r.c);
+    /// Takes the place of `Tape::attn`.  `stretches`: from `prepare`.
+    pub fn attn(&self, r: &Tape, h: Heads, stretches: usize) {
+        let share = Self::share(r.t as usize, (h.nh, h.nkv));
+        let (tiles, blocks) = (share.segs * SEG / MAX_ROWS, share.groups * share.at_once);
+        let tops = self.weights.addr + Self::weights(h.nh) as u64;
+        let (first, n) = if h.window == 0 { (0, stretches) } else { (self.most, stretches.min((h.window as usize / SEG + 2).div_ceil(share.segs))) };
+        let sum = if blocks < Self::MANY { self.sum[share.at_once - 1] } else { self.sum_many };
+        for i in 0..n {
+            let nums = [h.nh as u32, h.nkv as u32, h.window, r.t, (i * share.segs) as u32, tiles as u32, blocks as u32];
+            let at = (first + i) as u64 * Self::ARGS;
+            r.g.dispatch_from(r.c, self.score[share.at_once - 1], [h.q, h.k, self.weights.addr, tops, h.ps], nums, &self.args, at);
+            r.g.barrier(r.c);
+            let [a, b, c, d, e, f, g] = nums;
+            r.g.dispatch_from(r.c, sum, [h.v, self.weights.addr, tops, self.parts.addr, h.ps], [a, b, c, d, e, f, g, self.segs], &self.args, at + 16);
+            r.g.barrier(r.c);
+        }
         r.attn_with(self.rest, h, self.parts.addr, self.segs);
     }
 }

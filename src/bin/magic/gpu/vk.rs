@@ -15,6 +15,9 @@ type H = u64; // non-dispatchable handle
 type P = *mut c_void; // dispatchable handle
 type R = i32;
 
+/// sparseBinding in VkPhysicalDeviceFeatures.
+const SPARSE: usize = 44;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryA(name: *const c_char) -> *mut c_void;
@@ -69,6 +72,9 @@ structs! {
     CoopFeature { s: u32, next: *mut c_void, on: u32, robust: u32 }
     CoopShape { s: u32, next: *mut c_void, m: u32, n: u32, k: u32, a: u32, b: u32, c: u32, r: u32, sat: u32, scope: u32 }
     QueryInfo { s: u32, next: *const c_void, flags: u32, ty: u32, count: u32, stats: u32 }
+    Bind { at: u64, size: u64, mem: H, mem_at: u64, flags: u32 }
+    BufferBinds { buf: H, n: u32, binds: *const Bind }
+    BindInfo { s: u32, next: *const c_void, nw: u32, w: *const H, nb: u32, b: *const BufferBinds, no: u32, o: *const c_void, ni: u32, i: *const c_void, ns: u32, sig: *const H }
 }
 
 macro_rules! fns {
@@ -101,6 +107,7 @@ fns! {
     alloc = "vkAllocateMemory"(P, *const AllocInfo, *const c_void, *mut H) -> R;
     free = "vkFreeMemory"(P, H, *const c_void);
     bind = "vkBindBufferMemory"(P, H, H, u64) -> R;
+    bind_sparse = "vkQueueBindSparse"(P, u32, *const BindInfo, H) -> R;
     map = "vkMapMemory"(P, H, u64, u64, u32, *mut *mut c_void) -> R;
     addr = "vkGetBufferDeviceAddress"(P, *const AddrInfo) -> u64;
     create_shader = "vkCreateShaderModule"(P, *const ShaderInfo, *const c_void, *mut H) -> R;
@@ -123,6 +130,7 @@ fns! {
     submit = "vkQueueSubmit"(P, u32, *const Submit, H) -> R;
     create_fence = "vkCreateFence"(P, *const FenceInfo, *const c_void, *mut H) -> R;
     fence_status = "vkGetFenceStatus"(P, H) -> R;
+    destroy_fence = "vkDestroyFence"(P, H, *const c_void);
     wait_fences = "vkWaitForFences"(P, u32, *const H, u32, u64) -> R;
     reset_fences = "vkResetFences"(P, u32, *const H) -> R;
     create_query = "vkCreateQueryPool"(P, *const QueryInfo, *const c_void, *mut H) -> R;
@@ -157,9 +165,12 @@ pub enum Place {
 
 pub struct Buf {
     buf: H,
-    mem: H,
+    /// the second one only in a buffer that lies in two memories
+    mem: [H; 2],
     place: Place,
     pub size: u64,
+    /// bytes that are where `place` says
+    near: u64,
     pub addr: u64,
     ptr: *mut u8,
 }
@@ -198,6 +209,8 @@ pub struct Gpu {
     pub matrix_shapes: Shapes,
     /// Can run the shaders that need cooperative matrices.
     pub matrix_cores: bool,
+    /// One buffer may lie in GPU and system memory (`split_buffer`).
+    pub two_memories: bool,
     /// Bytes of GPU memory taken so far.
     used: AtomicU64,
 }
@@ -297,8 +310,8 @@ impl Gpu {
             }
             f11.f[0] = 1;
             let mut feats = Features2 { s: 1000059000, next: null_mut(), f: [0; 55] };
-            // shaderInt64 (needed for 64-bit addresses), shaderInt16
-            for i in [40usize, 41] {
+            // shaderInt64 (needed for 64-bit addresses), shaderInt16, sparseBinding
+            for i in [40usize, 41, SPARSE] {
                 feats.f[i] = have.f[i];
             }
             // drivers without matrix cores do not have this function
@@ -342,7 +355,7 @@ impl Gpu {
             let mut mp: MemProps2 = std::mem::zeroed();
             mp.s = 1000059006;
             (f.mem_props2)(phys, &mut mp);
-            Ok(Gpu { f, phys, dev, queue, layout, pool, queries, mem: mp.p, name, ns_per_tick: period as f64, matrix_shapes, matrix_cores: cores, used: AtomicU64::new(0) })
+            Ok(Gpu { f, phys, dev, queue, layout, pool, queries, mem: mp.p, name, ns_per_tick: period as f64, matrix_shapes, matrix_cores: cores, two_memories: have.f[SPARSE] != 0 && fams[family as usize].flags & 8 != 0, used: AtomicU64::new(0) })
         }
     }
 
@@ -376,6 +389,67 @@ impl Gpu {
     }
 
     pub fn buffer(&self, size: u64, place: Place) -> io::Result<Buf> {
+        let size = size.max(16).next_multiple_of(16);
+        unsafe {
+            let (buf, rq) = self.bare(size, 0)?;
+            let mem = self.memory(rq.size, rq.bits, place).inspect_err(|_| (self.f.destroy_buffer)(self.dev, buf, null()))?;
+            let b = Buf { buf, mem: [mem, 0], place, size, near: size, addr: 0, ptr: null_mut() };
+            let mut ptr = null_mut();
+            let ready = ck((self.f.bind)(self.dev, buf, mem, 0), "bind buffer").and_then(|()| match place {
+                Place::Vram => Ok(()),
+                _ => ck((self.f.map)(self.dev, mem, 0, u64::MAX, 0, &mut ptr), "map buffer"),
+            });
+            self.finish(b, ptr as *mut u8, ready)
+        }
+    }
+
+    /// A buffer whose first `near` bytes lie in GPU memory and the others in
+    /// system memory; shaders see one range of addresses.  Only if `two_memories`.
+    pub fn split_buffer(&self, size: u64, near: u64) -> io::Result<Buf> {
+        const SPARSE_BINDING: u32 = 1;
+        unsafe {
+            let (buf, rq) = self.bare(size.max(16), SPARSE_BINDING)?;
+            // the parts begin at whole pages
+            let near = (near / rq.align * rq.align).min(rq.size);
+            let mut b = Buf { buf, mem: [0; 2], place: Place::Vram, size, near, addr: 0, ptr: null_mut() };
+            let mut binds = Vec::new();
+            for (i, (at, size, place)) in [(0, near, Place::Vram), (near, rq.size - near, Place::Ram)].into_iter().enumerate() {
+                if size > 0 {
+                    match self.memory(size, rq.bits, place) {
+                        Ok(mem) => b.mem[i] = mem,
+                        Err(e) => return self.finish(b, null_mut(), Err(e)),
+                    }
+                    binds.push(Bind { at, size, mem: b.mem[i], mem_at: 0, flags: 0 });
+                }
+            }
+            let mut fence = 0;
+            let fi = FenceInfo { s: 8, next: null(), flags: 0 };
+            let all = BufferBinds { buf, n: binds.len() as u32, binds: binds.as_ptr() };
+            let bi = BindInfo { s: 7, next: null(), nw: 0, w: null(), nb: 1, b: &all, no: 0, o: null(), ni: 0, i: null(), ns: 0, sig: null() };
+            let ready = ck((self.f.create_fence)(self.dev, &fi, null(), &mut fence), "fence").and_then(|()| {
+                let done = ck((self.f.bind_sparse)(self.queue, 1, &bi, fence), "bind two memories").and_then(|()| ck((self.f.wait_fences)(self.dev, 1, &fence, 1, u64::MAX), "bind two memories"));
+                (self.f.destroy_fence)(self.dev, fence, null());
+                done
+            });
+            self.finish(b, null_mut(), ready)
+        }
+    }
+
+    /// A buffer without memory, and what it needs.
+    unsafe fn bare(&self, size: u64, flags: u32) -> io::Result<(H, MemReq)> {
+        // storage | transfer src/dst | device address | indirect
+        const USAGE: u32 = 0x20 | 3 | 0x20000 | 0x100;
+        let bi = BufferInfo { s: 12, next: null(), flags, size, usage: USAGE, sharing: 0, nq: 0, q: null() };
+        let (mut buf, mut rq) = (0, MemReq { size: 0, align: 0, bits: 0 });
+        unsafe {
+            ck((self.f.create_buffer)(self.dev, &bi, null(), &mut buf), "create buffer")?;
+            (self.f.buf_req)(self.dev, buf, &mut rq);
+        }
+        Ok((buf, rq))
+    }
+
+    /// `size` bytes in `place`, of one of the memory types in `bits`.
+    unsafe fn memory(&self, size: u64, bits: u32, place: Place) -> io::Result<H> {
         // memory property bits: 1 device-local, 2 host-visible, 4 coherent, 8 cached
         let (want, avoid) = match place {
             Place::Vram => (1, 2),
@@ -383,49 +457,42 @@ impl Gpu {
             Place::Ram => (2 | 4, 1 | 8),
             Place::Readback => (2 | 4 | 8, 1),
         };
-        let size = size.max(16).next_multiple_of(16);
-        unsafe {
-            // storage | transfer src/dst | device address | indirect
-            let bi = BufferInfo { s: 12, next: null(), flags: 0, size, usage: 0x20 | 3 | 0x20000 | 0x100, sharing: 0, nq: 0, q: null() };
-            let mut buf = 0;
-            ck((self.f.create_buffer)(self.dev, &bi, null(), &mut buf), "create buffer")?;
-            let mut rq = MemReq { size: 0, align: 0, bits: 0 };
-            (self.f.buf_req)(self.dev, buf, &mut rq);
-            let ok = |i: &usize| rq.bits & (1 << i) != 0;
-            let fl = |i: usize| self.mem.types[i].flags;
-            let ty = (0..self.mem.nt as usize)
-                .filter(ok)
-                .find(|&i| fl(i) & want == want && fl(i) & avoid == 0 && fl(i) & 0xc0 == 0)
-                .or_else(|| (0..self.mem.nt as usize).filter(ok).find(|&i| fl(i) & want == want))
-                .ok_or_else(|| err(format!("no GPU memory type for {place:?}")))?;
-            let af = AllocFlags { s: 1000060000, next: null(), flags: 2, mask: 0 };
-            let ai = AllocInfo { s: 5, next: &af as *const _ as *const c_void, size: rq.size, ty: ty as u32 };
-            let mut mem = 0;
-            if let Err(e) = ck((self.f.alloc)(self.dev, &ai, null(), &mut mem), "allocate") {
-                (self.f.destroy_buffer)(self.dev, buf, null());
-                return Err(err(format!("{e} ({:.2} GB, {place:?})", size as f64 / 1e9)));
-            }
-            ck((self.f.bind)(self.dev, buf, mem, 0), "bind buffer")?;
-            let a = AddrInfo { s: 1000244001, next: null(), buffer: buf };
-            let addr = (self.f.addr)(self.dev, &a);
-            let mut ptr = null_mut();
-            if place != Place::Vram {
-                ck((self.f.map)(self.dev, mem, 0, u64::MAX, 0, &mut ptr), "map buffer")?;
-            }
-            if matches!(place, Place::Vram | Place::VramMapped) {
-                self.used.fetch_add(size, Relaxed);
-            }
-            Ok(Buf { buf, mem, place, size, addr, ptr: ptr as *mut u8 })
+        let ok = |i: &usize| bits & (1 << i) != 0;
+        let fl = |i: usize| self.mem.types[i].flags;
+        let ty = (0..self.mem.nt as usize)
+            .filter(ok)
+            .find(|&i| fl(i) & want == want && fl(i) & avoid == 0 && fl(i) & 0xc0 == 0)
+            .or_else(|| (0..self.mem.nt as usize).filter(ok).find(|&i| fl(i) & want == want))
+            .ok_or_else(|| err(format!("no GPU memory type for {place:?}")))?;
+        let af = AllocFlags { s: 1000060000, next: null(), flags: 2, mask: 0 };
+        let ai = AllocInfo { s: 5, next: &af as *const _ as *const c_void, size, ty: ty as u32 };
+        let mut mem = 0;
+        ck(unsafe { (self.f.alloc)(self.dev, &ai, null(), &mut mem) }, "allocate").map_err(|e| err(format!("{e} ({:.2} GB, {place:?})", size as f64 / 1e9)))?;
+        Ok(mem)
+    }
+
+    /// Counts a buffer that got its memory, or takes back one that did not.
+    unsafe fn finish(&self, mut b: Buf, ptr: *mut u8, ready: io::Result<()>) -> io::Result<Buf> {
+        if matches!(b.place, Place::Vram | Place::VramMapped) {
+            self.used.fetch_add(b.near, Relaxed);
         }
+        if let Err(e) = ready {
+            self.free(b);
+            return Err(e);
+        }
+        let a = AddrInfo { s: 1000244001, next: null(), buffer: b.buf };
+        (b.addr, b.ptr) = (unsafe { (self.f.addr)(self.dev, &a) }, ptr);
+        Ok(b)
     }
 
     pub fn free(&self, b: Buf) {
         if matches!(b.place, Place::Vram | Place::VramMapped) {
-            self.used.fetch_sub(b.size, Relaxed);
+            self.used.fetch_sub(b.near, Relaxed);
         }
         unsafe {
             (self.f.destroy_buffer)(self.dev, b.buf, null());
-            (self.f.free)(self.dev, b.mem, null());
+            // no memory is allowed here
+            b.mem.iter().for_each(|&m| (self.f.free)(self.dev, m, null()));
         }
     }
 

@@ -1,6 +1,6 @@
-# CPU / SSD research log (E1–E37)
+# CPU / SSD research log (E1–E58)
 
-**Status: paused on 2026-12-23.** This file records what was tried, what was measured, what is still open, and how to pick it up again.
+**Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
 **Goal:** run any GGUF model on the CPU, streaming from SSD where needed, with no GPU at inference. Target: 50 tok/s raw on a 27–30B dense model, output identical to plain greedy decoding, no per-model training.
 
@@ -44,6 +44,93 @@ tok/s = E × memory speed / bytes read per pass
 ```
 
 A 27B model at Q6_K is 22.9 GB, and the CPU reads RAM at about 55–63 GB/s. That is 2.7 passes per second, so 50 tok/s needs E ≈ 18.
+
+### The two walls of the CPU (E47)
+
+A pass over level i of a ladder (free guesser, then copies with more and more bits, then the exact model) reads `B_i` bytes, calculates `N_i` rows and yields `E_i` tokens. For 50 tok/s on this CPU both have to hold:
+
+```text
+memory :  sum B_i / E_i  <=  57 GB/s / 50  =  1.14 GB per token
+compute:  sum N_i / E_i  <=  98 rows/s / 50 = 1.96 rows per token     (27B)
+copies :  E_(i+1) = 1 / q(R_i),   q = share of wrong tokens of a copy with R bits
+```
+
+- (98 is now 111 to 119, see E49.) The compute wall is new: our best kernel calculated 98 rows of the 27B per second (E31, 512 rows, *measured*), so **wide trees are not free on the CPU**. More than half of all guesses have to be right, whatever the memory does.
+- Check against measured speeds without guessing: 27B Q6 2.5 (llama.cpp 2.7), Qwen4 17.8 (16.3).
+- **Copies do not get there.** The gains of E33, E36 and E41 were measured one at a time and do *not* add up (E47 in section 4), and below about 1.7 bits a copy falls apart. With the measured curve, moved to the 27B by the 1.6 bits that Q2_K shows (*assumed* to hold), a copy pays only while the free guesser yields fewer than about 5 tokens per pass (Q4 file).
+
+*Projected*, dense 27B at Q4 (16.5 GB), best ladder for every guesser:
+
+| Tokens per pass of the free guesser | 1 | 3 (today) | 6.7 (best published, DDTree) | 10 | **14.5** |
+|---|---|---|---|---|---|
+| tok/s | 8 | 13 | 23 | 34 | **49 to 50** |
+
+So a dense 27B needs a guesser of well under 1 GB per token (E49: one that guesses whole blocks may be larger) that yields 14.5 tokens per pass with at most 2 guesses per token. As one chain that means about 95% right. Nothing we know does that on free text; the gap is 4.8x at E = 3 and 2.2x at the best published one. The assumption to break is the guesser, not the bits.
+
+**In general: 50 tok/s on this CPU needs `active GB per token / E <= 1.14`.** Active GB allowed for E = 1 / 2.4 / 3.5 / 5: 1.1 / 2.7 / 4.0 / 5.7. That is the size of a mixture's active part, not of its file.
+
+Qwen4-35B-A3B on the CPU alone, *projected* from the bytes per pass in `TODO.md` (rows of the new layer and 1.3 GB per pass for its guesses assumed; the second number with the output head proved from 4 bits, E40, and a 3-bit head for guessing): free chat 25 to 31 tok/s (E 2.36), code edits **52 to 63** (E 5.63). Free chat needs E = 4.5 for 50.
+
+One more lever: the CPU cores get 57 GB/s, but the memory gave 71 GB/s when a second reader joined (*measured* with the graphics card). The small graphics unit inside the 9700X could be that second reader; it is not visible to Windows on this PC. At 71 GB/s Qwen4 needs E = 3.4 and the dense 27B 11.6 (*projected*; what that unit really reads is not known).
+
+### Large models: CPU alone, and with the GPU (E48)
+
+All *projected*, with Qwen4's curves for every mixture, rough sizes, and 1.5 rows per accepted token.
+
+**CPU alone.** Different experts per token in a pass of 1 / 4 / 16 / 64 / 256 rows: 1 / 0.616 / 0.363 / 0.180 / 0.075 (*measured* on Qwen4), so guesses share the dense part but the experts only slowly. A 60 GB mixture gets 16 / 24 / 34 / 48 tok/s at E = 1 / 3 / 6.7 / 14.5: the same 14.5 as a dense 27B. 235B at 3 bits stays at 5 to 14 and 671B at 4 to 6 for any E up to 30.
+
+**With the GPU**, missed experts calculated by CPU and GPU together (E46), 27 GB of GPU memory and 52 GB of RAM:
+
+| Model | no guesses | E = 2.4 | E = 6.7 |
+|---|---|---|---|
+| Mixture, 60 GB | **122** | 151 | 209 |
+| Mixture, 235B at 3 bits (87 GB) | 32 | 32 | 37 (50 if the SSD is never waited for) |
+| Mixture, 235B at 4 bits (129 GB) | 12 | 10 | 11 (22) |
+| Mixture, 671B at 2 bits (165 GB) | 13 | 11 | 11 (19) |
+
+The 60 GB mixture is the one large case that does not hang on the curve: with no guesses 122 tok/s if the experts used last are held, 58 with popular ones, 46 if there is no pattern at all (39 if the CPU alone calculates the missed ones, without E46).
+
+| Dense model at Q4 | E = 3, best with or without a copy on the GPU | E = 6.7 |
+|---|---|---|
+| 40B (24.5 GB, fits) | 77 | 172 |
+| 70B (42.5 GB) | 19 (copy of 3 bits) | 26 (none) |
+| 123B (75 GB) | 5 (copy of 1.7 bits) | 9 (none) |
+
+### The equation checked again, with the model free (E49)
+
+The user doubted the equation of E47. It holds, but three things put into it were wrong or too narrow:
+
+1. **The choice of models was biased.** The CPU never sees the size of a file, only the **active GB per token**. E48 took large mixtures that read much per token (60 GB class: 3.4 GB, 235B: 8.9 GB) and left out those that read little (80B-A3B: about 2.4 GB of a 48.5 GB file).
+2. **A guesser does not have to be under 1 GB.** That holds for one that reads its weights once per *token*. A block guesser (DFlash) reads them once per *pass*, so the law is `(B + G) / E <= 1.14 GB`.
+3. **98 rows/s was the speed of our kernel for 8-bit weights** (Q6 file, fed from SSD). A new 4.5-bit kernel (AVX-512 VNNI, weights in the core's cache, control: 0 of 432 results differ from plain loops) reaches 3.0 to 3.2 T multiplications/s on 7 cores, **111 to 119 rows/s** of the 27B (*measured* as the best 1% of short windows, because a game was using the PC). So the wall is real and only 1.2x further away. RAM was not measured again for the same reason.
+
+For exact text of a dense model there is no fourth lever: a weight that was not read could have changed the answer (E5, E30, E42 and A1 found nothing to skip). What is left is GB per pass, GB/s and tokens per pass.
+
+All *projected* (`any.py`): chain of guesses, each right with chance p, best length chosen; 95% of the memory speed for dense models and 80% for mixtures; Qwen4's curve for shared experts; active GB of the 80B and 125B estimated from their config and file size. Controls, plain: Qwen4 14.0 (llama.cpp 16.3 *measured*), 27B at 81 GB/s 4.4 and 80B 27.5 (Janas-LLM reports 4.4 and 26.4 on its laptop).
+
+| CPU alone, 57 GB/s | no guess | p = 0.78, best published guesser in chat | p = 0.88, same on maths | 50 tok/s needs p |
+|---|---|---|---|---|
+| Dense 27B, 4.9 bits (16.5 GB) | 3.3 | 13.5 | 24 | 0.955 |
+| Dense 27B, 2.4 bits (8.2 GB) | 6.6 | 25 | 42 | 0.905 |
+| 35B-A3B Q4 (Qwen4) | 14 | 32 | 48 | 0.89 |
+| 80B-A3B Q4 (48.5 GB) | 19 | 33 | 47 | 0.895 |
+| **80B-A3B at 3 bits (28.5 GB)** | 30 | **52** | 75 | **0.765** |
+| 125B-A6B at 4 bits | 10 | 21 | 30 | 0.95 |
+
+p comes from the tokens per pass that the authors of DFlash 2 report for Qwen3.8-27B (4.10 on MT-Bench, 5.46 on GSM8K, 8 rows) and Qwen3.8-Flash-Next (2.83, 4 rows). Nothing of it was run here; our own numbers in free chat are lower (2.98 on Glimmer with the first DFlash, 2.17 to 2.36 on Qwen4 with MTP). A file of fewer bits is another model with other answers: "same text" means the same as that file.
+
+With the GPU (27 GB held, the rest in RAM, missed experts calculated by both, E46), **without guesses**, if experts used last / popular ones / no pattern holds:
+
+| Mixture | tok/s |
+|---|---|
+| 80B-A3B Q4 (48.5 GB) | 148 / 93 / 74 |
+| **125B-A6B at 4 bits (about 65 GB without its table)** | 82 / 50 / 42 |
+| 125B-A6B at 3 bits (about 55 GB) | 96 / 63 / 53 |
+| 120B-A5B (61 GB, the target of E48) | 97 / 47 / 36 |
+
+**The 125B is Qwen3.8-Flash-Next** (125B with 6B active, plus an n-gram table of 51B that is only looked up). Its GGUF says `qwen4exp`, **the architecture this engine already runs**. What our loader refuses today: 512 experts (256), 10 used (8), experts 640 wide (a multiple of 256), low rank 320 (256). Its table (29 GB at 4 bits) no longer fits in RAM next to the experts and has to be read from SSD.
+
+**Janas-LLM** (github.com/prabanta-dev/janas, C, GPL-3, so do not copy code) already holds experts used often in RAM, reads the rest from SSD and checks guesses with the same text. Its author reports Qwen3-Next-80B Q4 (48.4 GB) on a laptop with 32 GB of RAM: 24 to 26 tok/s plain, 37 with MTP, and 11 tok/s for the 125B at 2 bits (66.5 GB). Another user found 6x over llama.cpp on a PC with 16 GB, at 3.4 tok/s. So a cache of experts on CPU and SSD is **not new**; GPU, CPU and SSD on one matrix with the same bits still is, as far as we know.
 
 ### Streaming from SSD (E31)
 
@@ -155,6 +242,10 @@ What limits it:
 | E33 | Ideal weight coding | About 1 bit per weight better than llama.cpp in the body, but only with an entropy code. Fast fixed-width tiles save nothing | Closed for 50 tok/s; the output head is open |
 | A1 (August 2026) | Skip blocks of 32 columns that add little to the result, ranked by size of the weights times size of the input | SmolLM2-135M Q8_0, 128 tokens. Share of all weight bytes that could be skipped: 0% at 0.1% error per matrix, 0.0006% at 0.5%, 0.002% at 1%. The gate was 5% at 0.1%. Even a perfect ranking, which has to read the weights first, reaches only 0.01% at 1% on the FFN down matrices | Closed (135M) |
 | A2 (August 2026) | Keep the last token's result of a matrix and calculate only the blocks whose input changed (attention output matrix, one layer at a time) | SmolLM2-135M Q8_0, 128 tokens, same text for all 30 layers. Layer 18 skips 16% of its own bytes, the other 29 at most 0.2%. That is about 0.04% of the model (calculated, not measured). It is an approximation, so the same text is luck and not a proof | Closed (135M) |
+| E39 | More bits for experts that are used often, fewer for rare ones, same mean size | Qwen4 routing, bits chosen on one half of the recording and judged on the other: 0.1 to 0.6 bits **worse** than the same bits for all. On paper, knowing the future, 0.62 better | Closed (Qwen4): which experts are popular changes with the text |
+| E42 | The expert cache for dense models: low bits everywhere, all bits only for the neurons used last | 0.6B, 1152 tokens. 10% of the neurons hold this share of the energy of the next 32 tokens: random 0.099, popular 0.376, used last 0.440, both 0.451, knowing the future 0.597. Same next token, 2 bits plain 42.5%, with 10% exact neurons: popular 51.6, used last 51.8, both 54.2, future 57.1. 3 bits plain 71.5%: 75.8 / 75.7 / 76.1 / 78.1 | Closed (0.6B): dense neurons repeat far less in time than experts do, and the same bytes spent evenly do as well |
+| E43 | Not all layers alike: some exact, the rest low-bit. Exact ones in front would find a wrong guess before the pass ends | 0.6B, 3 bits plain 71.5%. First 7 / 14 / 21 of 28 layers exact: 73.4 / 74.7 / 81.8; last 7 / 14 / 21 exact: 76.0 / 83.4 / 90.4. Even bits do better: 4 bits everywhere 83.9 at fewer bytes than 7 exact layers | Closed (0.6B): a quarter of a pass finds almost none of the wrong guesses |
+| E40 | Prove the winner of the output head from a low-bit copy: weights rounded up or down at random with a seed of our own, so Hoeffding bounds the error of every row; the rows that are left are calculated exactly | Real head of Qwen4 (248,320 x 2048), 979 real states, greedy, bound for 1e9 tokens at 1e-12: no bound broken. Rows left, middle / 90th percentile: 2 bits all, 3 bits 385 / 28,504 (159 / 9,398 with 64 exact columns), 4 bits 4 / 43, 5 bits 1 / 6. Bytes against the Q8 head: 4 bits about 0.53, 3 bits about 0.45 (*calculated*). The worst-case bound of E12's kind needs 0.79 to 1.35 | **Works** offline, small: about 9% fewer bytes per token on Qwen4 for the CPU, 3 to 4% of a GPU cycle (*projected*). Not tested: 0.6B, sampling |
 
 ### More tokens per pass
 
@@ -175,10 +266,29 @@ What limits it:
 | E28 | Think in parallel parts, then merge | E 2.86 on tasks that split. At most about 2.7 on real logs | Closed |
 | E29 | A small model from another family as a text drafter | 0.6B for 30B: agreement 0.434, E 1.77. The 30B needs about 12.4 | Closed for 30B |
 | E32 | Low-bit copy of the same weights | See section 2. In llama.cpp today: 2.48 tok/s against 2.49, no gain | **Open**, needs our own engine |
-| E34 | Copy made of the top bits of 4-bit weights, on our GPU engine (Glimmer 30B Q4_K) | Same next token as the exact model: top 3 bits 75.4% (79.9% when refitted freely, the best case), top 2 bits 36.6% (54.6% refitted). Control with all 4 bits 98.8%. Drafter on the copy's state: 3.18 and 2.17 tokens per pass, against 3.52 on the exact one | Closed for 4-bit files. Open for Q6_K |
+| E34 | Copy made of the top bits of 4-bit weights, on our GPU engine (Glimmer 30B Q4_K) | Same next token as the exact model: top 3 bits 75.4% (79.9% when refitted freely, the best case), top 2 bits 36.6% (54.6% refitted). Control with all 4 bits 98.8%. Drafter on the copy's state: 3.18 and 2.17 tokens per pass, against 3.52 on the exact one | Closed for 4-bit files. Open for Q6_K. The copy used its own memory of the text, see E41 |
 | E35 | Guessing with the known draw: at temperature > 0 the noise that the exact model adds to each token is fixed by seed and position, so the drafter's candidates get the same noise | Glimmer 30B at T=1, top 20, 0.95, 4 prompts x 6 seeds: better on 6 of 6 seeds, 2.77 to 2.87 tokens per pass, 71.7 to 73.9 tok/s (+3%). Qwen4 with its MTP layer: about +4 to 6%. Nothing at temperature 0. Same text | **Works**, in the engine (`Lattice::new` and `chances` in `src/bin/magic/guess/`) |
 | E36 | Repair the low-bit copy: (a) with the 16-256 strongest directions of its error, found on other chats, (b) by reusing `Wlo x`, which the exact check computes anyway, for new inputs that are mixes of old ones | 0.6B, 1152 tokens of new text, extra bytes counted as 8-bit. Wrong tokens: 2 bits 57.6%, 3 bits 28.5%, 4 bits 16.2%, 5 bits 8.6%, so **each bit cuts them by 1.8 to 2.0**. (a) rank 16 for 0.16 bits: 57.6 to 36.5% and 28.5 to 17.1%, as good as almost one more bit. Rank 64 and 256 add little. (b) no better than (a) at equal size (67.8 against 69.4% right at 2.63 bits, 85.1 against 83.9% at 3.63). *Projected* for a 60 GB dense model with 24 GB of it on the GPU, if it behaves like the 0.6B: 3.4x with the plain copy, 5.1x with (a) | (b) closed. (a) open for models larger than the GPU, but **not new**: BitNest (arXiv 2610.02800) splits the bits, EoRA (arXiv 2410.21271) does the repair |
 | E37 | How many guesses to check. `old`: most tokens per ms, but by hand (1.35x the time, chance 0.02) without a drafter. `ratio`: most tokens per ms everywhere. `rate`: against the speed of the whole answer. `cal`: `ratio` with the guessers' chances corrected while running, because they are too sure of themselves (Qwen4 expects 2.57 tokens per pass and gets 2.20) | Replay (`magic guess`, modelled tok/s), old / ratio / rate / cal / rate and cal: Qwen4 181.8 / 181.7 / 178.0 / 184.7 / 184.0, Glimmer 97.0 / 97.1 / 97.7 / 98.7 / 99.2. Real `magic bench` on the 0.6B, three alternating rounds: ratio the same as old within 1.3%, cal 1 to 5% slower on greedy code edits, 3% on average | `ratio` is **in the engine**: same speed, no number chosen by hand. `rate` and `cal` closed in this form: at most 2% on replays, and the correction hurts copying |
+| E41 | The low-bit copy reads the exact model's memory of the text (KV) instead of its own | 0.6B, 3 texts, control with all bits 100%. Same next token as exact, own memory, then exact memory renewed every 32 / 8 / 1 tokens: 2 bits 8.8%, then 42.5 / 48.3 / 57.1; 3 bits 59.6, then 71.5 / 74.6 / 77.3; 4 bits 79.7, then 83.9 / 85.0 / 86.5; 5 bits 88.8, then 91.4 / 92.3 / 93.5. Tokens in a row until the first mistake, checks of 32: 3 bits 2.31 to 3.78, 4 bits 3.67 to 5.08, 5 bits 6.14 to 8.42. No extra bytes read | **Works, open** for models larger than GPU memory. **Not new**: QSpec (arXiv 2410.11305), SubSpec (arXiv 2509.18344). E36 already did it; E34 did not, so its 75.4% is too low (about 83% *projected*). For Glimmer that changes nothing: it fits on the GPU, and about 83 tok/s *projected* is no gain over 80 |
+| E45 | Mixture larger than its memory: guess with the model itself and leave out the experts that are not held; no second copy | Real Qwen4 weights in plain arithmetic, 384 tokens, experts as LRU left them at the last check (every 16 tokens), control 100%. Same next token: 30% held 77.3%, 20% held 66.7%, 10% held 44.8%; the best *held* experts instead of the missing ones 70.3% at 20%; 20% at random 26.6%. Right in a row 4.5 / 2.7 / 1.2 / 3.5 / 0.2 | Works, weak, **not new**: CCAMoE (arXiv 2611.28550). It cannot lower the bytes: see "The law of a mixture" below |
+| E47 | All ways to improve a copy at once, at 1 to 3 bits: importance scaling with an ideal entropy code (E33, weighted without gradients), exact memory (E41), rank-16 repair (E36), repair fitted along the copy's own path | 0.6B, 1152 tokens, control 100%. Same next token without repair / rank 16 / rank 16 own path / rank 64 own path: 2.83 bits 78.8 / 79.5 / 77.1 / 78.1; 1.89 bits 46.7 / 53.2 / 54.0 / 57.1; 1.04 bits 5.1 / 15.6 / 25.8 / 31.6 (repair costs 0.16 or 0.63 bits more). The output head coded at 0.1 to 0.65 bits costs another 1 to 5 points. For comparison plain 3-bit blocks with rank 16: 82.9 | Closed (0.6B): the gains do not add up, no useful copy under 2 bits. The two walls above say what that means |
+| E48 | Use what the exact model said *behind* a wrong guess (it is calculated and thrown away today) as the guess of the next pass | 0.6B, only 39 wrong chains per guesser. Tokens of the next pass, 3-bit guesser / 2-bit guesser: new guess 3.54 / 2.13; exact answers behind the wrong one 1.51 / 1.21; the old guess kept 1.56 / 1.28; best of all of them 3.77 / 2.33 | Closed (0.6B): 1.07 to 1.10x at most, more rows. After a wrong token the sentence goes another way |
+| E49 | The equation of E47 checked again: kernel speed, size of the guesser, choice of the models | See "The equation checked again". Kernel 111 to 119 rows/s of a 27B instead of 98 (*measured*). *Projected*: 80B-A3B at 3 bits 52 tok/s on the CPU alone in chat with a guesser as good as the published ones; dense 27B 13.5 (Q4) to 25 (2.4 bits) | **Open, best lead**: Qwen3.8-Flash-Next (125B), same architecture as Qwen4 |
+| E52a | Repair what the guessing layer (MTP) hands on to its own next step with a linear map, fitted on exact states while running | Qwen3.8-27B Q6_K, 24 free chats, 11,312 recorded exact states; the replay in plain arithmetic gives the engine's tokens per pass. **Perfect** states at every step would give 4.4 instead of 3.8 tokens per pass. Ridge maps judged on 8 other chats, first guess right: 80.3% without a map, at best 79.9% learned on 4 chats and 78.9% on 16; the state before and the token as further inputs change nothing | Closed: no map was better than none, and even perfect repair is worth 1.15x |
+| E52b | Top bits of a 6-bit file as the guesser of its own exact model (E34 left this open) | Qwen3.8-27B Q6_K on our GPU engine, 1417 tokens. Same next token as the exact file: all bits 99.9% (control), top 5 bits 95.3%, top 4 bits 91.5%, top 3 bits 81.5%. The guessing layer works as well on the copy (3.32 tokens per pass on 4 bits, 3.21 on all) | 4 bits miss the 95% that the budget needed. *Projected* 83 tok/s against 68, so not alone; see "What 5x needs" |
+| E52c | Read only the stretches of old keys that matter: a scout names the blocks of 64 keys a row needs, the others are skipped | Qwen3.8-27B Q6_K, 64,000 tokens of a real long text, the 16 full-attention layers. Even with a **perfect** scout, all but 1/1000 of the attention needs 73.3% of the blocks for 1 row, 93.7% for 8 rows, 99.5% for 64 rows (blocks of 16 keys: 64.6 / 89.8 / 99.0%). All but 1/100: 47.0 / 77.2 / 96.0% | Closed for this model: rows look at different places, so a wide pass needs nearly all of it |
+| E52d | Fewer bits for the guessing layer itself, to make its steps cheaper | Qwen3.8-27B Q6_K, 12 free chats, 1870 tokens, tokens per pass: all bits 3.360, top 5 bits 3.330, 4 bits 3.220, 3 bits 2.773. All its steps together take 5.3 of the 51 ms per pass, so little can be saved | Closed: it loses more tokens than it saves time |
+| E52e | The guesser is too modest: it says 0.597 on average for its first guess, the truth is 0.779. Its logits times 2 fit best (0.782) | Same chats in the engine, tokens per pass and tok/s: times 1 3.366 and 66.4, times 1.5 3.366 and 65.1, times 2 3.300 and 62.7; with other tree sizes at best 3.409 and 57.2 | Closed: honest chances make the tree deeper, not better, and the extra steps cost time |
+| E52f | The guesser chooses its tokens without reading the output matrix: a copy with **one bit per weight** (its sign) and the input in 4 bits name 48 rows, and only those are multiplied exactly. Whole vocabulary instead of its first 65,536 tokens | Qwen3.8-27B Q6_K. On 1216 recorded states (plain arithmetic): 159 MB read instead of 1043, the true best token found every time, the best four 99.6%. In the engine, 12 free chats, 1870 tokens, same run: a step 1.23 to 1.05 ms, tokens per pass 3.397 to 3.532, **69.5 to 73.0 tok/s (+5%)** | **Works**, in the engine (`gpu/find.rs`). It only guesses, the exact model still reads its whole output matrix. With E52g in the engine, free chat greedy / T=.7 / T=1, *measured*, identical text 12/12: Qwen3.8-27B 68 / 68 / 66 to **74 / 76 / 71**, RVN 85 / 81 / 77 to 93 / 89 / 83, Qwen4 178 / 194 / 196 to 188 / 208 / 209; Glimmer (80 / 88 / 82) and the 0.6B (803) the same as before |
+| E52g | Split the columns of a matrix over more subgroups: 2400 to keep busy instead of 512 | Qwen3.8-27B, ms of a pass with 1 / 16 / 32 / 64 rows: 39.9 / 41.9 / 46.5 / 62.8 to 38.2 / 40.7 / 45.3 / 57.9. RVN 29.5 / 32.9 / 37.2 / 55.1 to 28.8 / 32.1 / 36.4 / 53.6. Glimmer, Qwen4 and the 0.6B: nothing beyond the noise. 1200 and 5000 are no better | **Works**, in the engine (`BUSY` in `gpu/mat.rs`): 2 to 4% on two models |
+| E52h | Larger tree for the guesser, after E52f made its steps cheaper | Same chats; rows per step, steps, chance to go on: tokens per pass, ms per pass, tok/s. 4, 8, 0.35: 3.532, 48.4, **73.0**. 8, 8, 0.20: 3.679, 51.2, 71.8. 8, 8, 0.15: 3.769, 52.9, 71.3. 6, 9, 0.15: 3.769, 53.3, 70.7. 8, 9, 0.06: 4.022, 57.9, 69.5 | Closed: more tokens, but every extra one costs more time than it brings. The size stays |
+| E53 | Read a prompt in passes of 128, 256 or 512 rows instead of 64 | Kernel alone (`magic probe` in a copy, `matmul_f16.comp`, sizes of the 27B models, Q4_K and Q6_K nearly equal), us for 64 / 128 / 256 / 512 rows: ffn in 311 / 560 / 1085 / 2258 (floor of the memory 237), ffn out 151 / 302 / 580 / 1148 (119). At 64 rows it already does 55 T mult/s of the about 66 that f16 can do | Closed for the 27B models with f16: at most 1.15x on the matrices. The 1.6x that was *projected* before is wrong |
+| E54 | Attention over a long text at the speed of the memory: load each key in pieces of 64 bytes, let four lanes swap values instead of loading them one by one | One layer alone, sizes of RVN, 110,000 positions, ms before and after: 1 row 1.59 and **0.91** (floor 0.72), 8 rows 1.64 and 1.25, 16 rows 1.70 and 1.69, 64 rows 3.47 and 3.25. With 64 rows the matrix cores need 2.87 with no loads at all, so memory is not the limit there. f16 queries, and workgroups that share queries, change little. A real chat, RVN, 71,650 tokens, 500 written: 58.5 and 59.1 tok/s before, 60.6 after, same text; reading 794 and 802 tokens/s | Kept, but worth only about 1.03x: a guessed pass holds more rows than one (how many was not counted), and with many rows arithmetic is the limit. Closed as a way to faster long chats with f16; the "2x" *projected* before is wrong |
+| E55 | Read a prompt faster with another matrix kernel at 64 rows: int8 on the matrix cores, or one load of the inputs for 32 or 64 weight rows instead of 16 | Kernels alone (`magic probe`, Q4_K, sizes of the 27B models, 64 rows, best split, us): ffn in today 313, int8 582, shared by 32 rows 325 (986 with 64 rows at once), floor of the memory 237; ffn out 163, 359, 168, floor 119. Multiplications with no loads at all: f16 87 T/s, int8 174 T/s, so the 66 T noted before is not the limit of f16. int8 loses its lead because Q4_K has a scale every 32 columns and each partial sum has to be scaled outside the cores; splitting the scale into two int8 products costs as much as f16. One int8 version was tried | Closed in this form. At 64 rows no kernel can be more than 1.3x on the matrices, the memory stands there |
+| E56 | Read a prompt without the work nobody asks for: output head only for the last pass, the rows of a chain folded into the memory at once instead of a second time with the next pass; and a pass of a new chat ends where its text leaves a known one, with a snapshot there | RVN, 9,000 tokens, *measured*: 1,055 to 1,078 tok/s with all answers, 1,160 to 1,185 without (1.08 to 1.12x). Answers, drafts, snapshots and going back to a snapshot are the same. A pass takes 52 to 54 ms on the GPU and 1.1 ms outside it, so queueing passes ahead is worth 2%. Server, RVN, three new chats with 13,680 shared tokens, one run each, old build against new, *measured*: first chat 16.1 and 14.2 s, second 9.0 and 8.2 s (it only shows where the texts part), third 8.8 and 3.1 s (8,403 against 2,850 tokens read) | Works, in the engine. The *projected* 1.2x was not reached |
+| E57 | The published DFlash 2 drafters (block 8, 5 layers) for Qwen3.8-27B and Qwen4-35B-A3B in place of the layer that guesses inside the file; then both kinds of guesses joined in one tree | `magic bench free`, 6 prompts of 256 tokens, greedy / T=.7 / T=1, with E58 in both, *measured*, same text 12/12 each: RVN 100 / 88 / 92 tok/s (4.08 tokens per pass) against 96 / 92 / 85 (3.59) of the layer; Qwen3.8-27B 79 / 77 / 79 (4.10) against 76 / 79 / 74 (3.55); Qwen4 179 / 186 / 178 (2.43) against 185 / 205 / 206 (2.39). Joined, replay on two RVN texts: 63 guesses 4.30 tokens per pass for DFlash 2 alone, 4.47 for both, and the time of both guessers eats it. All 200 guesses of both together hold only 4.77 | Not in the engine: about 1.03x on two models, within the noise of 6 prompts, for 1.14 GB of GPU memory; worse on the third. The 4.10 tokens of its authors are right, and too few. More width brings nothing, what the guessers know is the limit. The code is in `target/research/e57/drafter.diff` |
+| E58 | A delta net reads a tree of guesses without reading the start of each branch again: visit the rows depth first, keep the state where the tree branches | Found because real passes took 40 ms where the tuning, which only knows chains, said 35. RVN, ms per pass, chain / tree of halves, before: 24 rows 34.8 / 38.3, 32 rows 36.2 / 41.3, 64 rows 52.3 / 65.4. Kept in shared memory (20 KB per group): 32 rows 41.7 / 41.9, slower for chains. In registers: 39.1 / 39.0. In GPU memory: 24 rows 35.0 / **35.3**, 32 rows 36.5 / **37.0**, 64 rows 52.8 / **54.0**. All *measured* | Works, in the engine. Free chat with the layer inside the file, average of the three settings: RVN 88 to 91, Qwen3.8-27B 74 to 76 tok/s, one run each; Qwen4, with about as many tokens per pass, unchanged (202 and 199) |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -186,6 +296,139 @@ What limits it:
 | # | Idea | Result | Status |
 |---|---|---|---|
 | E31 | Stream all weights from SSD | 0.6B output identical to RAM. One chat 11.4 against 89.8 tok/s; 256 chats together 1935 against 2249 | **Works** |
+| E38 | Mixture of experts larger than its memory: hold the experts used **last** (LRU), not the most popular ones | Table below. Replayed on the recording of E22; run in the engine in E50 | **Works** |
+| E50 | E38 in the engine: the GPU looks up, brings in and throws out experts inside the pass; and the sizes and weight types of the 125B | See "Experts used last, in the engine" | **Works** on Qwen4; the 125B itself not run |
+| E51 | Long chats without getting slow; the real 125B; bugs of the whole engine | See "Long chats, and the real 125B" | **Works.** Qwen4 writes 87 tok/s plain at 128,000 tokens; the 125B runs at 64 to 77 tok/s |
+
+**Experts used last against popular experts (E38).** Qwen4-35B-A3B, 5,983 recorded tokens, 40 layers, 8 of 256 experts per layer, judged on the second half. Share of the needed experts that are *not* held:
+
+| Experts held | Most popular ones | Used last (LRU) | Same, order of the tokens shuffled (control) | Best possible, knowing the future |
+|---|---|---|---|---|
+| 5% | 0.896 | 0.510 | 0.938 | 0.296 |
+| 10% | 0.808 | 0.338 | 0.829 | 0.177 |
+| 20% | 0.658 | **0.177** | 0.659 | 0.084 |
+| 30% | 0.529 | **0.101** | 0.506 | 0.046 |
+| 50% | 0.316 | 0.038 | 0.256 | 0.017 |
+| 70% | 0.151 | 0.015 | 0.083 | 0.005 |
+
+- The control shows that the gain is order in **time**: 43.6% of the needed experts were used one token before, 71.4% within 8, 92.4% within 64. The note on E22 that put it down to popular experts was wrong.
+- It is not copied text: 0.101 missed on new text and 0.107 on tokens that could be copied (30% held). It varies: 0.068 to 0.142 per 250 tokens, 0.375 in the worst 1% of the tokens.
+- Cost of a miss is `bytes of the active experts x share missed / speed of the path`. Qwen4 with 6.2 GB of its 20.7 GB of experts on the GPU: 2.3 ms more per row over PCIe, twice that if the expert is read again to keep it (*projected*).
+- *Projected* for models that do not fit, one row, no guessing, with **Qwen4's curve taken for all of them** and sizes that are rough: 60 GB (gpt-oss-120b class) about 105 tok/s, popular experts on the GPU and the rest on the CPU about 54; 235B-A22B at 3 bits (87 GB) about 24 against 8.5; at 4 bits (129 GB) about 8.7 against 2.5; 671B at 2 bits (165 GB) about 9.4 against 2.8.
+- **The unknown is the curve of other models.** MoE-SpeQ (arXiv 2511.14102) reports only 29.2% hits with LRU on DeepSeek-V2-Lite. Qwen4 is the only mixture on this PC.
+- Same text: an expert has to be calculated by the same GPU kernel wherever its weights lie. The CPU adds in another order, so its sums differ in the last bits.
+
+**Experts used last, in the engine (E50, 2026-12-25).** Qwen4-35B-A3B, `magic bench free --ctx 32768`, all *measured*, identical text 12/12 in every row:
+
+| Run | GPU memory | Plain | Guessed: greedy / T=0.7 / T=1 |
+|---|---|---|---|
+| Before | 25.7 GB | 122 | 185 / 185 / 187 |
+| All experts on the GPU, new code | 25.7 GB | 122 | 185 / 185 / 188 |
+| 77 of 256, copies of 77 in RAM | 11.6 GB | 94 | 117 / 121 / 120 |
+| 77 of 256, copies of 40 | 11.6 GB | 88 | 111 / 114 / 112 |
+| 77 of 256, copies of 16 | 11.6 GB | 83 | 104 / 105 / 105 |
+
+- At the user's own setting (context 153,600) 248 of 256 experts fit: 118 plain, 177 / 187 / 188 guessed, 1.9 GB of system memory.
+- Two answers of 700 tokens are the same byte for byte with 77 and with all 256 experts on the GPU; so are 5,453 tokens read again after going back, and texts that were parked.
+- Nothing else got slower, free chat before and after: 0.6B 798 / 797, Glimmer 77 / 79 (87 / 89 at T=0.7; its pass of 64 rows went from 55.7 to 50.4 ms), RVN 84 / 85.
+- Mostly 9 to 14% of the experts are missed (one text 33%); E38 said 10.1%. It costs 2.4 ms per token, E38 projected 2.3.
+- One expert is a matrix at an address, so the kernel does not change when it moves, and neither do the bits.
+- Throwing out an expert that has no copy in RAM means writing it back over the same PCIe. That is why copies pay: always writing back gave 81 plain.
+- The price of a row has to be learned while writing: misses depend on the text. With the price measured at the start, guessing gave 107 to 111 instead of 117 to 121.
+
+*The 125B without its file.* `target/research/e50/standin.py` writes 5 layers with the names, sizes and types of the published 2-bit file and random weights; llama.cpp and the engine then have to say the same. 158 of 160 next tokens agree. The first version of the file was worthless: its weights were not balanced around 0, so 160 prompts had 2 different answers, and 160 of 160 agreed for nothing.
+
+**Long chats, and the real 125B (E51, 2026-12-25).**
+
+*What a long text cost.* Qwen4 looks at 512 blocks of 4 tokens, chosen from the whole text. So its attention does not grow, but choosing did: 39.8 ms of a 64-row pass at 72,000 tokens. One workgroup went through all blocks of a head while the rest of the GPU stood still. Now the scoring is spread over the whole GPU and a second step picks. `magic bench qwen4 long <file>`, *measured*; the context set was not the same in both columns, see the brackets:
+
+| Tokens in the chat | Reading, before (72k) | Reading, now | Plain writing, before | Plain writing, now |
+|---|---|---|---|---|
+| 2,000 | 1086 | 1233 (36k) | 106 | 102 |
+| 16,000 | 1004 | 1324 (36k) | 85 | 101 |
+| 32,000 | 851 | 1293 (36k) | 72 | 101 |
+| 64,000 | 672 | 1198 (150k) | 53 | 92 |
+| 128,000 | | 1081 (150k) | | 87 |
+| 153,408 | | 972 (150k) | | 84 |
+
+- *The CPU waited for the GPU and the GPU for the CPU.* The rows of the n-gram table for the next pass were looked up between two passes, 5 ms each. While a prompt is read the next tokens are known, so they are looked up while the GPU works (`Model::expect`): 0.1 to 0.6 ms.
+- *Loads one after another.* The kernel of the attention asked for the place of every token of a block one by one. Eight at a time, once per query: 1.02 to 0.60 ms per token.
+- Rendering and cutting a chat of 200 messages (about 190,000 tokens) into tokens went from 42 to 47 ms down to 3.3 to 4.6 ms per request: ASCII needs no Unicode tables, and messages are independent, so all threads take part.
+
+*Attention over the whole text (RVN, Qwen3.8-27B, Glimmer, 0.6B).* A coding session of the user, through opencode with the old build, wrote 46 to 85 tok/s at 13,000 to 24,000 tokens and 20 to 45 at 55,000 to 112,000. Nothing old was read again there; every pass itself became dearer. The kernel read all keys and values 24 times per layer for 64 rows, once per group of rows. Now `far_score.comp` scores parts of 8,192 positions against all rows at once, `far_sum.comp` adds the values up, and memory is read once per part. `magic bench RVN long`, context 153,600, *measured* on a quiet machine, before and after:
+
+| Tokens in the chat | Reading, tok/s | 64 rows, ms | Plain, tok/s | Guessed, tok/s |
+|---|---|---|---|---|
+| 2,000 | 956, 1005 | 57.4, 57.6 | 30, 31 | 129, 131 |
+| 8,000 | 904, 1035 | 67.6, 58.0 | 29, 30 | 77, 84 |
+| 32,000 | 611, 871 | 112.6, 72.9 | 27, 26 | 125, 142 |
+| 64,000 | 429, 720 | 169.0, 92.3 | 23, 21 | 76, 98 |
+| 128,000 | 272, 535 | 275.8, 131.7 | 14, 16 | 44, 66 |
+| 153,408 | 204, 431 | 317.0, 146.3 | 14, 15 | 51, 78 |
+
+- At 153,408 tokens attention takes 94.6 ms of a 64-row pass (261.3 before) and 35.2 ms of a 1-row pass (38.3 before).
+- *What is left is an assumption, not a law:* that one row reads every old key and value once. With it, plain writing falls to half. E52c measured how many a row really needs: 73% of the blocks for 1 row and 99.5% for 64, so on Qwen3.8-27B the assumption holds. Only width helps: the same reading serves 64 rows. Or a choice of what to read, as Qwen4 has it; for a model that was not trained so that is an approximation, allowed as a guesser only.
+- *Reading order matters more than arithmetic.* A version that took one head over the whole text first was slower: the parts of one head lie on few memory channels.
+
+*A coding chat, turn after turn* (RVN, `longchat.py` through the server, context 153,600, one run each on a quiet machine, *measured*; the build after E50 and the one with E51 and E52):
+
+| Tokens in the chat | Reading the new part, tok/s | Long answer after it | Tool call | Next answer | Short answer |
+|---|---|---|---|---|---|
+| 22,000 | 784, 986 | 77, 94 | 83, 98 | 86, 105 | 80, 97 |
+| 59,000 | 467, 767 | 60, 84 | 77, 130 | 119, 166 | 79, 129 |
+| 109,000 | 297, 575 | 50, 79 | 78, 152 | 96, 156 | 114, 172 |
+
+A later turn reads only its own 17 to 46 tokens and waits 0.05 to 0.12 s for them. The answers repeat much of the text (4.7 to 15 tokens per pass), so these speeds are not free chat.
+
+*The real 125B* (Qwen3.8-Flash-Next, `Q2_0`, 66.4 GB, checksums right), on the 32 GB GPU with 64 GB of RAM, all *measured*:
+
+| | tok/s |
+|---|---|
+| llama.cpp, `--fit on`, 8 threads | 36.9 |
+| Ours, plain | 64 to 67 |
+| Ours, guessed, free chat | 73 to 77 |
+
+- Identical text with and without guessing 12/12. The same next token as llama.cpp 1010 of 1024 (98.6%); every difference is a near tie.
+- 324 to 335 of 512 experts per layer are on the GPU, 1.6 to 3.2% are brought in per token, 36.2 GB lie in system memory. Ready in 60 s, reads 357 to 454 tok/s.
+- The file has no layer that guesses, so a pass gives only 1.07 to 1.13 tokens. That is what is missing, not bytes.
+- The stand-in of E50 had missed two things: the real file does not list its layers that remember, and it packs two small matrices as `Q2_0`. A stand-in has the author's idea of a file, not the file.
+- llama.cpp's own expert cache (`--moe-cache-fit`) could not start: it asked for one buffer of 9.2 GB. A smaller cache was not tried, so 36.9 may not be its best.
+- Its list of probabilities leaves out a token when a character is cut in two (₹), and everything after it is off by one. Two gaps of 5.8 and 11.6 were that, not us.
+
+**The law of a mixture larger than its memory (E44).** LRU already shares an expert between neighbouring tokens, so checking many rows in one pass saves almost nothing: 20% held, fetched per token 0.174 with 1 row, 0.166 with 4, 0.158 with 8, 0.145 with 16 (if all guesses are right). Wrong guesses add bytes. So on such a model **tok/s is bound by fetched bytes and not by guessing**; what is left is a better choice of what to hold, and a faster path.
+
+| Experts held | LRU | Rule learned on the first half (age and use counts) | Next 4 / 16 / 64 tokens known | All known |
+|---|---|---|---|---|
+| 5% | 0.510 | 0.435 | 0.343 / 0.296 / 0.296 | 0.296 |
+| 10% | 0.338 | 0.294 | 0.263 / 0.186 / 0.177 | 0.177 |
+| 20% | 0.177 | 0.161 | 0.154 / 0.123 / 0.084 | 0.084 |
+| 30% | 0.101 | 0.096 | 0.094 / 0.081 / 0.057 | 0.046 |
+
+Who can tell the future? The guess of E45, if its tokens are right, names 68 to 71% of the missing experts (76% at 30% held), as well 15 tokens ahead as 1, with 0.3 to 0.4 named in vain per needed one. The state of an earlier layer is worse: 47% one layer ahead and 35% two ahead (top 8, 20% held, 1.2 and 1.8 in vain).
+
+**CPU and GPU with the same bits (E46).** The CPU could calculate missed experts next to the GPU (71 GB/s together, 28.7 over PCIe alone), but its sums differ in the last bits. Whole numbers do not have that problem: their sum does not depend on the order. The weights of a GGUF block of 256 already are whole numbers; the inputs have to become so. *Measured* on the 0.6B, 1152 tokens, same next token as with the inputs as they are:
+
+| Inputs | Same next token |
+|---|---|
+| f16 (the engine today) | 99.91% (1 wrong) |
+| 16 bits, one step per row | 99.83% (2 wrong) |
+| 12 / 10 / 8 bits, one step per row | 99.6 / 97.6 / 91.7% |
+| 8 bits, one step per 256 / 32 values | 96.7 / 98.8% |
+
+One matrix (0.6B, 64 real rows, weights as 8-bit whole numbers) added in two orders: whole numbers equal everywhere, f32 equal in 8% of the results; the largest sum needs 27 bits. **Open, the best lead next to E38. Not tested:** any CPU or GPU kernel, so neither its speed nor that both really give the same bits; the float sums over blocks of 256 need a fixed order. 16-bit inputs are two 8-bit pieces on the matrix cores, twice the multiplications. Same bits on CPU and GPU are **not new** (BitExact LLM, arXiv 2612.14014, is slow at 3 to 7 tok/s); we found nobody who uses them to share one matrix between the two.
+
+*Projected* tok/s, one row, no guessing, Qwen4's curve and rough sizes as above:
+
+| Model | LRU, misses over PCIe | and the CPU helps | and the SSD never waited for (upper bound) |
+|---|---|---|---|
+| 60 GB | 111 | 125 | 125 |
+| 235B-A22B 3 bits, 87 GB | 25 | 34 | 38 |
+| 235B-A22B 4 bits, 129 GB | 9.2 | 13 | 21 |
+| 671B 2 bits, 165 GB | 10 | 14 | 26 |
+
+The last column needs somebody who names all experts in time and costs nothing; E45 names about 70% and costs GPU time.
+
+**Papers read for this (2026-12-24, numbers are the authors', not checked by us).** PagedMoE (arXiv 2611.03173) runs a 397B mixture from SSD at 8.89 tok/s, APRO-MoE (arXiv 2612.16084) holds low-bit experts and adds the missing bits from SSD, 2.1 to 2.6x; **both change the text**. We found nobody who holds low-bit experts and lets the exact model check them. DuoRate (arXiv 2610.13328) finds as E39 does that popularity drops out of the best bits. For guessing: a tree over DFlash gives 6.58 to 6.70 tokens per pass instead of 4.28 to 4.38 on MT-Bench (DDTree, arXiv 2604.12989); a drafter that learns while it runs goes from 2.9 to 4.5 on code (TTS, arXiv 2605.09329); about 13 tokens per pass at 16 guesses is the bound for 8B models (arXiv 2512.11718), so our 2 to 3.5 is a limit of the guessers and not of the mathematics. CCAMoE skips missing experts as E45 does: 46 tok/s on Qwen3-30B-A3B, 1.8 to 2.3x over other programs. Prefetch-Steered Routing (arXiv 2610.34721) counts 105 copied experts per token with exact guessing against 29 without, which fits the law above; it changes the text. SpecMD (arXiv 2602.03921) says other mixtures follow the order of the layers and not recency, the opposite of our curve: one more reason to measure a second mixture.
 
 Body-only bits per weight against agreement for E33, on 2570 tokens of new text (0.6B):
 
@@ -230,11 +473,34 @@ llama.cpp's drafting is not exactly equal to its own plain output: 3 of 27 runs 
 
 In the order I would take them:
 
+0. **Tokens per pass for the 125B** (E51): it runs, at 1.1 tokens per pass, because its file has no layer that guesses. A pass of 64 rows costs 5 times one of 1 row, so there is width left.
 1. **Connect the greedy planner to the GGUF path** and measure it on 0.6B at several RAM budgets. It needs no training and loses no quality. Fix the main build first (section 9).
 2. **Build a two-tier engine (E32)** in which the copy is made of the top bits of the exact weights, so the SSD only sends the rest. llama.cpp showed no gain because its 6–12 row checks take 576–671 ms, against about 390 ms for one row.
 3. **Find the free guesser for the copy.** This decides whether 50 tok/s is reachable. It has to be right about 15 tokens in a row without per-model training.
 4. **Shrink the output head to 0.5–1.6 bits** (E33). It would save about 0.8 GB of a 10.9 GB 27B copy. Tested on 0.6B only.
 5. **Add copy drafting to our own engine.** It is free and gave 2.7–4x on Qwen3.8-27B in llama.cpp when the answer repeats the prompt.
+
+### What 5x needs (Qwen3.8-27B Q6_K, E52)
+
+133 tok/s are 7.5 ms per token. *Measured* on free chat text: one row takes 38.4 ms, and a pass with its guesses 48.4 ms for 3.53 tokens, 73.0 tok/s.
+
+- Even if width and guessing cost nothing, a pass has to bring 38.4 / 7.5 = **5.1 tokens**. At the present 48.4 ms it has to bring **6.4**.
+- The layer that guesses does not get there: 4.0 tokens per pass with the largest tree tried (E52h), and *projected* 1.15x more if its states were perfect (E52a).
+- Its chances, its bits and its tree size are used up (E52d, E52e, E52h). The kernels have a few percent left.
+
+So one of two things has to change: a guesser that is right more often, or a pass that reads fewer bytes. What is known about both:
+
+| Lever | Worth | How sure |
+|---|---|---|
+| A drafter file published for the model (DFlash 2) | 4.10 tokens per pass on our free chat, 79 tok/s | *measured* (E57); no real gain over the layer in the file |
+| The top 4 bits of the same file as a second guesser | 91.5% the same next token; about 83 tok/s alone | agreement *measured*, speed *projected* |
+| Both together | about 125 tok/s | *projected*, and still short of 133 |
+
+Thought through again on 2026-12-25, on paper only, all speeds *projected*:
+
+- DFlash 2 makes its guesses in one pass of about 3 ms, where the guessing layer takes 8 steps of 5.3 ms together. With the 4.10 tokens of its authors that is about 89 tok/s. If the guessing layer then judges its candidates in one wide step, about 100. **Tried in E57:** 79, because a pass with all its guesses takes about 52 ms, not 46, and joining both guessers brought nothing. The line "Both together" above rests on the 4-bit copy, whose own gain is not proven.
+- A mixture model (Qwen4-35B-A3B) as the guesser of the 27B: about 15 ms per token, and both do not fit into the GPU. No.
+- Passes that overlap in time: they read the same bytes, so nothing is won. No.
 
 Not measured yet:
 
@@ -244,7 +510,7 @@ Not measured yet:
 - decoding speed of an entropy code (only estimated)
 - the E1–E6 ideas on a 27–30B model; they were closed on 0.6B only
 
-Our engine cannot yet run the Qwen3.8-27B architecture, a hybrid of attention and state-space layers. Muse Glimmer 30B is the easier dense 30B target because it has no state-space layers.
+The GPU engine runs the Qwen3.8-27B since 2026-12-25 (`TODO.md`, 21e); the archived CPU engine does not.
 
 ---
 
@@ -287,6 +553,19 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E25 | `target/research/scoreboard/scoreboard.py` | `target/research/scoreboard/all.jsonl` |
 | E26–E30 | `target/research/e26_agentic/src/` | `target/research/e26_agentic/` |
 | E32 | `target/research/e26_agentic/src/bin/tier.rs` | `target/research/e32/` |
+| E38, E39 | `target/research/e38/route.py`, `route2.py`, `route3.py` | Recording: `target/research-cache/e22_route_q4_*.bin` |
+| E40 | `target/research/e38/head.py` | `target/research-cache/q4_head.f16`, `e23_q4_geval64.bin` |
+| E42, E43 | `target/research/e42/neuron.py n`, `depth.py d 2` and `d 3` | `neuron.log`, `depth2.log`, `depth3.log` there |
+| E44 | `target/research/e42/route4.py`, `ladder.py` (the projected table), `ahead.py` (earlier layers) | The recording of E38; `.log` files there |
+| E45 | `target/research/e42/holes.py`, `hint.py` (about 3 minutes each) | `target/hybrid/qwen4_plain.json` |
+| E52 | `target/research/e52/`: `engine/` (copy with hooks), `depth.py`, `first2.py`, `att.py`, `head.py` | `states.bin`, `top*.log` and the other logs there |
+| E51 | The engine; `target/research/e51/longchat.py`, `regress.sh`, `probes.sh`, `big3.sh` | Logs there; the text is `long.txt` |
+| E50 | The engine; `target/research/e50/standin.py`, then `standin_ref.py <gguf> <json>` and `magic check`; `q27_ref.py 0` and `3` | Logs there |
+| E49 | `target/research/e49/peak.rs` and `walls.rs` (`rustc -O -C target-cpu=native`; `walls` needs an idle PC, `walls*.log` were taken while a game ran), `any.py` (projected tables), `bytes.py` | `peak.log`, `any.log` there |
+| E48 | `target/research/e48/behind.py 3` and `2` (3 minutes), `bigmoe.py`, `together.py` (projected tables) | Logs there |
+| E47 | `target/research/e47/stack.py <step>` (about 7 minutes with three at once), `law.py` (the equation) | Logs there; needs `target/research/e33/fwd.pt` |
+| E46 | `target/research/e42/whole.py` | `whole.log` there |
+| E41 | `target/research/e38/kv.py` | Texts: `target/research/e36/texts2.json` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
@@ -306,7 +585,7 @@ Disk use is about 71 GB:
 |---|---|---|
 | `target/research-cache/e11_map_06b.bin`, `e18_lin_06b.bin`, `e18_mlp_06b.bin` | 57 MB | **Keep.** Needs retraining |
 | `target/research/` logs, scripts and code, without the model copies | under 0.2 GB | **Keep.** Cannot be regenerated as they are |
-| `target/research-cache/` traces (`e18_*`, `e19_*`, `e23_*`) | about 33 GB | Can be regenerated, in minutes to hours |
+| `target/research-cache/` traces (`e18_*`, `e19_*`, `e23_*`) | about 33 GB | Can be regenerated, in minutes to hours. E38–E40 read `e22_route_q4_*`, `e23_q4_geval64.bin` and `q4_head.f16` |
 | `target/research/e32/` 27B copies | about 33 GB | About 5.5 minutes each to rebuild |
 | `target/research/e33/` 0.6B copies | about 1.3 GB | Under a minute each to rebuild |
 
@@ -318,6 +597,12 @@ Disk use is about 71 GB:
 - **Always print a plain-copy baseline.** Long greedy text from a 0.6B model loops, and copying alone reached 0.65 agreement there.
 - **Check what the test text is.** DFlash looked like E 12.8 because the model was restating the prompt. On new thinking text it was 2.98.
 - **Start measuring well into the answer.** Glimmer repeats the prompt first: E32b showed 2.6–3.0 from token 0, but 1.25–1.61 from token 400.
+- **More knowledge can never make a perfect rule worse.** In E44 the share missed rose with the look-ahead; the rule for throwing out was wrong, and the control (all known = the best possible of E38) proved the repair.
+- **Gains measured one at a time do not add up.** Three tricks worth about one bit each were worth about one bit together (E47). Test the stack before using a sum in a budget.
 - **Never pick a reference using the true answer.** That mistake briefly made E30 look like 0.74 agreement at 1% of the weights.
 - **GPU text is fine for training, not as the exact reference.** On Qwen4 the GPU and CPU agreed on only 97% of tokens.
+- **Do not choose the examples that fit the conclusion.** E48 called 50 tok/s on the CPU far away after trying only mixtures with many active bytes; the class with few was missing (E49).
+- **A yardstick that always answers the same proves nothing.** Count the different answers before you count the equal ones (E50).
+- **The time of one step in a profile can belong to its neighbour.** On the 27B "norm" showed 8.0 of 39.7 ms. Made faster it showed 0.1 ms, a matmul 6 ms more, and the pass 39.3. Only the whole pass counts (E50).
+- **A stand-in file proves only what its author thought of.** The real 125B failed twice at loading: a missing list and two packed matrices (E51). Read the header of the real file first; it is the first few MB of the download.
 - **Time on an idle machine.** A game running in the background doubled the pass time in E17.

@@ -8,19 +8,24 @@
 #include "half.glsl"
 #include "experts.glsl"
 layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint K = 8; // experts per row
 layout(push_constant, scalar) uniform P {
     F32 y; F32 shared_; RwPlan plan; OutF16x2 h; RwF32 o; uint n; uint batch;
+    uint wide; // columns of the second matrix, zeros from n on
 } p;
-const uint K = 8;
 
 void main() {
     const uint t = gl_WorkGroupID.x;
     const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
     if (MODE == 0) {
         const uint z = p.plan.place[t * K + gl_WorkGroupID.y], at = (z * p.batch + t) * 2 * p.n;
-        for (uint i = me * 2; i < p.n; i += LANES_ALL * 2) {
+        for (uint i = me * 2; i < p.wide; i += LANES_ALL * 2) {
+            if (i >= p.n) {
+                p.h.v[tile(z * p.batch + t, i, p.wide)] = f16vec2(0.0);
+                continue;
+            }
             const vec2 g = vec2(p.y.v[at + i], p.y.v[at + i + 1]), u = vec2(p.y.v[at + p.n + i], p.y.v[at + p.n + i + 1]);
-            p.h.v[tile(z * p.batch + t, i, p.n)] = f16vec2(g / (1.0 + exp(-g)) * u);
+            p.h.v[tile(z * p.batch + t, i, p.wide)] = f16vec2(g / (1.0 + exp(-g)) * u);
         }
         return;
     }

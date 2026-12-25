@@ -6,6 +6,7 @@
 //!   GET  /health
 //!   GET  /metrics              (Prometheus, the names of llama.cpp)
 
+use std::cell::{Cell, RefCell};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,7 +18,9 @@ use crate::chat::{Call, Effort, Message, Piece, Reader, Said};
 use crate::decode::{Prompt, Stats};
 use crate::image;
 use crate::json::{self, Value, obj};
+use crate::log;
 use crate::mem;
+use crate::model::Saved;
 use crate::rows::{Sampling, seed};
 use crate::session::{Session, Usual, Words};
 use crate::vision::{Picture, Shelf};
@@ -30,6 +33,14 @@ const TICK: Duration = Duration::from_millis(200);
 const QUIET: Duration = Duration::from_secs(5);
 /// How long a refused client may take to read why.
 const LINGER: Duration = Duration::from_secs(2);
+/// How long nobody has asked for anything when the chat is written to the disk.
+const IDLE: Duration = Duration::from_secs(2);
+/// The line above and below a note that a client shows as a thought.  llama-swap
+/// draws the same one while it starts us.
+const RULE: &str = "\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}";
+/// How the text of a note begins: ours, and llama-swap's.
+const OURS: &str = "magic is reading the chat:";
+const SWAP: &str = "llama-swap loading model:";
 
 struct App {
     model: String,
@@ -40,6 +51,8 @@ struct App {
     words: Words,
     ctx: usize,
     usual: Usual,
+    /// How long a prompt is read before a client is told, if `usual.progress`.
+    note_after: Duration,
     /// Opens pictures, if the model can see any.
     shelf: Option<Arc<Shelf>>,
     /// When it was loaded.
@@ -49,6 +62,9 @@ struct App {
     /// Bytes of the request bodies that are held right now.
     air: AtomicU64,
     meter: Mutex<Meter>,
+    /// Turns that have ended, and how many of them the disk knows about.
+    turns: AtomicU64,
+    kept: AtomicU64,
 }
 
 fn now() -> u64 {
@@ -183,10 +199,15 @@ fn values(json: &[u8]) -> u64 {
     n * 4 * size_of::<(String, Value)>() as u64
 }
 
+/// A line of a request.  Headers may hold bytes that are not UTF-8.
 fn line(r: &mut impl BufRead) -> Result<String, Fail> {
-    let mut l = String::new();
-    r.take(16 << 10).read_line(&mut l).map_err(|_| bad("unreadable request"))?;
-    Ok(l.trim_end().to_string())
+    let mut l = Vec::new();
+    let n = r.take(64 << 10).read_until(b'\n', &mut l).map_err(|_| bad("unreadable request"))?;
+    // what follows would look like a line of its own
+    if n == 64 << 10 && !l.ends_with(b"\n") {
+        return Err(bad("a line of the request is too long"));
+    }
+    Ok(String::from_utf8_lossy(&l).trim_end().to_string())
 }
 
 /// The next `n` bytes of a request.  The body grows with what has really come,
@@ -319,6 +340,36 @@ fn thought(m: &Value, name: &'static str) -> Result<Option<String>, Fail> {
     })
 }
 
+/// What follows the note that `t` begins with, if it begins with one.
+fn after_note(t: &str) -> Option<&str> {
+    let rule = |l: &str| l.chars().count() >= 3 && l.chars().all(|c| c == '\u{2501}');
+    let (first, mut rest) = t.split_once('\n')?;
+    if !rule(first) || !(rest.starts_with(SWAP) || rest.starts_with(OURS)) {
+        return None;
+    }
+    while let Some((line, next)) = rest.split_once('\n') {
+        if rule(line) {
+            // the white space that belongs to the note, and no more
+            return Some(next.strip_prefix(" \n").unwrap_or(next));
+        }
+        rest = next;
+    }
+    // the answer was broken off while the client waited
+    Some("")
+}
+
+/// Notes are shown as thoughts, so a client sends them back as thoughts.  The
+/// model never said them, and with them its text would not be known again.
+fn without_notes(mut thought: String) -> String {
+    let mut rest = thought.as_str();
+    while let Some(next) = after_note(rest) {
+        rest = next;
+    }
+    let cut = thought.len() - rest.len();
+    thought.drain(..cut);
+    thought
+}
+
 /// One message of the request.
 fn message(m: &Value, open: &mut impl FnMut(&Value) -> Result<Arc<Picture>, Fail>) -> Result<Message, Fail> {
     let text = |k: &str| m[k].as_str().map(str::to_string);
@@ -342,6 +393,7 @@ fn message(m: &Value, open: &mut impl FnMut(&Value) -> Result<Arc<Picture>, Fail
         Some(t) => t,
         None => thought(m, "reasoning")?.unwrap_or_default(),
     };
+    let thought = without_notes(thought);
     Ok(Message {
         role,
         content,
@@ -514,6 +566,9 @@ fn parse(app: &App, chat: bool, body: &[u8]) -> Result<Job, Fail> {
     let fits = |bytes: usize| if bytes > app.ctx * 64 { Err(too_long("too many", app.ctx)) } else { Ok(()) };
     let prompt = if chat {
         let msgs = v["messages"].as_array().filter(|m| !m.is_empty()).ok_or_else(|| wrong("messages", "messages is missing or empty"))?;
+        // they are JSON inside a text, so `values` has not counted what is in them
+        let args = msgs.iter().filter_map(|m| m["tool_calls"].as_array()).flatten().filter_map(|c| c["function"]["arguments"].as_str());
+        fits(args.map(str::len).sum())?;
         let mut seen = 0;
         let mut open = |part: &Value| {
             let p = picture(app.shelf.as_deref(), part)?;
@@ -730,12 +785,13 @@ fn timings(st: &Stats) -> Value {
     ])
 }
 
-/// Did the client hang up?  Nothing else is expected from it any more.
-fn hung_up(sock: &TcpStream) -> bool {
+/// Did the client hang up?  Nothing else is expected from it any more, so what
+/// still comes is thrown away: the end can only be seen behind it.
+fn hung_up(mut sock: &TcpStream) -> bool {
     if sock.set_nonblocking(true).is_err() {
         return true;
     }
-    let gone = match sock.peek(&mut [0]) {
+    let gone = match sock.read(&mut [0; 4096]) {
         Ok(n) => n == 0,
         Err(e) => e.kind() != io::ErrorKind::WouldBlock,
     };
@@ -824,9 +880,75 @@ struct Made {
     thought: usize,
 }
 
+/// Tells a client how far the reading of a long prompt is, as a thought that is
+/// no part of the answer.  It is closed when it goes, however the reading ends.
+struct Note<'a> {
+    tell: &'a dyn Fn(Value, Option<&Stats>),
+    /// How long the reading takes before it is shown; None: it is not, or no more.
+    after: Option<Duration>,
+    since: Instant,
+    /// Tokens of the prompt.
+    total: usize,
+    /// Those that were known when the reading began.
+    from: Option<usize>,
+    /// The tenths of the rest that have been told, while the note is open.
+    told: Option<usize>,
+}
+
+impl<'a> Note<'a> {
+    fn new(tell: &'a dyn Fn(Value, Option<&Stats>), after: Option<Duration>, total: usize) -> Self {
+        Note { tell, after, since: Instant::now(), total, from: None, told: None }
+    }
+
+    fn say(&self, text: String) {
+        (self.tell)(obj([("reasoning_content", text.into())]), None);
+    }
+
+    /// `known` tokens of the prompt are known, and more are being read.
+    fn at(&mut self, known: usize) {
+        let from = *self.from.get_or_insert(known);
+        let Some(after) = self.after else { return };
+        if self.told.is_none() {
+            if self.since.elapsed() < after {
+                return;
+            }
+            self.say(format!("{RULE}\n{OURS} {} tokens, {from} known already\n\n", self.total));
+            self.told = Some(0);
+        }
+        self.reach(known.saturating_sub(from) * 10 / self.total.saturating_sub(from).max(1));
+    }
+
+    fn reach(&mut self, tenth: usize) {
+        if self.told.is_some_and(|told| tenth > told) {
+            self.told = Some(tenth);
+            self.say(format!("{tenth}0% "));
+        }
+    }
+
+    /// All of the prompt has been read; the answer comes next.
+    fn finish(&mut self) {
+        self.reach(10);
+        self.close();
+    }
+
+    fn close(&mut self) {
+        self.after = None;
+        if self.told.take().is_some() {
+            self.say(format!("\n{RULE}\n \n"));
+        }
+    }
+}
+
+impl Drop for Note<'_> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Makes the answer when its turn comes, for as long as `go_on` says so.
-/// `tell` gets every change with the numbers so far.
-fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Option<&Stats>)) -> Result<Option<Made>, Fail> {
+/// `tell` gets every change with the numbers so far.  A client that goes before
+/// the first token leaves a line for whoever watches in `lost`.
+fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Option<&Stats>), lost: &mut Option<String>) -> Result<Option<Made>, Fail> {
     let ask = &job.ask;
     let mut voice = app.words.voice(job.chat, job.effort != Effort::Off);
     let mut stops = Stopper { stops: &ask.stop, held: String::new(), hit: false };
@@ -835,15 +957,30 @@ fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Opt
     // thoughts and tool calls are part of a conversation only
     let read = |r: &mut Reader, said: Said| if job.chat { r.push(said) } else { vec![Piece::Text(said.letters().to_string())] };
     let mut thought = 0;
+    let (came, known, total) = (Instant::now(), Cell::new(0), job.prompt.tokens.len());
+    let given_up = || format!("given up: {} of {total} prompt tokens known after {:.0} s", known.get(), came.elapsed().as_secs_f64());
     let queued = Queued::new(&app.meter);
     let mut s = turn(app)?;
     // it may have waited long
     if !go_on() {
+        *lost = Some(given_up());
         return Ok(None);
     }
     // declared after `s`, so after a panic it ends before the next one can start
     let run = queued.start();
-    let result = s.dec.generate(&job.prompt, ask.max, ask.sm, go_on, |t, st| {
+    let shown = app.usual.progress && job.chat && ask.stream;
+    let note = RefCell::new(Note::new(tell, shown.then_some(app.note_after), total));
+    let reading = |now: Option<usize>| {
+        known.set(now.unwrap_or(known.get()));
+        let more = go_on();
+        if let (true, Some(now)) = (more, now) {
+            note.borrow_mut().at(now);
+        }
+        more
+    };
+    let result = s.dec.generate(&job.prompt, ask.max, ask.sm, &reading, |t, st| {
+        // nothing of the answer comes before the note is closed
+        note.borrow_mut().finish();
         run.see(st);
         voice.push(&app.words.tok, t, &mut |said| {
             for p in read(&mut reader, said) {
@@ -863,9 +1000,17 @@ fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Opt
         run.see(st); // the last pass and the stop token came after the callback
     }
     drop(run);
+    app.turns.fetch_add(1, Relaxed);
     drop(s); // the next request can start while this one finishes writing
+    // an answer can be its stop token alone, which `emit` does not see
+    if result.as_ref().is_ok_and(|st| st.new > 0) {
+        note.borrow_mut().finish();
+    }
+    // and one that was broken off is closed here, before the error
+    drop(note);
     let st = result?;
     if !go_on() {
+        *lost = (st.new == 0).then(given_up);
         return Ok(None);
     }
     let mut tail = Vec::new();
@@ -884,8 +1029,9 @@ fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Opt
     Ok(Some(Made { full, end, st, thought }))
 }
 
-/// Fails only as long as nothing has been sent.
-fn complete(app: &App, job: &Job, sock: &mut TcpStream) -> Result<(), Fail> {
+/// Returns what to tell whoever watches.  Fails only as long as nothing has
+/// been sent.
+fn complete(app: &App, job: &Job, sock: &mut TcpStream) -> Result<Option<String>, Fail> {
     let ask = &job.ask;
     let n = app.ids.fetch_add(1, Relaxed);
     let id = format!("{}-{:x}-{n}", if job.chat { "chatcmpl" } else { "cmpl" }, now());
@@ -917,10 +1063,11 @@ fn complete(app: &App, job: &Job, sock: &mut TcpStream) -> Result<(), Fail> {
     if ask.stream {
         // before its turn comes: clients wait only so long for the first byte
         if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err() {
-            return Ok(());
+            return Ok(None);
         }
         say(Event::Change(obj([("role", "assistant".into()), ("content", "".into())]), None, None));
     }
+    let mut lost = None;
     let made = std::thread::scope(|sc| {
         // a thread of its own for the client, so a slow one holds up nobody
         let (out, gone) = (&mut *sock, &gone);
@@ -931,7 +1078,7 @@ fn complete(app: &App, job: &Job, sock: &mut TcpStream) -> Result<(), Fail> {
                 say(Event::Change(change, None, st.filter(|_| ask.live).map(timings)));
             }
         };
-        let made = guarded(|| make(app, job, &|| !gone.load(Relaxed), &tell));
+        let made = guarded(|| make(app, job, &|| !gone.load(Relaxed), &tell, &mut lost));
         if ask.stream {
             match &made {
                 Ok(None) => {}
@@ -955,12 +1102,9 @@ fn complete(app: &App, job: &Job, sock: &mut TcpStream) -> Result<(), Fail> {
     });
     let Made { full, end, st, thought } = match made {
         Ok(Some(m)) => m,
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(lost),
         Err(f) if !ask.stream => return Err(f),
-        Err(f) => {
-            log(&format!("error: {}", f.2));
-            return Ok(());
-        }
+        Err(f) => return Ok(Some(format!("error: {}", f.2))),
     };
     if !ask.stream {
         let (key, val) = if job.chat { ("message", full.message()) } else { ("text", full.text.into()) };
@@ -968,16 +1112,7 @@ fn complete(app: &App, job: &Job, sock: &mut TcpStream) -> Result<(), Fail> {
         r.extend([("usage".into(), usage(&st, thought)), ("timings".into(), timings(&st))]);
         reply(sock, 200, &Value::Obj(r));
     }
-    // a terminal can hold up whoever prints, but not the client
-    let _ = sock.shutdown(Shutdown::Write);
-    log(&format!("{} prompt ({} reused) + {} new tokens, {:.0} tok/s, {:.2} tokens per pass", st.prompt, st.reused, st.new, st.speed(), st.per_pass()));
-    Ok(())
-}
-
-/// For whoever watches.  `eprintln!` would panic when the terminal is gone, and
-/// the server can outlive it.
-fn log(line: &str) {
-    let _ = writeln!(io::stderr(), "{line}");
+    Ok(Some(format!("{} prompt ({} reused) + {} new tokens, {:.0} tok/s, {:.2} tokens per pass", st.prompt, st.reused, st.new, st.speed(), st.per_pass())))
 }
 
 /// The model as an entry of the list, with what a client may ask of it.
@@ -1006,8 +1141,9 @@ fn health(app: &App) -> (u16, Value) {
     (code, obj([("status", status.into()), ("model", app.model.as_str().into())]))
 }
 
-/// Fails only as long as nothing has been sent.
-fn handle(app: &App, sock: &mut TcpStream) -> Result<(), Fail> {
+/// Returns what to tell whoever watches.  Fails only as long as nothing has
+/// been sent.
+fn handle(app: &App, sock: &mut TcpStream) -> Result<Option<String>, Fail> {
     let mut r = read_request(sock, Air::new(&app.air, mem::requests()))?;
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/health") => {
@@ -1022,12 +1158,12 @@ fn handle(app: &App, sock: &mut TcpStream) -> Result<(), Fail> {
             r.air.take(values(&r.body))?;
             let job = guarded(|| parse(app, p.contains("chat"), &r.body))?;
             drop(r); // it can be large, and the answer can take long
-            complete(app, &job, sock)?;
+            return complete(app, &job, sock);
         }
         (_, "/health" | "/metrics" | "/v1/models" | "/" | "/v1/chat/completions" | "/v1/completions") => return Err(Fail(405, None, format!("{} is not allowed here", r.method), None)),
         (_, p) => return Err(Fail(404, None, format!("no such endpoint: {p}"), None)),
     }
-    Ok(())
+    Ok(None)
 }
 
 /// One connection from its first to its last byte.
@@ -1039,22 +1175,70 @@ fn serve(app: &App, mut sock: TcpStream) {
     let open = Open(&app.open);
     let r = if full { Err(Fail(503, None, "too many open connections".into(), None)) } else { handle(app, &mut sock) };
     drop(open); // what follows costs next to nothing
-    if let Err(f) = r {
-        if f.0 >= 500 {
-            log(&format!("error: {}", f.2));
-        }
+    let line = r.unwrap_or_else(|f| {
         refuse(&mut sock, &f);
+        (f.0 >= 500).then(|| format!("error: {}", f.2))
+    });
+    // last of all: a terminal can hold up whoever prints, but not the client
+    drop(sock);
+    if let Some(l) = line {
+        log(&l);
     }
 }
 
-pub fn run((model, session): (String, Session), host: &str, port: u16) -> io::Result<()> {
+/// After a connection: keeps the chat on the disk if nobody has asked for
+/// anything for `idle`.  A request that comes meanwhile waits for one write at
+/// most, and its own connection sees to the rest.
+fn keep(app: &App, idle: Duration) {
+    let turns = app.turns.load(Relaxed);
+    let done = || app.kept.load(Relaxed) == turns;
+    if done() {
+        return;
+    }
+    std::thread::sleep(idle);
+    let wanted = || lock(&app.meter).waiting > 0;
+    if app.turns.load(Relaxed) != turns || wanted() {
+        return;
+    }
+    // taken: an answer is being made, or another connection does this
+    let Ok(mut s) = app.session.try_lock() else { return };
+    if done() || !s.dec.keeps() {
+        return;
+    }
+    let (t, n) = (Instant::now(), s.dec.model.text().len());
+    // a panic in here must not end the server, whose text is still good
+    let saved = guarded(|| s.dec.keep(&mut || wanted()).map_err(Fail::from));
+    if !matches!(saved, Ok(Saved::Stopped)) {
+        app.kept.store(turns, Relaxed);
+    }
+    drop(s);
+    match saved {
+        Ok(Saved::Stopped | Saved::Unfit) => {}
+        Ok(Saved::NoRoom) => log("no room on the disk to keep this chat"),
+        Ok(Saved::Whole { rows, snaps }) => log(&format!("kept on the disk: {n} tokens, {} rows and {snaps} snapshots written in {:.1} s", rows.iter().sum::<usize>(), t.elapsed().as_secs_f64())),
+        Err(f) => log(&format!("this chat is not kept on the disk: {}", f.2)),
+    }
+}
+
+/// Takes the port.  Also returns the address that clients use.
+pub fn listen(host: &str, port: u16) -> io::Result<(TcpListener, String)> {
     let l = TcpListener::bind((host, port)).map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {host}:{port}: {e}")))?;
-    let _ = writeln!(io::stdout(), "\nmagic is running {model}\n\n  OpenAI base URL:  http://{host}:{port}/v1\n  API key:          any text\n");
-    let app = App { model, words: session.words.clone(), ctx: session.dec.model.facts().ctx, usual: session.usual, shelf: session.shelf.clone(), since: now(), broken: AtomicBool::new(false), session: Mutex::new(session), ids: AtomicU64::new(1), open: AtomicUsize::new(0), air: AtomicU64::new(0), meter: Mutex::default() };
+    // the system may have chosen the port, and IPv6 needs brackets
+    let at = l.local_addr()?;
+    Ok((l, format!("http://{at}/v1")))
+}
+
+pub fn run((model, session): (String, Session), host: &str, port: u16) -> io::Result<()> {
+    let (l, url) = listen(host, port)?;
+    let _ = writeln!(io::stdout(), "\nmagic is running {model}\n\n  OpenAI base URL:  {url}\n  API key:          any text\n");
+    let app = App { model, words: session.words.clone(), ctx: session.dec.model.facts().ctx, usual: session.usual, note_after: QUIET, shelf: session.shelf.clone(), since: now(), broken: AtomicBool::new(false), session: Mutex::new(session), ids: AtomicU64::new(1), open: AtomicUsize::new(0), air: AtomicU64::new(0), meter: Mutex::default(), turns: AtomicU64::new(0), kept: AtomicU64::new(0) };
     std::thread::scope(|sc| {
         for sock in l.incoming() {
             let app = &app;
-            let started = sock.and_then(|sock| std::thread::Builder::new().spawn_scoped(sc, move || serve(app, sock)));
+            let started = sock.and_then(|sock| std::thread::Builder::new().spawn_scoped(sc, move || {
+                serve(app, sock);
+                keep(app, IDLE);
+            }));
             if let Err(e) = started {
                 log(&format!("a connection failed: {e}"));
                 // it may fail again at once, for example without memory
@@ -1068,6 +1252,10 @@ pub fn run((model, session): (String, Session), host: &str, port: u16) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::Decoder;
+    use crate::gpu::{Cmd, Gpu};
+    use crate::model::{Facts, Model};
+    use crate::settings::Settings;
 
     fn json(s: &str) -> Value {
         json::parse(s.as_bytes()).expect("json")
@@ -1110,7 +1298,7 @@ mod tests {
     #[test]
     fn a_setting_is_used_or_refused() {
         let sampling = Sampling { temperature: 0.8, top_k: 20, top_p: 0.9, min_p: 0.0, seed: 0 };
-        let usual = Usual { sampling, max: 77, effort: Effort::High };
+        let usual = Usual { sampling, max: 77, effort: Effort::High, progress: false };
         let ask = |s: &str| settings(&json(s), &usual);
         let none = ask(r#"{"temperature":null,"stop":null,"stream":null,"stream_options":null,"max_tokens":null}"#).unwrap_or_else(|f| panic!("{}", f.2));
         assert_eq!((none.max, none.sm.temperature, none.sm.top_k, none.sm.top_p, none.stop.len()), (77, 0.8, 20, 0.9, 0));
@@ -1394,5 +1582,448 @@ mod tests {
         let mut s = Stopper { stops: &stops, held: String::new(), hit: false };
         assert_eq!(s.push("E"), "");
         assert_eq!(s.push("asy"), "Easy");
+    }
+
+    /// A model that answers every prompt with the tokens it was given.
+    struct Fake {
+        text: Vec<u32>,
+        /// Where the answer begins.
+        start: usize,
+        answer: Vec<u32>,
+        /// Tokens it has read, and how long 64 of them take.
+        fed: Arc<AtomicUsize>,
+        slow: Duration,
+        /// For the disk only, with how often it was written to.
+        gpu: Option<Gpu>,
+        saves: Arc<AtomicUsize>,
+    }
+
+    impl Model for Fake {
+        fn facts(&self) -> Facts {
+            Facts { ctx: 1 << 20, weight_bytes: 0, batch: 1, drafts: false, rewinds: true, fetches: false }
+        }
+        fn gpu(&self) -> &Gpu {
+            self.gpu.as_ref().expect("a GPU")
+        }
+        /// Takes until somebody waits, the first time.
+        fn keep(&mut self, _: &mut crate::model::Shelf, stop: &mut dyn FnMut() -> bool) -> io::Result<Saved> {
+            match self.saves.fetch_add(1, Relaxed) {
+                0 => {
+                    while !stop() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(Saved::Stopped)
+                }
+                1 => Ok(Saved::Whole { rows: vec![1], snaps: 0 }),
+                _ => panic!("a mistake in the model"),
+            }
+        }
+        fn stamped(&self, _: usize, _: &mut Vec<&'static str>) -> io::Result<Cmd> {
+            unimplemented!()
+        }
+        fn text(&self) -> &[u32] {
+            &self.text
+        }
+        fn forward(&mut self, _: &[u32], parents: &[usize], _: Sampling) -> io::Result<Vec<u32>> {
+            // the length of the text after each row
+            let mut after: Vec<usize> = Vec::new();
+            for p in parents {
+                after.push(after.get(*p).map_or(self.text.len(), |n| *n) + 1);
+            }
+            Ok(after.iter().map(|n| n.checked_sub(self.start).and_then(|i| self.answer.get(i)).copied().unwrap_or(END)).collect())
+        }
+        fn commit(&mut self, tokens: &[u32], rows: &[usize]) {
+            self.text.extend(rows.iter().map(|&r| tokens[r]));
+        }
+        fn truncate(&mut self, n: usize) -> io::Result<()> {
+            self.text.truncate(n);
+            Ok(())
+        }
+        fn left(&self, _: Option<usize>, n: usize) -> usize {
+            n
+        }
+        fn feed_while(&mut self, tokens: &[u32], _: Sampling, all: bool, go_on: &dyn Fn(usize) -> bool) -> io::Result<Vec<u32>> {
+            let mut next = Vec::new();
+            for ch in tokens.chunks(64) {
+                if !go_on(self.text.len()) {
+                    break;
+                }
+                std::thread::sleep(self.slow);
+                self.fed.fetch_add(ch.len(), Relaxed);
+                self.text.extend(ch);
+                next.resize(next.len() + ch.len(), self.answer.first().copied().unwrap_or(END));
+            }
+            self.start = self.text.len();
+            if !all {
+                next.drain(..if next.len() == tokens.len() { next.len() - 1 } else { next.len() });
+            }
+            Ok(next)
+        }
+    }
+
+    const MARKS: [&str; 6] = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>", "<|im_end|>"];
+    /// The token of `<|im_end|>`.
+    const END: u32 = 256 + 5;
+
+    /// A server around a model that says `answer`, marks included.
+    fn app(answer: &str, slow: Duration) -> (App, Arc<AtomicUsize>) {
+        let words = Words::of_bytes(&MARKS, "qwen4exp");
+        let answer = words.tok.encode_part(answer).expect("tokens").into_iter().map(|t| t as u32).collect();
+        let fed = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { text: Vec::new(), start: 0, answer, fed: fed.clone(), slow, gpu: None, saves: Default::default() };
+        let usual = Usual { sampling: Sampling::default(), max: usize::MAX, effort: Effort::High, progress: false };
+        let session = Session { dec: Decoder::new(Box::new(fake), None, vec![END]).expect("decoder"), words: words.clone(), shelf: None, usual };
+        let app = App { model: "m".into(), words, ctx: 1 << 20, usual, note_after: QUIET, shelf: None, since: 0, broken: AtomicBool::new(false), session: Mutex::new(session), ids: AtomicU64::new(1), open: AtomicUsize::new(0), air: AtomicU64::new(0), meter: Mutex::default(), turns: AtomicU64::new(0), kept: AtomicU64::new(0) };
+        (app, fed)
+    }
+
+    /// The chat is written once nobody asks for anything, a request does not
+    /// wait for that, and nothing is written twice.
+    #[test]
+    fn a_chat_is_kept_when_nobody_waits() {
+        let root = std::env::temp_dir().join(format!("magic-server-{}", std::process::id()));
+        let (app, _) = app("Yes.<|im_end|>", Duration::ZERO);
+        let saves = Arc::new(AtomicUsize::new(0));
+        {
+            let mut s = app.session.lock().expect("session");
+            let fake = Fake { text: Vec::new(), start: 0, answer: vec![END], fed: Default::default(), slow: Duration::ZERO, gpu: Some(Gpu::open().expect("a GPU")), saves: saves.clone() };
+            s.dec = Decoder::new(Box::new(fake), None, vec![END]).expect("decoder");
+            s.dec.keep_in(&root, &[], 1 << 30).expect("a folder");
+        }
+        let ask = || answer(&app, &post(&format!(r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(3000))));
+        let count = || saves.load(Relaxed);
+        let soon = Duration::from_millis(50);
+        keep(&app, soon);
+        assert_eq!(count(), 0, "nothing was said yet");
+        ask();
+        std::thread::scope(|sc| {
+            sc.spawn(|| keep(&app, soon));
+            while count() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // it is being written, for as long as nobody waits
+            let t = Instant::now();
+            assert!(ask().starts_with("HTTP/1.1 200 "));
+            assert!(t.elapsed() < Duration::from_secs(1), "the request waited for the disk");
+        });
+        // another request within the time: that one's connection will do it
+        std::thread::scope(|sc| {
+            sc.spawn(|| keep(&app, Duration::from_millis(600)));
+            std::thread::sleep(Duration::from_millis(100));
+            ask();
+        });
+        assert_eq!(count(), 1);
+        keep(&app, soon);
+        assert_eq!(count(), 2, "what was stopped is written later");
+        keep(&app, soon);
+        assert_eq!(count(), 2, "written twice");
+        // a panic costs the copy and not the server
+        ask();
+        keep(&app, soon);
+        assert_eq!(count(), 3);
+        assert!(!app.session.is_poisoned() && ask().starts_with("HTTP/1.1 200 "));
+        drop(app);
+        std::fs::remove_dir_all(&root).expect("the folder");
+    }
+
+    const CHAT: &str = "/v1/chat/completions";
+
+    fn post(body: &str) -> Vec<u8> {
+        format!("POST {CHAT} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    /// What a client gets for the bytes it sends, until the server closes.
+    fn answer(app: &App, request: &[u8]) -> String {
+        let (sock, mut client) = line_to_client();
+        std::thread::scope(|s| {
+            s.spawn(|| serve(app, sock));
+            client.write_all(request).expect("sent");
+            let mut got = String::new();
+            client.read_to_string(&mut got).expect("an answer");
+            got
+        })
+    }
+
+    /// Thoughts, text, calls and why it ended, from an answer or a stream.
+    fn heard(got: &str) -> [String; 4] {
+        let (head, body) = got.split_once("\r\n\r\n").expect("a head");
+        assert!(head.starts_with("HTTP/1.1 200 "), "{got}");
+        let mut all: [String; 4] = Default::default();
+        let mut take = |m: &Value, why: &Value| {
+            all[0] += m["reasoning_content"].as_str().unwrap_or_default();
+            all[1] += m["content"].as_str().unwrap_or_default();
+            for c in m["tool_calls"].as_array().unwrap_or_default() {
+                all[2] += &format!("{}{}", c["function"]["name"].as_str().expect("name"), c["function"]["arguments"].as_str().expect("arguments"));
+            }
+            all[3] += why.as_str().unwrap_or_default();
+        };
+        if head.contains("event-stream") {
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+            for e in body.split("\n\n").filter_map(|e| e.strip_prefix("data: ")).filter(|e| *e != "[DONE]") {
+                let e = json(e);
+                let c = &e["choices"].as_array().expect("choices")[0];
+                take(&c["delta"], &c["finish_reason"]);
+            }
+        } else {
+            let r = json(body);
+            let c = &r["choices"].as_array().expect("choices")[0];
+            take(&c["message"], &c["finish_reason"]);
+        }
+        all
+    }
+
+    #[test]
+    fn a_stream_says_the_same_as_a_whole_answer() {
+        let call = "<tool_call>\n<function=w>\n<parameter=text>\n\u{1f600}\n</parameter>\n</function>\n</tool_call>";
+        let args = "w{\"text\":\"\u{1f600}\"}";
+        for (says, more, want) in [
+            ("h\u{e9} \u{1f600}</think>\u{4f60} END b", "", ["h\u{e9} \u{1f600}", "\u{4f60} END b", "", "stop"]),
+            ("END</think>\u{4f60} END b", r#","stop":["ND b","END"]"#, ["END", "\u{4f60} ", "", "stop"]),
+            ("x</think>\u{4f60} EN", r#","stop":"END""#, ["x", "\u{4f60} EN", "", "stop"]),
+            ("x</think>abcdef", r#","max_tokens":4"#, ["x", "ab", "", "length"]),
+            ("x</think>abc", r#","max_tokens":0"#, ["", "", "", "length"]),
+            ("x</think>\u{1f600}", r#","max_tokens":4"#, ["x", "\u{fffd}", "", "length"]),
+            (&format!("x</think>a{call}"), "", ["x", "a", args, "tool_calls"]),
+            (&format!("x</think>{call}{call}"), r#","parallel_tool_calls":false"#, ["x", "", args, "tool_calls"]),
+        ] {
+            let (app, _) = app(says, Duration::ZERO);
+            for stream in ["false", "true"] {
+                let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"name":"w"}}],"stream":{stream}{more}}}"#);
+                assert_eq!(heard(&answer(&app, &post(&body))), want, "{says} {more} {stream}");
+            }
+        }
+    }
+
+    /// Clients in Python send the letters of a header as Latin-1.
+    #[test]
+    fn a_header_may_hold_any_bytes() {
+        let (app, _) = app("", Duration::ZERO);
+        let got = answer(&app, b"GET /v1/models HTTP/1.1\r\nX-Title: Caf\xe9\r\n\r\n");
+        assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
+    }
+
+    /// The rest of a long line is no line of its own.
+    #[test]
+    fn a_long_header_does_not_end_the_others() {
+        let all = AtomicU64::new(0);
+        let read = |n: usize| {
+            let (mut sock, mut client) = line_to_client();
+            client.write_all(format!("POST / HTTP/1.1\r\nA: {}\r\nContent-Length: 4\r\n\r\nabcd", "x".repeat(n - 3)).as_bytes()).expect("sent");
+            client.shutdown(Shutdown::Write).expect("closed");
+            read_request(&mut sock, Air::new(&all, 1 << 20)).map(|r| r.body).map_err(|f| f.0)
+        };
+        for n in [16 << 10, 20 << 10] {
+            assert_eq!(read(n), Ok(b"abcd".to_vec()), "{n}");
+        }
+        assert_eq!(read(70 << 10), Err(400));
+    }
+
+    /// Bytes after the request, for example the line end that some clients
+    /// add, must not hide that the client is gone.
+    #[test]
+    fn a_client_that_sent_too_much_is_missed_too() {
+        let (app, fed) = app("x</think>ok", Duration::from_millis(5));
+        let (sock, mut client) = line_to_client();
+        std::thread::scope(|s| {
+            let done = s.spawn(|| serve(&app, sock));
+            client.write_all(&post(&format!(r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(64 * 600)))).expect("sent");
+            std::thread::sleep(Duration::from_millis(300));
+            client.write_all(b"\r\n").expect("sent");
+            std::thread::sleep(Duration::from_millis(50));
+            drop(client);
+            done.join().expect("no panic");
+        });
+        let fed = fed.load(Relaxed);
+        assert!(fed < 64 * 400, "{fed} tokens were read for nobody");
+    }
+
+    /// Whoever marks text in the server's window stops all that is printed there.
+    #[test]
+    fn a_terminal_that_stands_still_holds_up_nobody() {
+        let (app, _) = app("x</think>ok", Duration::ZERO);
+        // the answer while nothing can be printed, and the connections that count after it
+        let ask = || {
+            std::thread::scope(|s| {
+                let stuck = io::stderr().lock();
+                let (sock, mut client) = line_to_client();
+                s.spawn(|| serve(&app, sock));
+                client.write_all(&post(r#"{"messages":[{"role":"user","content":"hi"}]}"#)).expect("sent");
+                client.set_read_timeout(Some(Duration::from_secs(3))).expect("a limit");
+                let mut got = String::new();
+                let read = client.read_to_string(&mut got).map_err(|e| e.kind());
+                std::thread::sleep(Duration::from_millis(200));
+                let open = app.open.load(Relaxed);
+                drop(stuck);
+                (read.map(|_| got[..12].to_string()), open)
+            })
+        };
+        let fine = ask();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _held = app.session.lock();
+            panic!("on purpose");
+        }));
+        assert_eq!([fine, ask()], [(Ok("HTTP/1.1 200".into()), 0), (Ok("HTTP/1.1 503".into()), 0)]);
+    }
+
+    /// Arguments are JSON inside a text, so `values` has not counted them.
+    #[test]
+    fn long_arguments_are_refused_before_they_are_read() {
+        let (mut app, _) = app("", Duration::ZERO);
+        app.ctx = 300;
+        let args = format!("[{}0]", "0,".repeat(300 * 32));
+        // the second message is wrong, but nobody gets that far
+        let body = format!(r#"{{"messages":[{{"role":"assistant","tool_calls":[{{"function":{{"name":"w","arguments":"{args}"}}}}]}},{{}}]}}"#);
+        assert_eq!(parse(&app, true, body.as_bytes()).err().map(|f| f.1), Some(Some("context_length_exceeded")));
+    }
+
+    #[test]
+    fn the_address_that_is_shown_can_be_used() {
+        for host in ["127.0.0.1", "::1"] {
+            let (_l, url) = listen(host, 0).expect("a port");
+            let at = url.trim_start_matches("http://").trim_end_matches("/v1");
+            assert!(TcpStream::connect(at).is_ok(), "{url}");
+        }
+    }
+
+    /// Against the plain way: look at all of the text after every piece.
+    #[test]
+    fn any_answer_in_any_pieces_is_cut_at_the_first_stop_text() {
+        let mut state = 7u64;
+        let mut draw = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let mut hits = 0;
+        for _ in 0..20_000 {
+            let mut some = |most: usize| (0..1 + draw(most)).map(|_| ["a", "b", "\u{e9}"][draw(3)]).collect::<String>();
+            let stops: Vec<String> = (0..2).map(|_| some(4)).collect();
+            let pieces: Vec<String> = (0..6).map(|_| some(3)).collect();
+            let whole = pieces.concat();
+            let ends: Vec<usize> = (1..=6).map(|n| pieces[..n].concat().len()).collect();
+            let mut s = Stopper { stops: &stops, held: String::new(), hit: false };
+            let mut got = String::new();
+            let mut keep = |p| if let Piece::Text(t) = p { got += &t };
+            pieces.into_iter().for_each(|p| s.pass(Piece::Text(p), &mut keep));
+            s.end(&mut keep);
+            let cut = ends.iter().find_map(|&n| stops.iter().filter_map(|x| whole[..n].find(x.as_str())).min());
+            hits += usize::from(cut.is_some());
+            assert_eq!((&got[..], s.hit), (&whole[..cut.unwrap_or(whole.len())], cut.is_some()), "{whole} {stops:?}");
+        }
+        assert!((1000..19_000).contains(&hits), "{hits}");
+    }
+
+    #[test]
+    fn notes_in_front_of_the_thoughts_are_cut_off() {
+        let rule = "\u{2501}".repeat(5);
+        let swap = format!("{rule}\nllama-swap loading model: magic-rvn\n\nWarming up ...\nDone! (13.28s)\n{rule}\n \n");
+        let ours = format!("{rule}\nmagic is reading the chat: 9 tokens, 0 known already\n\n10% \n{rule}\n \n");
+        let drawn = format!("{rule}\nmy table\n{rule}\n \nmore");
+        let short = "\u{2501}\u{2501}\nllama-swap loading model: x\n\u{2501}\u{2501}\nhi";
+        for (sent, kept) in [
+            ("just thoughts\n \n", "just thoughts\n \n"),
+            ("", ""),
+            (&format!("{swap}I think"), "I think"),
+            (&format!("{swap}{ours}\n  I think \n"), "\n  I think \n"),
+            (&format!("{swap}{ours}"), ""),
+            // no space line after it, and nothing at all after it
+            (&format!("{rule}\n{SWAP} x\n{rule}\n  two"), "  two"),
+            (&format!("{rule}\n{SWAP} x\n{rule}"), ""),
+            // broken off while waiting
+            (&format!("{rule}\n{OURS} 9 tokens\n\n10% "), ""),
+            (&format!("{swap}{rule}\n{SWAP} y"), ""),
+            (&drawn, &drawn),
+            (short, short),
+            (&format!("first {swap}"), &format!("first {swap}")),
+            (&format!("first\n{swap}then"), &format!("first\n{swap}then")),
+        ] {
+            for name in ["reasoning_content", "reasoning"] {
+                let (a, b) = sent.split_at(sent.len().min(3));
+                for value in [Value::from(sent), vec![obj([("text", a.into())]), b.into()].into()] {
+                    let m = obj([("role", "assistant".into()), (name, value)]);
+                    let m = message(&m, &mut |_| unreachable!()).unwrap_or_else(|f| panic!("{}", f.2));
+                    assert_eq!(m.thought, kept, "{name} {sent:?}");
+                }
+            }
+        }
+    }
+
+    /// The changes of a stream in their order, each with its kind.
+    fn changes(got: &str) -> Vec<(String, String)> {
+        let events = got.split("\n\n").filter_map(|e| e.strip_prefix("data: ")).filter(|e| *e != "[DONE]");
+        let kinds = |e: Value| ["reasoning_content", "content"].into_iter().filter_map(move |k| e["choices"].as_array()?.first()?["delta"][k].as_str().filter(|s| !s.is_empty()).map(|s| (k.to_string(), s.to_string()))).collect::<Vec<_>>();
+        events.flat_map(|e| kinds(json(e))).collect()
+    }
+
+    #[test]
+    fn a_long_reading_is_shown_and_is_no_part_of_the_answer() {
+        let long = "a".repeat(64 * 30);
+        let ask = |progress: bool, after: Duration, stream: bool| {
+            let (mut app, _) = app("x</think>ok", Duration::ZERO);
+            (app.usual.progress, app.note_after) = (progress, after);
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"{long}"}}],"stream":{stream},"stream_options":{{"include_usage":true}}}}"#);
+            let got = answer(&app, &post(&body));
+            let tokens = parse(&app, true, body.as_bytes()).unwrap_or_else(|f| panic!("{}", f.2)).prompt.tokens.len();
+            (got, tokens)
+        };
+        let plain = changes(&ask(false, Duration::ZERO, true).0);
+        assert!(plain.iter().all(|c| !c.1.contains(RULE)), "{plain:?}");
+        // off by default, and a prompt that is read fast enough says nothing
+        assert!(!Settings::default().progress);
+        assert_eq!(changes(&ask(true, QUIET, true).0), plain);
+        assert!(!ask(true, Duration::ZERO, false).0.contains(RULE));
+
+        let (got, total) = ask(true, Duration::ZERO, true);
+        let shown = changes(&got);
+        let end = shown.iter().position(|c| c.1 == format!("\n{RULE}\n \n")).expect("closed");
+        assert_eq!(shown[0].1, format!("{RULE}\n{OURS} {total} tokens, 0 known already\n\n"));
+        assert!(shown[..=end].iter().all(|c| c.0 == "reasoning_content"), "{shown:?}");
+        let tenths: Vec<&str> = shown[1..end].iter().map(|c| c.1.as_str()).collect();
+        assert_eq!(tenths, (1..=10).map(|i| format!("{i}0% ")).collect::<Vec<_>>());
+        assert_eq!(shown[end + 1..], plain[..]);
+        // the counts are those of the answer alone
+        let counted = |got: &str| got.lines().find(|l| l.contains("completion_tokens")).map(|l| json(&l[6..])["usage"].to_string());
+        assert_eq!(counted(&got), counted(&ask(false, Duration::ZERO, true).0));
+
+        // sent back as history it is as if there never had been a note
+        let (app, _) = app("", Duration::ZERO);
+        let prompt = |changes: &[(String, String)]| {
+            let of = |kind: &str| changes.iter().filter(|c| c.0 == kind).map(|c| c.1.as_str()).collect::<String>();
+            let said = obj([("role", "assistant".into()), ("reasoning_content", of("reasoning_content").into()), ("content", of("content").into())]);
+            let user = obj([("role", "user".into()), ("content", "hi".into())]);
+            let body = obj([("messages", vec![user.clone(), said, user].into())]).to_string();
+            parse(&app, true, body.as_bytes()).unwrap_or_else(|f| panic!("{}", f.2)).prompt.tokens
+        };
+        assert_eq!(prompt(&shown), prompt(&plain));
+    }
+
+    #[test]
+    fn a_note_tells_each_tenth_once_and_is_closed_when_it_goes() {
+        let said = RefCell::new(Vec::new());
+        let tell = |v: Value, _: Option<&Stats>| said.borrow_mut().push(v["reasoning_content"].as_str().expect("a thought").to_string());
+        let mut note = Note::new(&tell, Some(Duration::ZERO), 1100);
+        // 1000 to read: none, then three tenths at once, the same again, one more
+        [100, 150, 450, 460, 500].into_iter().for_each(|known| note.at(known));
+        drop(note);
+        let start = format!("{RULE}\n{OURS} 1100 tokens, 100 known already\n\n");
+        assert_eq!(said.take(), [&start[..], "30% ", "40% ", &format!("\n{RULE}\n \n")]);
+        let mut note = Note::new(&tell, None, 1100);
+        note.at(0);
+        note.finish();
+        drop(note);
+        assert!(said.take().is_empty());
+    }
+
+    #[test]
+    fn a_client_that_goes_while_its_prompt_is_read_leaves_a_line() {
+        let (app, _) = app("x</think>ok", Duration::from_millis(5));
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(64 * 600));
+        let job = parse(&app, true, body.as_bytes()).unwrap_or_else(|f| panic!("{}", f.2));
+        let (mut sock, client) = line_to_client();
+        drop(client);
+        let line = complete(&app, &job, &mut sock).unwrap_or_else(|f| panic!("{}", f.2)).expect("a line");
+        let total = job.prompt.tokens.len();
+        assert!(line.starts_with("given up: ") && line.contains(&format!(" of {total} prompt tokens known after ")), "{line}");
+        let known: usize = line.split(' ').nth(2).and_then(|n| n.parse().ok()).expect("a number");
+        assert!(known > 0 && known < total, "{line}");
     }
 }

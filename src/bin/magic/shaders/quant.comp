@@ -5,7 +5,9 @@
 // 3: x * sigmoid(gate).  4: x += rmsnorm(y) * post, then as 1.
 // 5: x += y, then as 1.
 // With HALF the values go out as f16 instead, 16 rows by 16 columns at a time,
-// which is what matmul_f16 reads.
+// which is what matmul_f16 reads; zeros follow up to `ostride` blocks of 32.
+// All 32 loads of a block start before the first is used: one after the other,
+// a norm took 62 us instead of a few.
 #extension GL_GOOGLE_include_directive : require
 #define WAVES
 #include "common.glsl"
@@ -16,6 +18,7 @@ layout(push_constant, scalar) uniform P {
     uint n; uint stride; uint stride2; uint ostride; float eps;
 } p;
 shared float sums[WAVES_N];
+#define LOAD(name, from) precise float name[32]; [[unroll]] for (uint i = 0; i < 32; i++) name[i] = from;
 
 void main() {
     const uint t = gl_WorkGroupID.x;
@@ -26,7 +29,7 @@ void main() {
     if (MODE == 4) {
         precise float s = 0.0;
         for (uint b = me; b < nb; b += LANES_ALL)
-            for (uint i = 0; i < 32; i++) { const float v = p.y.v[t * p.stride2 + b * 32 + i]; s = fma(v, v, s); }
+            { LOAD(v, p.y.v[t * p.stride2 + b * 32 + i]) [[unroll]] for (uint i = 0; i < 32; i++) s = fma(v[i], v[i], s); }
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = s;
         barrier();
@@ -34,24 +37,27 @@ void main() {
         [[unroll]] for (uint w = 0; w < WAVES_N; w++) s += sums[w];
         inv_y = inversesqrt(s / float(p.n) + 1e-8);
         for (uint b = me; b < nb; b += LANES_ALL)
-            for (uint i = 0; i < 32; i++) {
-                const uint c = b * 32 + i;
-                p.x.v[base + c] += p.y.v[t * p.stride2 + c] * inv_y * p.post.v[c];
+            {
+                LOAD(x, p.x.v[base + b * 32 + i])
+                LOAD(y, p.y.v[t * p.stride2 + b * 32 + i])
+                LOAD(post, p.post.v[b * 32 + i])
+                [[unroll]] for (uint i = 0; i < 32; i++) p.x.v[base + b * 32 + i] = x[i] + y[i] * inv_y * post[i];
             }
         barrier();
     }
     if (MODE == 5) {
         for (uint b = me; b < nb; b += LANES_ALL)
-            for (uint i = 0; i < 32; i++) {
-                const uint c = b * 32 + i;
-                p.x.v[base + c] += p.y.v[t * p.stride2 + c];
+            {
+                LOAD(x, p.x.v[base + b * 32 + i])
+                LOAD(y, p.y.v[t * p.stride2 + b * 32 + i])
+                [[unroll]] for (uint i = 0; i < 32; i++) p.x.v[base + b * 32 + i] = x[i] + y[i];
             }
         barrier();
     }
     if (MODE == 1 || MODE == 4 || MODE == 5) {
         precise float s = 0.0;
         for (uint b = me; b < nb; b += LANES_ALL)
-            for (uint i = 0; i < 32; i++) { const float v = p.x.v[base + b * 32 + i]; s = fma(v, v, s); }
+            { LOAD(v, p.x.v[base + b * 32 + i]) [[unroll]] for (uint i = 0; i < 32; i++) s = fma(v[i], v[i], s); }
         s = subgroupAdd(s);
         if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = s;
         barrier();
@@ -59,20 +65,31 @@ void main() {
         [[unroll]] for (uint w = 0; w < WAVES_N; w++) s += sums[w];
         inv = inversesqrt(s / float(p.n) + p.eps);
     }
-    for (uint b = me; b < nb; b += LANES_ALL) {
+    const uint wide = HALF == 1 ? p.ostride : nb;
+    for (uint b = me; b < wide; b += LANES_ALL) {
         precise float v[32];
         float mx = 0.0;
-        for (uint i = 0; i < 32; i++) {
-            const uint c = b * 32 + i;
-            float a = p.x.v[base + c];
-            if (MODE == 1 || MODE == 4 || MODE == 5) a = a * inv * p.gain.v[c];
-            if (MODE == 2) a = a / (1.0 + exp(-a)) * p.x.v[base + p.n + c];
-            if (MODE == 3) a = a / (1.0 + exp(-p.y.v[t * p.stride2 + c]));
-            v[i] = a;
-            mx = max(mx, abs(a));
+        if (HALF == 1 && b >= nb) {
+            [[unroll]] for (uint i = 0; i < 32; i++) v[i] = 0.0;
+        } else {
+            float other[32];
+            LOAD(a, p.x.v[base + b * 32 + i])
+            [[unroll]] for (uint i = 0; i < 32; i++) {
+                const uint c = b * 32 + i;
+                if (MODE == 1 || MODE == 4 || MODE == 5) other[i] = p.gain.v[c];
+                if (MODE == 2) other[i] = p.x.v[base + p.n + c];
+                if (MODE == 3) other[i] = p.y.v[t * p.stride2 + c];
+            }
+            [[unroll]] for (uint i = 0; i < 32; i++) {
+                v[i] = a[i];
+                if (MODE == 1 || MODE == 4 || MODE == 5) v[i] = a[i] * inv * other[i];
+                if (MODE == 2) v[i] = a[i] / (1.0 + exp(-a[i])) * other[i];
+                if (MODE == 3) v[i] = a[i] / (1.0 + exp(-other[i]));
+                mx = max(mx, abs(v[i]));
+            }
         }
         if (HALF == 1) {
-            const uint o = (t / 16 * (p.n / 16) + b * 2) * 128 + (t & 15) * 8;
+            const uint o = (t / 16 * (wide * 2) + b * 2) * 128 + (t & 15) * 8;
             [[unroll]] for (uint i = 0; i < 16; i++)
                 p.xq.v[o + i / 8 * 128 + i % 8] = packFloat2x16(f16vec2(v[i * 2], v[i * 2 + 1]));
             continue;

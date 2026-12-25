@@ -42,7 +42,7 @@ mod talk;
 mod bench;
 mod probe;
 
-use std::io;
+use std::io::{self, Write};
 
 use session::Session;
 use settings::{Line, Settings};
@@ -57,6 +57,9 @@ magic - CPU + GPU inference engine
   magic serve [model]        OpenAI-compatible server
   magic bench [model] [name] plain against guessed decoding, with a check;
                              name: only the prompts called so (free, code)
+  magic bench <model> long <file>
+                             reading and writing speed the further the text
+                             of this file goes on
   magic check <model> <file> <prompt>
                              compare with greedy text from another engine
   magic check <model> <file.json>
@@ -84,6 +87,12 @@ fn bad(m: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, m)
 }
 
+/// For whoever watches.  `eprintln!` would panic when the terminal is gone, and
+/// the server can outlive it.
+fn log(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
 fn load(set: &Settings, name: Option<&str>) -> io::Result<(String, Session)> {
     let m = models::find(&set.folders(), name.or(set.model.as_deref()))?;
     eprintln!("loading {} ...", m.name);
@@ -103,7 +112,7 @@ fn load(set: &Settings, name: Option<&str>) -> io::Result<(String, Session)> {
             Err(e) => eprintln!("it cannot see pictures, {name}: {e}"),
         }
     }
-    let mut s = Session::load(&m.path, set.ctx, drafter.as_deref(), vision.as_deref())?;
+    let mut s = Session::load(&m.path, set.ctx, set.experts, drafter.as_deref(), vision.as_deref())?;
     eprintln!(
         "ready in {:.1} s on {}: {:.2} GB of GPU memory, up to {} guesses per pass, context {} tokens",
         t.elapsed().as_secs_f64(),
@@ -115,7 +124,23 @@ fn load(set: &Settings, name: Option<&str>) -> io::Result<(String, Session)> {
     s.usual.sampling.temperature = set.temp.unwrap_or(s.usual.sampling.temperature);
     s.usual.max = set.max.unwrap_or(s.usual.max);
     s.usual.effort = set.think.unwrap_or(s.usual.effort);
+    s.usual.progress = set.progress;
+    if let Some(root) = set.chats() {
+        let files: Vec<&std::path::Path> = [Some(&*m.path), drafter.as_deref()].into_iter().flatten().collect();
+        // it works without, only slower after the next start
+        match s.dec.keep_in(&root, &files, set.keep) {
+            Ok((n, bytes)) => eprintln!("long chats are kept in {}: {n} there, {:.1} GB", root.display(), bytes as f64 / 1e9),
+            Err(e) => eprintln!("chats are not kept in {}: {e}", root.display()),
+        }
+    }
     Ok((m.name, s))
+}
+
+fn serve(set: &Settings, name: Option<&str>) -> io::Result<()> {
+    // a port that is taken, for example by another `magic`, is told before a
+    // second model fills the memory
+    drop(server::listen(&set.host, set.port)?);
+    server::run(load(set, name)?, &set.host, set.port)
 }
 
 /// "1 2 4" as numbers.
@@ -130,12 +155,17 @@ fn real_main() -> io::Result<()> {
         println!("{}", help());
         return Ok(());
     }
-    let set = line.settings()?;
+    let mut set = line.settings()?;
+    if !matches!(w.as_slice(), [] | ["serve", ..]) {
+        // a server may be using them, and tests should not
+        set.keep = 0;
+    }
+    let set = set;
     rayon::ThreadPoolBuilder::new().num_threads(mem::threads()).build_global().map_err(io::Error::other)?;
     let session = |name: Option<&str>| load(&set, name).map(|(_, s)| s);
     match w.as_slice() {
-        [] | ["serve"] => server::run(load(&set, None)?, &set.host, set.port),
-        ["serve", m] => server::run(load(&set, Some(m))?, &set.host, set.port),
+        [] | ["serve"] => serve(&set, None),
+        ["serve", m] => serve(&set, Some(m)),
         ["chat"] => talk::chat(load(&set, None)?),
         ["chat", m] => talk::chat(load(&set, Some(m))?),
         ["run", m, text @ ..] if !text.is_empty() => {
@@ -150,6 +180,7 @@ fn real_main() -> io::Result<()> {
         ["probe", spv, kind, parts @ ..] => probe::kernel(spv, weights::Kind::named(kind).ok_or_else(|| bad(format!("{kind} is not a weight type")))?, &numbers(parts)?),
         ["bench"] => bench::run(session(None)?, ""),
         ["bench", m] | ["bench", m, "profile"] => bench::run(session(Some(m))?, ""),
+        ["bench", m, "long", file] => bench::long(session(Some(m))?, file),
         ["bench", m, only] => bench::run(session(Some(m))?, only),
         ["guess", m, file] => bench::guess(session(Some(m))?, file),
         ["check", m, file] => bench::check_ids(session(Some(m))?, file),

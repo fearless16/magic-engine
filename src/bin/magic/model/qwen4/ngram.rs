@@ -3,6 +3,7 @@
 
 use std::io;
 
+use super::steps::Loose;
 use super::{POOL, S, Sizes};
 use crate::gpu::{Buf, Loader, Place};
 use crate::weights::{Source, Table, interleave_words, invalid};
@@ -17,8 +18,9 @@ pub struct Ngram {
     heads: Vec<(u64, u64)>,
     factors: Vec<u64>,
     end: u32,
-    pub key: Buf,
-    pub value: Buf,
+    /// with how they are stored
+    pub key: (Buf, Loose),
+    pub value: (Buf, Loose),
     pub weights: Buf,
     pub slots: Buf,
 }
@@ -35,9 +37,11 @@ impl Ngram {
         }
         let n = |t: &str| format!("blk.{layer}.{t}.weight");
         let (key, value) = (src.loose(&n("ple_key"), S * s.d, s.d)?, src.loose(&n("ple_value"), s.d, s.d)?);
-        if !key.1 || !value.1 {
-            return Err(invalid("the n-gram matrices are not bf16"));
-        }
+        let mut put = |(data, bf16): (Vec<u8>, bool)| {
+            let (word, how) = if bf16 { (2, Loose::Bf16) } else { (4, Loose::F32) };
+            up.put(&interleave_words(&data, s.d * word)).map(|b| (b, how))
+        };
+        let (key, value) = (put(key)?, put(value)?);
         let mut weights = Vec::new();
         for t in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
             weights.extend(src.vector(&n(t), S * s.d)?);
@@ -49,8 +53,8 @@ impl Ngram {
             heads: sizes.into_iter().zip(starts).map(|(n, at)| (n as u64, at as u64)).collect(),
             factors,
             end: src.int("ple.eos_token_id")? as u32,
-            key: up.put(&interleave_words(&key.0, s.d * 2))?,
-            value: up.put(&interleave_words(&value.0, s.d * 2))?,
+            key,
+            value,
             weights: up.floats(&weights)?,
             slots: up.gpu.buffer((POOL * S * s.d * 4) as u64, Place::Vram)?,
         })

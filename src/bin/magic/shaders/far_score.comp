@@ -1,0 +1,96 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#pragma use_vulkan_memory_model
+#define WAVES
+#include "common.glsl"
+#include "far.glsl"
+// First half of attention over the older part of a long text, on the matrix
+// cores: how much every query looks at every position.  far_sum.comp then
+// adds up the values.
+//
+// All heads of all rows that share a key head read the same keys.  One
+// workgroup is one subgroup of 32 lanes and does FINE positions for QB * 16 of
+// those queries, so the keys come from memory once and not once per query.
+// Weights are relative to the highest score of their FINE positions, which
+// goes along as f32.  A row sees all of the FINE positions or none.
+layout(constant_id = 0) const uint HD = 128; // values per head
+layout(constant_id = 1) const uint QB = 4;   // blocks of 16 queries
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer OutF16x4 { f16vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32x4 q; F16x4 k; OutF16x4 weights; RwF32 tops; Pass ps; uint nh; uint nkv;
+    uint window; uint rows;
+    uint from;   // part of the text this stretch starts with
+    uint tiles;  // FINE positions each, room for that many in a stretch
+    uint blocks; // of 16 queries per key head, all workgroups together
+} p;
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+const uint KB = FINE / 16; // blocks of 16 positions
+// Steps of 16 values whose keys are loaded together.  Two take a key in pieces
+// of 64 bytes; one at a time cost twice the time, all four were slower again.
+const uint AHEAD = 2;
+
+void main() {
+    // What this lane owns: of the left factor 8 values of row `row` from
+    // `half8`, of the right factor and the result 8 values of column `row`.
+    const uint lane = gl_SubgroupInvocationID, row = lane & 15, half8 = lane / 16 * 8;
+    const uint g = p.nh / p.nkv, at_once = p.blocks / QB, kh = gl_WorkGroupID.x / at_once, block = gl_WorkGroupID.x % at_once * QB, tile = gl_WorkGroupID.y;
+    const uint at = (first_seg(p.ps.past, p.window) + p.from) * SEG + tile * FINE;
+
+    uint key[KB], ask[QB];
+    [[unroll]] for (uint i = 0; i < KB; i++) key[i] = (p.ps.slots[at + i * 16 + row] * p.nkv + kh) * (HD / 4) + half8 / 4;
+    [[unroll]] for (uint j = 0; j < QB; j++) {
+        const uint n = (block + j) * 16 + row;
+        ask[j] = (n / g * p.nh + kh * g + n % g) * (HD / 4) + half8 / 4;
+    }
+    MC s[QB * KB];
+    [[unroll]] for (uint i = 0; i < QB * KB; i++) s[i] = MC(0.0);
+    [[dont_unroll]] for (uint d = 0; d < HD / 4; d += 4 * AHEAD) {
+        f16vec4 kv[AHEAD * KB * 2];
+        [[unroll]] for (uint i = 0; i < KB; i++) [[unroll]] for (uint c = 0; c < AHEAD * 2; c++) kv[c / 2 * KB * 2 + i * 2 + c % 2] = p.k.v[key[i] + d + c / 2 * 4 + c % 2];
+        [[unroll]] for (uint c = 0; c < AHEAD; c++) {
+            vec4 qv[QB * 2];
+            [[unroll]] for (uint j = 0; j < QB * 2; j++) qv[j] = p.q.v[ask[j / 2] + d + c * 4 + j % 2];
+            MB k[KB];
+            [[unroll]] for (uint i = 0; i < KB; i++) [[unroll]] for (uint e = 0; e < 8; e++) k[i][e] = kv[(c * KB + i) * 2 + e / 4][e % 4];
+            [[unroll]] for (uint j = 0; j < QB; j++) {
+                MA q;
+                [[unroll]] for (uint e = 0; e < 8; e++) q[e] = float16_t(qv[j * 2 + e / 4][e % 4]);
+                [[unroll]] for (uint i = 0; i < KB; i++) s[j * KB + i] = coopMatMulAdd(q, k[i], s[j * KB + i]);
+            }
+        }
+    }
+
+    const float scale = inversesqrt(float(HD));
+    [[unroll]] for (uint j = 0; j < QB; j++) {
+        const uint n = (block + j) * 16 + half8;
+        float16_t w[KB * 8];
+        [[unroll]] for (uint e = 0; e < 8; e++) {
+            const uint t = (n + e) / g;
+            const uvec2 far = t < p.rows ? far_part(p.ps.pos[t] + 1, p.window) : uvec2(0);
+            const bool sees = at >= far.x && at < far.y;
+            precise float a[KB];
+            [[unroll]] for (uint i = 0; i < KB; i++) a[i] = s[j * KB + i][e] * scale;
+            float top = a[0];
+            [[unroll]] for (uint i = 1; i < KB; i++) top = max(top, a[i]);
+            top = subgroupClusteredMax(top, 16);
+            if (row == 0) p.tops.v[(kh * p.tiles + tile) * p.blocks * 16 + n + e] = sees ? top : -3.4e38;
+            [[unroll]] for (uint i = 0; i < KB; i++) {
+                precise const float below = a[i] - top;
+                precise const float weight = exp(below);
+                w[i * 8 + e] = sees ? float16_t(weight) : float16_t(0.0);
+            }
+        }
+        [[unroll]] for (uint i = 0; i < KB; i++) {
+            const uint to = (((kh * p.tiles + tile) * KB + i) * p.blocks + block + j) * 64 + row * 4 + half8 / 4;
+            p.weights.v[to] = f16vec4(w[i * 8], w[i * 8 + 1], w[i * 8 + 2], w[i * 8 + 3]);
+            p.weights.v[to + 1] = f16vec4(w[i * 8 + 4], w[i * 8 + 5], w[i * 8 + 6], w[i * 8 + 7]);
+        }
+    }
+}

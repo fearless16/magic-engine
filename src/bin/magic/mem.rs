@@ -2,6 +2,8 @@
 //! takes memory, and refuses instead of pushing the machine into swapping.
 
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
 use crate::rows::MAX_ROWS;
 
@@ -20,6 +22,7 @@ struct MemStatus {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+    fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, all_free: *mut u64) -> i32;
 }
 
 /// (free, total) system memory in bytes.
@@ -36,6 +39,22 @@ pub fn system(driver: u64) -> (u64, u64) {
     (free.min(driver), total)
 }
 
+/// (free, total) bytes of the disk that holds the folder `path`.
+pub fn disk_free(path: &Path) -> io::Result<(u64, u64)> {
+    let dir: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total, mut all) = (0, 0, 0);
+    if unsafe { GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, &mut total, &mut all) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((free, total))
+}
+
+/// Bytes that kept chats, which take `held` now, may take together on a disk of
+/// (free, total): what was wished for, but a tenth of the disk stays free.
+pub fn disk(memory: (u64, u64), held: u64, wish: u64) -> u64 {
+    wish.min(held.saturating_add(memory.0).saturating_sub(reserve(memory.1)))
+}
+
 /// Memory left alone for the desktop, video and other apps.
 fn reserve(total: u64) -> u64 {
     (total / 10).max(2 << 30)
@@ -45,6 +64,32 @@ fn reserve(total: u64) -> u64 {
 pub fn threads() -> usize {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     (logical / 2).saturating_sub(1).max(1)
+}
+
+/// Context that is worth more than experts on the GPU, if nobody asks for one.
+pub const LEAST: usize = 32_768;
+/// Copies a layer needs in system memory, or nothing could change places.
+const COPIES: usize = 16;
+
+/// How many of the `count` experts per layer the GPU holds, and for how many of
+/// these system memory keeps a copy; None: the GPU holds all.  `need` is what
+/// else has to fit on the GPU, and `each` the bytes of one expert in all layers.
+/// `wish`: so many on the GPU, or as many as fit.
+pub fn experts(vram: (u64, u64), ram: (u64, u64), need: u64, each: u64, count: usize, wish: Option<usize>) -> io::Result<Option<(usize, usize)>> {
+    let fit = |memory: (u64, u64), need: u64| (memory.0.saturating_sub(reserve(memory.1)).saturating_sub(need) / each.max(1)).min(2 * count as u64) as usize;
+    let near = wish.unwrap_or_else(|| fit(vram, need)).min(count);
+    if near == count {
+        return Ok(None);
+    }
+    // with few experts away, only few change places: more copies would take
+    // system memory for nothing
+    let useful = (2 * (count - near)).max(COPIES).min(near);
+    let copies = (near + fit(ram, 0)).saturating_sub(count).min(useful);
+    if copies < COPIES.min(near) || near < COPIES / 2 {
+        let gb = |v: u64| v as f64 / 1e9;
+        return Err(io::Error::other(format!("this model does not fit: its experts take {:.1} GB, and there is room for {:.1} on the GPU and {:.1} in system memory", gb(each * count as u64), gb(each * near as u64), gb(each * fit(ram, 0) as u64))));
+    }
+    Ok(Some((near, copies)))
 }
 
 /// Something that may move to system memory when the GPU is too small: `fixed`
@@ -209,6 +254,50 @@ mod tests {
         }
         // nothing overflows
         let _ = parked((u64::MAX, u64::MAX), &[u64::MAX; 3], u64::MAX);
+    }
+
+    #[test]
+    fn experts_go_where_there_is_room() {
+        // 256 experts of 0.25 GB: 64 GB in all, next to 4 GB that have to be on the GPU
+        let ask = |vram: u64, ram: u64, wish| experts(memory(vram), memory(ram), 4 * GB, GB / 4, 256, wish);
+        assert_eq!(ask(68 * GB, 0, None).unwrap(), None);
+        // one byte short: 255 on the GPU, the last one and a few copies in system memory
+        assert_eq!(ask(68 * GB - 1, 64 * GB, None).unwrap(), Some((255, 16)));
+        assert_eq!(ask(68 * GB - 1, 17 * GB / 4, None).unwrap(), Some((255, 16)));
+        assert!(ask(68 * GB - 1, 17 * GB / 4 - 1, None).is_err());
+        // 24 GB beside the 4 are 96 experts; the other 160 take 40 GB
+        assert_eq!(ask(28 * GB, 64 * GB, None).unwrap(), Some((96, 96)));
+        assert_eq!(ask(28 * GB, 50 * GB, None).unwrap(), Some((96, 40)));
+        assert_eq!(ask(28 * GB, 44 * GB, None).unwrap(), Some((96, 16)));
+        assert!(ask(28 * GB, 44 * GB - 1, None).is_err());
+        // a wish counts, all of them too
+        assert_eq!(ask(28 * GB, 64 * GB, Some(50)).unwrap(), Some((50, 50)));
+        assert_eq!(ask(0, 0, Some(256)).unwrap(), None);
+        assert_eq!(ask(0, 0, Some(1000)).unwrap(), None);
+        // so few that all of them have copies
+        assert_eq!(ask(6 * GB, 64 * GB, None).unwrap(), Some((8, 8)));
+        assert!(ask(6 * GB - 1, 64 * GB, None).is_err());
+        assert!(ask(0, 0, None).is_err());
+        // nothing overflows
+        let _ = experts((u64::MAX, u64::MAX), (u64::MAX, 0), u64::MAX, u64::MAX / 256, 256, None);
+        let _ = experts((u64::MAX, 0), (u64::MAX, 0), 0, 0, 256, None);
+    }
+
+    #[test]
+    fn kept_chats_stay_below_the_wish_and_leave_a_tenth_of_the_disk() {
+        // 20 GB free and 5 held, 10 stay free: 15
+        for (wish, may) in [(0, 0), (14, 14), (15, 15), (16, 15)] {
+            assert_eq!(disk((20 * GB, 100 * GB), 5 * GB, wish * GB), may * GB, "{wish}");
+        }
+        for (free, may) in [(5 * GB - 1, 0), (5 * GB, 0), (5 * GB + 1, 1)] {
+            assert_eq!(disk((free, 100 * GB), 5 * GB, GB), may, "{free}");
+        }
+        // a small disk keeps 2 GB
+        assert_eq!(disk((3 * GB, 10 * GB), 0, u64::MAX), GB);
+        assert_eq!(disk((u64::MAX, 0), u64::MAX, u64::MAX), u64::MAX - 2 * GB);
+        let (free, total) = disk_free(&std::env::temp_dir()).expect("a disk");
+        assert!(free <= total && total > 0);
+        assert!(disk_free(Path::new("no such folder here")).is_err());
     }
 
     #[test]

@@ -5,18 +5,22 @@
 // MODE 0: keeps a row's key.  One workgroup per row.
 // MODE 1: normed and turned queries; and for a row that completes a block its
 //         key, the mean of its 4 tokens.  One per row.
-// MODE 2: scores all blocks and lists the best in text order.  One per row.
+// MODE 2: scores the blocks.  One per row and CHUNK blocks: also a single row
+//         keeps the whole GPU busy, and rows that read the same keys follow
+//         each other.
+// MODE 3: lists the best in text order.  One per row.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #define WAVES
 #include "common.glsl"
 layout(constant_id = 0) const uint MODE = 0;
-layout(constant_id = 1) const uint M = 1; // blocks per lane, at most
+layout(constant_id = 1) const uint M = 1; // blocks / 1024, at most
 layout(buffer_reference, scalar, buffer_reference_align = 2) restrict buffer RwF16 { float16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly buffer Picks { uint v[]; };
 // Both have one key per slot.  Token keys are read once, so they may lie in
 // system memory; the keys of whole blocks are read by every row.
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Keys { RwF16 token; RwF16 block; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict buffer U32Rw { uint v[]; };
 layout(push_constant, scalar) uniform P {
     F32 y;      // [row][queries, key]
     F32 norms;  // of the queries, of the keys
@@ -25,9 +29,10 @@ layout(push_constant, scalar) uniform P {
     RwF32 q;    // [row][head][D]
     Picks picks; // [row][1 + BEST]: 0xffffffff for all blocks, else 0; the blocks
     Pass ps;
+    U32Rw scores; // [row][block], see MODE 2
     uint turns; float eps;
 } p;
-const uint D = 128, HEADS = 4, BLOCK = 4, BEST = 512, FRONT = 32;
+const uint D = 128, HEADS = 4, BLOCK = 4, BEST = 512, FRONT = 32, CHUNK = 256;
 shared uint part[WAVES_N];
 
 uint slot_of(uint t, uint j) { return j < p.ps.past ? p.ps.slots[j] : p.ps.anc[t * 64 + j - p.ps.past]; }
@@ -99,25 +104,34 @@ void main() {
         if (me == 0) p.picks.v[list] = 0xffffffffu;
         return;
     }
+    if (MODE == 2) {
+        // read only, so what is the same for all lanes is loaded once
+        F16x4 keys = F16x4(uint64_t(p.keys.block));
+        F32 qs = F32(uint64_t(p.q));
+        const uint q = t * HEADS * D;
+        for (uint b = gl_WorkGroupID.y * CHUNK + lane; b < min(blocks, (gl_WorkGroupID.y + 1) * CHUNK); b += 64) {
+            const uint at = slot_of(t, b * BLOCK + BLOCK - 1) * (D / 4);
+            precise vec4 a = vec4(0.0);
+            for (uint i = 0; i < D / 4; i += 8) { // eight loads in flight
+                vec4 k[8];
+                [[unroll]] for (uint l = 0; l < 8; l++) k[l] = vec4(keys.v[at + i + l]);
+                [[unroll]] for (uint l = 0; l < 32; l++) {
+                    const uint c = q + i * 4 + l;
+                    a += k[l / 4][l % 4] * vec4(qs.v[c], qs.v[c + D], qs.v[c + 2 * D], qs.v[c + 3 * D]);
+                }
+            }
+            a = max(a, vec4(0.0));
+            precise const float sum = a.x + a.y + a.z + a.w;
+            // its bits + 1; 0 for no block.  Scores are never negative, so bits sort like numbers
+            p.scores.v[t * M * 1024 + b] = floatBitsToUint(sum) + 1;
+        }
+        return;
+    }
     // Every lane takes `mine` blocks that follow each other, so the lanes in
     // order are the text in order.
     const uint mine = (blocks + LANES_ALL - 1) / LANES_ALL, first = me * mine;
-    uint s[M]; // bits of the score + 1; 0 for no block.  Scores are never negative, so bits sort like numbers
-    for (uint r = 0; r < mine; r++) {
-        s[r] = 0;
-        const uint b = first + r;
-        if (b >= blocks) continue;
-        const uint at = slot_of(t, b * BLOCK + BLOCK - 1) * D;
-        precise vec4 a = vec4(0.0);
-        for (uint i = 0; i < D; i++) {
-            const float k = p.keys.block.v[at + i];
-            const uint q = t * HEADS * D + i;
-            a += k * vec4(p.q.v[q], p.q.v[q + D], p.q.v[q + 2 * D], p.q.v[q + 3 * D]);
-        }
-        a = max(a, vec4(0.0));
-        precise const float sum = a.x + a.y + a.z + a.w;
-        s[r] = floatBitsToUint(sum) + 1;
-    }
+    uint s[M];
+    for (uint r = 0; r < mine; r++) s[r] = first + r < blocks ? p.scores.v[t * M * 1024 + first + r] : 0;
     // the highest level that at least BEST blocks reach
     uint cut = 0;
     [[unroll]] for (int bit = 30; bit >= 0; bit--) {

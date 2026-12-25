@@ -81,14 +81,22 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | An exact reference ran 3.5 minutes and then met a weight type it could not read | Check every tensor type and every input before a long run starts |
 | Speeds of the coding test were taken while a reference ran on the CPU: 72-131 instead of 112-172 tok/s | The guesser and the server need the CPU. Measure on a quiet machine |
 | Advice on Qwen4 came from the profile of a 1-row pass, then from the 16-row line of the cost curve. Real guessed passes have 4 rows, and the curve uses unrelated tokens, which need more experts than real text | Profile the passes that really happen, on real text, before saying what to speed up |
+| E54 made the attention of one row 1.75x as fast and a real chat 1.03x: the go-ahead was given on the 1-row number, though guessed passes hold more rows | Decide on the row counts of real passes, weighted by their share of the pass, before a kernel goes into the engine |
 | `magic probe` read four copies of a small matrix in turn. All fitted into the 64 MB cache of the GPU, so small matrices looked much faster than in a pass | A stopwatch reads as much memory between two visits as the real thing does |
 | A new formula for weights gave the right speed in the stopwatch and wrong weights. Only the test against plain arithmetic saw it | A stopwatch never looks at results. Run the arithmetic test before believing a time |
 | The baseline ran first, on a cold machine, so the new idea looked better than it was | Alternate: old, new, old, new |
 | An old binary was measured because `CARGO_TARGET_DIR` was set in one call only | Check the time stamp of the binary you run |
 | A test returned early when the GPU did not fit its needs. After a wrong change it "passed" in 0.08 s and the matrix cores were off for every model | A test may only skip when the hardware lacks the feature, and asserts that. Look at the time a test took |
 | `magic bench <model> fre` matched no prompt and ended with `identical text ... 0/0` and exit code 0 | A gate that compared nothing has failed |
+| A script that adds a test failed on its own assert, the next command ran anyway: `cargo test <name>` ended with `running 0 tests` and exit code 0, and was nearly taken for a pass | `set -e` before a chain of commands. Read `1 passed` in the output; exit code 0 says nothing |
 | `magic bench qwen4` printed 116 ms for 32 rows, because the n-gram table was being read in the background | Print the curve that `tune` measured before the background work began |
+| `tune` times chains on an empty text. A real tree of 27 rows took 40 ms where it said 35, for weeks, because the delta nets read the start of every branch again (E58) | Compare the time of real passes with the tuned curve, and time each kernel in the worst shape it can get, not only in the easiest |
 | The AMD driver died inside `vkCreateComputePipelines`, twelve guesses at the cause were wrong | Halve the shader until the smallest failing piece is left (`long_attention_speed` with `SPV=a.spv,b.spv`, each in its own process). Causes and rules are in `magic-kernel` |
+| A profile showed 8.0 of 39.7 ms for "norm". The shader was made faster, "norm" fell to 0.1 ms, a matmul grew by 6 and the pass took 39.3 | Neighbouring steps overlap, so a time in the profile can belong to another step. Only the time of the whole pass says if something got faster |
+| A stand-in model with random weights agreed with llama.cpp on 160 of 160 tokens, and had 2 different answers in all | Count the different answers of a yardstick first. Random weights have to be balanced around 0, or the model says one thing whatever it reads |
+| A test gave a shader a buffer for 1 row, but it reads 4 at a time: result 0, and the two tests after it died with `Vulkan error -9` | Buffers of a test are as large as those of the engine (`MAX_ROWS`). When several GPU tests fail in a row, look at the first only |
+| Three `--ignored` tests that load a model ran in one process. The second and third died with "out of GPU memory" | GPU memory comes back only when the process ends. One such test per process, by name |
+| `cargo build` ran in the wrong checkout, because an earlier command had left the shell in another folder | One absolute path per command when there is a worktree; check `pwd` before a build |
 | A new kernel gave garbage; an hour went into the kernel. The test's own `f32_to_f16` turned every negative number into 65504 | Print inputs, parts and result next to the reference before you touch the kernel. A helper with a "only used for ..." comment gets fixed before it gets a second user |
 
 ## Code
@@ -126,7 +134,16 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | Every server test asked with short prompts and short answers. A big tool call was silent for 16 s and a long prompt could not be given up for 22 s | Test what an agent does: a whole file in one call, a long prompt, giving up in the middle of both |
 | Control tokens were turned into letters and found again by searching the letters. An answer that wrote about `</think>` was cut there and its thought landed in `content` | Never turn what is certain into something that has to be guessed again. Marks are tokens, text is text |
 | Stop texts were applied before thoughts were taken apart, so a stop of one line end gave an empty answer | For every setting, ask which part of the answer it belongs to, and test it with thoughts and tool calls |
+| The 125B ran on a stand-in file with its names, sizes and types, and the real file failed twice at loading: no list of layers, and two packed matrices where the stand-in had plain ones | A stand-in proves only what its author knew. Dump the header of the real file (its first few MB) and compare every key and type before the download is called ready |
+| `profile` runs a pass again whose inputs the first run has changed, so its times for the experts were a third too low | A step may be timed alone only if its inputs are restored. Compare the sum of the steps with the whole pass |
+| `server_probe.py` had the path of the main build inside, so a build in a worktree would have been called tested without being run | A test tool takes the program as an argument and prints which one it ran |
 | A shelf for 16 pictures and a client that sends 17 in the same order each time: not one was found again | A store that is read in a cycle and drops the longest unused is worth nothing when one too small. Limit it by bytes, test a cycle larger than it |
+| A slow coding chat was put down to "keys and values lie in system memory" and written up as confirmed. All of them were on the GPU; the kernel read them 24 times per layer | "Confirmed" needs a number that would be different if the cause were another one. Time the steps of one pass at that length first |
+| An f32 product turned into f16 was rounded once in one pipeline and twice in another, so the bits of a row depended on how many rows ran with it | Multiply in the type that is stored. The bits test runs every row count |
+| Attention parts were raised from 2,048 to 8,192 positions. The bits test still ended below the new border, and a buffer sized for the old one was too small for more than 32 heads | After changing a constant, search for everything sized or tested by it, and let the test cross the new border |
+| `types` followed the `$ref`s of a tool's schema by calling itself. A flat schema can chain thousands of them, past every limit on depth, and a full stack ends the whole server | What a client sends is walked with a list and a limit, not with calls |
+| A second kind of drafter was added behind the first, and each family got whichever file was found | A file is chosen by what the model can use (`Family`), and a test puts both kinds next to every kind of model |
+| 0.6B seemed 19% slower after a merge (671 to 546 tok/s) while its GPU pass took the same 1.6 ms. Another session was building with cargo; on a quiet CPU both builds gave 671 | Compare builds in turn, old, new, old, new, and only while nobody compiles. Same time per pass but fewer tokens per second means the CPU was busy, so look at who uses it before reading the diff |
 
 ## Cleaning up
 
@@ -145,6 +162,7 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 - One brief held four behaviours in five files with all gates at the end, though this file already said "one step at a time". A rule only helps where the work starts: the todo list of `magic-plan` comes before the first brief.
 - The deep test planted a fact at 95% and never asked for it. A check covers only what it asks.
 - A size test "hung" for 72 s: its text fitted the context and the model was reading it. Know which path a test takes before you name a cause.
+- A shell function set the variable of the loop around it, so eight test filters matched nothing and "0 passed, 0 failed" looked like success. Use `local`, and count the tests that ran, not the failures.
 - Never report a plan or a running test as a result. Not measured means *projected* or *still running*.
 
 ## Before "done"

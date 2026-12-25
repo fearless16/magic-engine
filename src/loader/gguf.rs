@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
@@ -100,6 +100,7 @@ impl GgufValue {
     pub fn as_f32(&self) -> Option<f32> {
         match self {
             Self::Float32(value) => Some(*value),
+            Self::Float64(value) => Some(*value as f32),
 
             _ => None,
         }
@@ -263,10 +264,38 @@ impl GgufFileIndex {
     }
 }
 
-pub fn scan_gguf(path: &Path) -> io::Result<GgufFileIndex> {
-    let mut file = File::open(path)?;
+/// The start of a file, read in large pieces: a vocabulary has some 400,000
+/// texts, and asking Windows for each took two seconds.
+struct Head {
+    file: BufReader<File>,
+    at: u64,
+}
 
+impl Read for Head {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(out)?;
+
+        self.at += n as u64;
+
+        Ok(n)
+    }
+}
+
+pub fn scan_gguf(path: &Path) -> io::Result<GgufFileIndex> {
+    scan(File::open(path)?).map_err(|error| match error.kind() {
+        io::ErrorKind::UnexpectedEof => invalid_data("the file ends too early"),
+
+        _ => error,
+    })
+}
+
+fn scan(file: File) -> io::Result<GgufFileIndex> {
     let file_len = file.metadata()?.len();
+
+    let mut file = Head {
+        file: BufReader::with_capacity(1 << 16, file),
+        at: 0,
+    };
 
     read_magic(&mut file)?;
 
@@ -278,13 +307,22 @@ pub fn scan_gguf(path: &Path) -> io::Result<GgufFileIndex> {
     let metadata_count = usize::try_from(read_u64(&mut file)?)
         .map_err(|_| invalid_data("GGUF metadata count does not fit usize"))?;
 
+    // memory for the lists is taken before they are read
+    let most = tensor_count.max(metadata_count);
+
+    if most as u64 > file_len {
+        return Err(invalid_data(format!(
+            "GGUF header counts {most} entries in a file of {file_len} bytes"
+        )));
+    }
+
     let metadata = read_metadata(&mut file, file_len, metadata_count)?;
 
     let alignment = read_alignment(&metadata)?;
 
     let mut tensors = read_tensor_infos(&mut file, file_len, tensor_count, alignment)?;
 
-    let tensor_info_end = file.stream_position()?;
+    let tensor_info_end = file.at;
 
     let tensor_data_offset = if tensors.is_empty() {
         tensor_info_end
@@ -601,7 +639,7 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-fn read_magic(file: &mut File) -> io::Result<()> {
+fn read_magic(file: &mut Head) -> io::Result<()> {
     let mut magic = [0_u8; 4];
 
     file.read_exact(&mut magic)?;
@@ -613,7 +651,7 @@ fn read_magic(file: &mut File) -> io::Result<()> {
     Ok(())
 }
 
-fn read_version(file: &mut File) -> io::Result<u32> {
+fn read_version(file: &mut Head) -> io::Result<u32> {
     let mut bytes = [0_u8; 4];
 
     file.read_exact(&mut bytes)?;
@@ -636,7 +674,7 @@ fn read_version(file: &mut File) -> io::Result<u32> {
 }
 
 fn read_metadata(
-    file: &mut File,
+    file: &mut Head,
     file_len: u64,
     metadata_count: usize,
 ) -> io::Result<HashMap<String, GgufValue>> {
@@ -692,7 +730,7 @@ fn read_alignment(metadata: &HashMap<String, GgufValue>) -> io::Result<u32> {
 }
 
 fn read_tensor_infos(
-    file: &mut File,
+    file: &mut Head,
     file_len: u64,
     tensor_count: usize,
     alignment: u32,
@@ -770,7 +808,7 @@ fn read_tensor_infos(
 }
 
 fn read_value(
-    file: &mut File,
+    file: &mut Head,
     file_len: u64,
     value_type: GgufValueType,
     depth: usize,
@@ -812,7 +850,7 @@ fn read_value(
 
             let element_count = read_u64(file)?;
 
-            let position = file.stream_position()?;
+            let position = file.at;
 
             let remaining = file_len
                 .checked_sub(position)
@@ -851,7 +889,7 @@ fn read_value(
     }
 }
 
-fn read_string(file: &mut File, file_len: u64, max_len: Option<u64>) -> io::Result<String> {
+fn read_string(file: &mut Head, file_len: u64, max_len: Option<u64>) -> io::Result<String> {
     let length = read_u64(file)?;
 
     if let Some(max_len) = max_len
@@ -862,7 +900,7 @@ fn read_string(file: &mut File, file_len: u64, max_len: Option<u64>) -> io::Resu
         )));
     }
 
-    let position = file.stream_position()?;
+    let position = file.at;
 
     let end = position
         .checked_add(length)
@@ -990,6 +1028,43 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 fn unsupported(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.into())
+}
+
+/// The bytes of a file with these keys and these tensors: name, dimensions,
+/// type and data.
+#[cfg(test)]
+pub fn sample(keys: &[(&str, GgufValue)], tensors: &[(&str, &[u64], u32, &[u8])]) -> Vec<u8> {
+    fn text(b: &mut Vec<u8>, s: &str) {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
+    let mut b = b"GGUF\x03\0\0\0".to_vec();
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend((keys.len() as u64).to_le_bytes());
+    for (key, value) in keys {
+        text(&mut b, key);
+        match value {
+            GgufValue::String(s) => {
+                b.extend(8_u32.to_le_bytes());
+                text(&mut b, s);
+            }
+            GgufValue::Uint32(v) => b.extend([4_u32.to_le_bytes(), v.to_le_bytes()].concat()),
+            _ => unimplemented!("no test needs it"),
+        }
+    }
+    let mut data = Vec::new();
+    for (name, dimensions, ggml_type, bytes) in tensors {
+        text(&mut b, name);
+        b.extend((dimensions.len() as u32).to_le_bytes());
+        dimensions.iter().for_each(|d| b.extend(d.to_le_bytes()));
+        b.extend(ggml_type.to_le_bytes());
+        b.extend((data.len() as u64).to_le_bytes());
+        data.extend_from_slice(bytes);
+        data.resize(data.len().next_multiple_of(32), 0);
+    }
+    b.resize(b.len().next_multiple_of(32), 0);
+    b.extend(data);
+    b
 }
 
 #[cfg(test)]
@@ -1477,6 +1552,49 @@ mod tests {
         fs::remove_file(&path).expect("failed to remove GGUF");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData,);
+    }
+
+    /// A download that stopped before the first weight.
+    #[test]
+    fn a_file_that_ends_in_its_header_says_so() {
+        let path = temp_path();
+
+        let whole = f32_gguf();
+
+        for length in 0..whole.len() - 24 {
+            write_bytes(&path, &whole[..length]);
+
+            let error = scan_gguf(&path).expect_err("half a header should fail");
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{length} bytes: {error}");
+        }
+
+        fs::remove_file(&path).expect("failed to remove GGUF");
+    }
+
+    #[test]
+    fn counts_larger_than_the_file_are_refused() {
+        let path = temp_path();
+
+        for at in [8, 16] {
+            let mut bytes = f32_gguf();
+
+            bytes[at..at + 8].copy_from_slice(&(1_u64 << 24).to_le_bytes());
+
+            write_bytes(&path, &bytes);
+
+            let error = scan_gguf(&path).expect_err("too many entries").to_string();
+
+            assert!(error.contains("16777216"), "{error}");
+        }
+
+        fs::remove_file(&path).expect("failed to remove GGUF");
+    }
+
+    /// `src.float(..).unwrap_or(1.0)` must not hide a number that is there.
+    #[test]
+    fn numbers_with_64_bits_are_numbers_too() {
+        assert_eq!(GgufValue::Float64(0.25).as_f32(), Some(0.25));
     }
 
     #[test]

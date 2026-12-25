@@ -1,5 +1,6 @@
 //! Talking to the model in the terminal: one question or a conversation.
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -12,7 +13,8 @@ use crate::session::Session;
 const PASTED: Duration = Duration::from_millis(30);
 
 const HELP: &str = "\
-Enter sends, and stops an answer that is being written.
+Enter sends, and stops an answer that is being written. What you typed
+meanwhile is the next message.
   /new   start over
   /help  this text
   /bye   end";
@@ -44,7 +46,7 @@ fn answer(s: &mut Session, msgs: &[Message], go_on: impl Fn() -> bool) -> io::Re
         keep(reader.push(s));
         shown
     };
-    let st = s.dec.generate(&prompt, usual.max, Sampling { seed: seed(), ..usual.sampling }, &go_on, |t, _| {
+    let st = s.dec.generate(&prompt, usual.max, Sampling { seed: seed(), ..usual.sampling }, &|_| go_on(), |t, _| {
         let mut shown = true;
         voice.push(&tok, t, &mut |s| shown &= show(s));
         shown && go_on()
@@ -66,6 +68,8 @@ pub fn once(mut s: Session, text: &str) -> io::Result<()> {
 /// What is typed, also while the model answers.
 struct Keys {
     lines: Receiver<io::Result<String>>,
+    /// What stopped the last answer, if it was more than Enter.
+    held: RefCell<Option<io::Result<String>>>,
     /// A person types.  From a file or a program every line is a message.
     live: bool,
 }
@@ -74,12 +78,13 @@ impl Keys {
     fn new() -> Keys {
         let (send, lines) = mpsc::channel();
         std::thread::spawn(move || io::stdin().lock().lines().try_for_each(|l| send.send(l)));
-        Keys { lines, live: io::stdin().is_terminal() }
+        Keys { lines, held: RefCell::default(), live: io::stdin().is_terminal() }
     }
 
     /// The next message; none when the input has ended.
     fn next(&self) -> io::Result<Option<String>> {
-        let Ok(first) = self.lines.recv() else { return Ok(None) };
+        let held = self.held.take();
+        let Some(first) = held.or_else(|| self.lines.recv().ok()) else { return Ok(None) };
         let mut text = first?;
         while self.live && let Ok(more) = self.lines.recv_timeout(PASTED) {
             text = text + "\n" + &more?;
@@ -88,7 +93,14 @@ impl Keys {
     }
 
     fn pressed(&self) -> bool {
-        self.live && self.lines.try_recv().is_ok()
+        if !self.live || self.held.borrow().is_some() {
+            return self.live;
+        }
+        let Ok(line) = self.lines.try_recv() else { return false };
+        if !line.as_ref().is_ok_and(|l| l.trim().is_empty()) {
+            *self.held.borrow_mut() = Some(line);
+        }
+        true
     }
 }
 
@@ -127,7 +139,17 @@ mod tests {
     fn keys(live: bool, lines: &[&str]) -> Keys {
         let (send, rest) = mpsc::channel();
         lines.iter().for_each(|l| send.send(Ok(l.to_string())).unwrap());
-        Keys { lines: rest, live }
+        Keys { lines: rest, held: RefCell::default(), live }
+    }
+
+    #[test]
+    fn a_line_typed_during_an_answer_is_the_next_message() {
+        let typed = keys(true, &["shorter please"]);
+        assert!(typed.pressed() && typed.pressed(), "it stops the answer");
+        assert_eq!(typed.next().unwrap().as_deref(), Some("shorter please"));
+        let enter = keys(true, &["", "next"]);
+        assert!(enter.pressed());
+        assert_eq!(enter.next().unwrap().as_deref(), Some("next"), "Enter alone only stops");
     }
 
     #[test]

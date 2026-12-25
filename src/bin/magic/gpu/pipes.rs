@@ -46,7 +46,7 @@ fn lanes(n: usize) -> u32 {
 }
 
 /// attn.comp: `seen` positions at most, `picked` by index.comp, `long` if
-/// attn_cm.comp did the older part.
+/// far_sum.comp did the older part.
 pub(super) fn attention(gpu: &Gpu, seen: usize, picked: bool, long: bool) -> io::Result<Pipe> {
     gpu.pipeline(spv!("attn"), 64, &[seen as u32, picked as u32, long as u32, 64 * ATTN_WAVES])
 }

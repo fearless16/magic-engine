@@ -1,0 +1,55 @@
+#version 460
+// The exact products of rows of x with a few rows of a matrix that lies as the
+// matrix cores want it: workgroup (k, t) does candidate k of row t.
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+#include "half.glsl"
+layout(constant_id = 4) const uint TYPE = 0; // see kinds.glsl
+#include "kinds.glsl"
+// `from`: (value, place in `id`) of each candidate; out come (product, row)
+layout(push_constant, scalar) uniform P {
+    U32x4 w; F16 x; F32x2 from; U32 id; OutF32x2 o;
+    uint n; uint keep; uint each; uint first;
+} p;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, k = lane % 4, q = lane / 4 % 4, half_ = lane / 16;
+    const uint at = gl_WorkGroupID.y * p.keep + gl_WorkGroupID.x;
+    const uint row = p.id.v[gl_WorkGroupID.y * p.each + floatBitsToUint(p.from.v[at].y)];
+    const uint units = p.n / 256, i = row % 16, side = half_ * 16 + i;
+    float sum = 0.0;
+    for (uint u = 0; u < units; u++) {
+        // the 8 weights of this lane, as matmul_f16.comp reads them
+        const uint start = ((row / 64 * units + u) * 4 + row % 64 / 16) * UNIT, from = start + HEAD;
+        d = 0;
+        if (TYPE == IQ4XS || TYPE == Q2) {
+            const uvec4 two = p.w.v[start + i / 2];
+            h = uvec4((i & 1) == 0 ? two.xy : two.zw, 0, 0);
+        } else if (TYPE != F16_) {
+            h = p.w.v[start + i];
+        }
+        if (TYPE == Q6K) d = p.w.v[start + 16 + i / 8][i % 8 / 2] >> (i % 2 * 16);
+        uint word = 0;
+        uvec4 more = uvec4(0);
+        if (TYPE == Q5K) more = p.w.v[from + 128 + side];
+        if (TYPE == Q6K) more = p.w.v[from + 128 + q / 2 * 32 + side];
+        if (TYPE == Q2) more = p.w.v[from + q / 2 * 32 + side];
+        if (TYPE != Q2 && TYPE != F16_ && TYPE != Q8) word = p.w.v[from + q * 32 + side][k];
+        f16vec2 s = f16vec2(1.0hf, 0.0hf);
+        if (TYPE != F16_) s = scale_of(q * 4 + k);
+        const uint c = u * 256 + q * 64 + k * 16 + half_ * 8;
+        [[unroll]] for (uint e = 0; e < 4; e++) {
+            vec2 v;
+            if (TYPE == F16_) v = unpackHalf2x16(p.w.v[from + (q * 4 + k) * 32 + side][e]);
+            else if (TYPE == Q8) {
+                const uint two = p.w.v[from + q * 64 + k / 2 * 32 + side][k % 2 * 2 + e / 2];
+                v = vec2(bitfieldExtract(int(two), int(e % 2 * 16), 8), bitfieldExtract(int(two), int(e % 2 * 16 + 8), 8)) * float(s.x);
+            } else v = vec2(fma(pair_of(word, more, q, k, e), s.xx, s.yy));
+            const uint t = tile(p.first + gl_WorkGroupID.y, c + e * 2, p.n) * 2;
+            sum += v.x * float(p.x.v[t]) + v.y * float(p.x.v[t + 1]);
+        }
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0) p.o.v[at] = vec2(sum, uintBitsToFloat(row));
+}

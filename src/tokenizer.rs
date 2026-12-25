@@ -88,7 +88,8 @@ impl Gpt2BpeTokenizer {
         match pre {
             Some("inkling2") => tokenizer.split = Split::Gpt4o,
             Some("qwen35" | "qwen4") => tokenizer.split = Split::Qwen35,
-            _ => {}
+            None | Some("qwen2" | "deepseek-r1-qwen") => {}
+            Some(other) => eprintln!("warning: this file cuts text into words the way of \"{other}\", which is unknown here; the way of Qwen2 is used, so the model may see other tokens than it learned"),
         }
         Ok(tokenizer)
     }
@@ -256,6 +257,11 @@ impl Gpt2BpeTokenizer {
         Ok(token_ids)
     }
 
+    /// `encode_plain` of each, on all threads: a long chat is many short texts.
+    pub fn encode_each(&self, texts: &[&str]) -> io::Result<Vec<Vec<usize>>> {
+        texts.par_iter().map(|text| self.encode_plain(text)).collect()
+    }
+
     /// Cuts text at its control tokens, which come with their ID.
     pub fn pieces<'a>(&self, text: &'a str) -> Vec<(&'a str, Option<usize>)> {
         let mut pieces = Vec::new();
@@ -397,8 +403,8 @@ impl Gpt2BpeTokenizer {
 
     fn encode_ordinary(&self, text: &str, output: &mut Vec<usize>) -> io::Result<()> {
         let pieces = match self.split {
-            Split::Qwen2 => qwen2_pretokenize(text, char::is_letter),
-            Split::Qwen35 => qwen2_pretokenize(text, |c| c.is_letter() || c.is_mark()),
+            Split::Qwen2 => qwen2_pretokenize(text, is_letter),
+            Split::Qwen35 => qwen2_pretokenize(text, |c| is_letter(c) || is_mark(c)),
             Split::Gpt4o => gpt4o_pretokenize(text),
         };
         if pieces.len() <= WORDS_PER_CHUNK {
@@ -500,7 +506,7 @@ fn qwen2_pretokenize(text: &str, in_word: impl Fn(char) -> bool) -> Vec<&str> {
 
         if character != '\r'
             && character != '\n'
-            && !character.is_number()
+            && !character.is_numeric()
             && let Some((following, after_following)) = character_at(text, next)
             && in_word(following)
         {
@@ -510,7 +516,7 @@ fn qwen2_pretokenize(text: &str, in_word: impl Fn(char) -> bool) -> Vec<&str> {
             continue;
         }
 
-        if character.is_number() {
+        if character.is_numeric() {
             pieces.push(&text[cursor..next]);
             cursor = next;
             continue;
@@ -573,14 +579,25 @@ fn qwen2_pretokenize(text: &str, in_word: impl Fn(char) -> bool) -> Vec<&str> {
     pieces
 }
 
+/// \p{L}.  Every search in the tables of Unicode takes longer than all the
+/// rest of cutting a text, and most characters are ASCII.
+fn is_letter(c: char) -> bool {
+    if c.is_ascii() { c.is_ascii_alphabetic() } else { UnicodeCategories::is_letter(c) }
+}
+
+/// \p{M}
+fn is_mark(c: char) -> bool {
+    !c.is_ascii() && UnicodeCategories::is_mark(c)
+}
+
 /// Uppercase side of a GPT-4o word: \p{Lu} \p{Lt} \p{Lm} \p{Lo} \p{M}.
 fn word_head(c: char) -> bool {
-    c.is_letter_uppercase() || c.is_letter_titlecase() || word_both(c)
+    if c.is_ascii() { c.is_ascii_uppercase() } else { c.is_letter_uppercase() || c.is_letter_titlecase() || word_both(c) }
 }
 
 /// Lowercase side of a GPT-4o word: \p{Ll} \p{Lm} \p{Lo} \p{M}.
 fn word_tail(c: char) -> bool {
-    c.is_letter_lowercase() || word_both(c)
+    if c.is_ascii() { c.is_ascii_lowercase() } else { c.is_letter_lowercase() || word_both(c) }
 }
 
 fn word_both(c: char) -> bool {
@@ -592,7 +609,7 @@ fn word_both(c: char) -> bool {
 fn gpt4o_word(text: &str, start: usize) -> Option<usize> {
     // one character that is no letter, number or line break may lead the word
     let after_lead = character_at(text, start)
-        .filter(|(c, _)| !matches!(c, '\r' | '\n') && !c.is_letter() && !c.is_number())
+        .filter(|(c, _)| !matches!(c, '\r' | '\n') && !is_letter(*c) && !c.is_numeric())
         .map(|(_, next)| next);
     let starts = [after_lead, Some(start)];
     let lower_end = |from: usize| -> Option<usize> {
@@ -626,11 +643,11 @@ fn gpt4o_pretokenize(text: &str) -> Vec<&str> {
         let (character, next) = next_character(text, cursor);
         let end = if let Some(end) = gpt4o_word(text, cursor) {
             end
-        } else if character.is_number() {
+        } else if character.is_numeric() {
             let mut end = next;
             for _ in 0..2 {
                 if let Some((c, after)) = character_at(text, end)
-                    && c.is_number()
+                    && c.is_numeric()
                 {
                     end = after;
                 }
@@ -667,6 +684,9 @@ fn whitespace_end(text: &str, start: usize) -> usize {
 }
 
 fn contraction_len(text: &str) -> Option<usize> {
+    if !text.starts_with('\'') {
+        return None;
+    }
     ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"]
         .into_iter()
         .find_map(|contraction| {
@@ -700,7 +720,7 @@ fn consume_while(text: &str, mut offset: usize, predicate: impl Fn(char) -> bool
 }
 
 fn is_symbol(character: char) -> bool {
-    !character.is_whitespace() && !character.is_letter() && !character.is_number()
+    !character.is_whitespace() && !is_letter(character) && !character.is_numeric()
 }
 
 fn gpt2_byte_encoder() -> [char; 256] {
@@ -873,6 +893,25 @@ mod tests {
     }
 
     #[test]
+    fn ascii_needs_no_tables() {
+        for c in (0..128u8).map(char::from) {
+            assert_eq!(is_letter(c), UnicodeCategories::is_letter(c), "{c:?}");
+            assert_eq!(is_mark(c), UnicodeCategories::is_mark(c), "{c:?}");
+            assert_eq!(c.is_numeric(), c.is_number(), "{c:?}");
+            assert_eq!(word_head(c), c.is_letter_uppercase() || c.is_letter_titlecase() || word_both(c), "{c:?}");
+            assert_eq!(word_tail(c), c.is_letter_lowercase() || word_both(c), "{c:?}");
+        }
+    }
+
+    /// Digits that Unicode got after the tables of `unicode_categories` were made.
+    #[test]
+    fn young_digits_are_numbers_too() {
+        let text = "a\u{1fbf1}\u{1fbf2}\u{1fbf3}\u{1fbf4}";
+        assert_eq!(qwen2_pretokenize(text, char::is_letter).len(), 5);
+        assert_eq!(gpt4o_pretokenize(text), ["a", "\u{1fbf1}\u{1fbf2}\u{1fbf3}", "\u{1fbf4}"]);
+    }
+
+    #[test]
     fn gpt2_byte_mapping_is_reversible() {
         let encoder = gpt2_byte_encoder();
         let decoder = encoder
@@ -977,7 +1016,7 @@ mod tests {
             cut = cut.min(start.elapsed().as_secs_f64());
         }
         let start = Instant::now();
-        let count = black_box(qwen2_pretokenize(&text, char::is_letter)).len();
+        let count = black_box(qwen2_pretokenize(&text, is_letter)).len();
         let pre = start.elapsed().as_secs_f64();
         println!("{mb:.2} MB, {tokens} tokens, {} control tokens", tokenizer.special_tokens.len());
         println!("encode_plain {:.1} MB/s, {:.0} tokens/s", mb / encode, tokens as f64 / encode);

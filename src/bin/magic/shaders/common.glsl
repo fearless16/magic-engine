@@ -19,6 +19,7 @@ layout(local_size_x = 64) in;
 #endif
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer U32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) restrict readonly buffer U32x4 { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer F32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer F16x2 { f16vec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) restrict readonly buffer F16 { float16_t v[]; };

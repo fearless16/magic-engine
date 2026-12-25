@@ -6,17 +6,13 @@ use std::io;
 
 use super::load::Parts;
 use super::{Before, Layer, Qwen4, Sizes};
-use crate::gpu::{Buf, Cmd, Gpu, Input, Mat, Pass, Pipe, Pipes, Place, Tape, WRITE, spv};
+use crate::gpu::{Buf, Cmd, Finder, Gpu, Input, Mat, Pass, Pipe, Pipes, Place, Tape, WRITE, spv};
 use crate::guess::{TOP, Tree, chances};
 use crate::model::Recorded;
 use crate::rows::{MAX_ROWS, ROOT, Sampling};
 
-/// Token ids the guesser chooses from.  Ids are ordered by how early the
-/// tokenizer learned them, so nearly all text uses the first quarter, and the
-/// output matrix is the largest one there is.
-pub const COMMON: usize = 65536;
 /// Rows the guesser takes per step, and steps.
-const FAN: usize = 4;
+pub const FAN: usize = 4;
 const STEPS: usize = 8;
 /// Guesses less likely than this are not followed further: a step has to
 /// bring more than the 0.7 ms it takes.
@@ -30,8 +26,8 @@ pub struct Kind {
     own: bool,
     /// someone wants to know the tokens
     say: bool,
-    /// the matrix cores read the older part of the text
-    long: bool,
+    /// in how many stretches the matrix cores read the older part of the text
+    long: usize,
 }
 
 pub struct Guesser {
@@ -41,14 +37,14 @@ pub struct Guesser {
     /// what makes its text ready for the output matrix
     last: Before,
     input: Pipe,
-    top_pipe: Pipe,
+    /// the output matrix is the largest one there is, so it does not read
+    /// all of it to choose its tokens
+    find: Finder,
     /// embeddings of its rows, and which row of the streams belongs to each
     e: Buf,
     from: Buf,
     h: Buf,
     x: Buf,
-    logits: Buf,
-    top: Buf,
     pub pass: Pass,
     cmds: Recorded<Kind>,
     /// rows of the last exact pass that became text
@@ -59,7 +55,7 @@ pub struct Guesser {
 
 impl Guesser {
     /// It is layer number `l` of the file.
-    pub fn load(from: &mut Parts, gpu: &Gpu, s: &Sizes, l: usize, kv_slots: usize) -> io::Result<Guesser> {
+    pub fn load(from: &mut Parts, gpu: &Gpu, s: &Sizes, l: usize, kv_slots: usize, find: Finder) -> io::Result<Guesser> {
         let n = |t: &str| format!("blk.{l}.{t}.weight");
         let body = from.full(l)?;
         let mut gains = from.src.vector(&n("nextn.enorm"), s.d)?;
@@ -70,7 +66,7 @@ impl Guesser {
         let last = if s.streams == 1 {
             Before::Norm(from.up.floats(&from.src.vector(&n("nextn.shared_head_norm"), s.d)?)?)
         } else {
-            Before::Mix(from.mix(&n("nextn.hc_head_norm"), &n("nextn.hc_head_down"), &n("nextn.hc_head_up"), 0)?)
+            Before::Mix(Box::new(from.mix(&n("nextn.hc_head_norm"), &n("nextn.hc_head_down"), &n("nextn.hc_head_up"), None)?))
         };
         Ok(Guesser {
             join: from.one(&n("nextn.eh_proj"), s.d, 2 * s.d)?,
@@ -78,13 +74,11 @@ impl Guesser {
             layer: from.layer(l, body)?,
             last,
             input: gpu.pipeline(spv!("mtp"), 64, &[s.streams as u32, 0, 0, 512])?,
-            top_pipe: gpu.pipeline(spv!("topk"), 64, &[TOP as u32, 0, 0, 1024])?,
+            find,
             e: mapped(r * s.d)?,
             from: mapped(r)?,
             h: vram(r * s.streams * 2 * s.d * 2)?,
             x: vram(r * s.streams * s.d * 4)?,
-            logits: vram(r * COMMON * 4)?,
-            top: gpu.buffer((r * TOP * 8) as u64, Place::Readback)?,
             pass: Pass::new(gpu, kv_slots)?,
             cmds: Recorded::new(),
             due: Vec::new(),
@@ -98,10 +92,10 @@ impl Guesser {
         self.layer.need(p, gpu, d)
     }
 
-    /// What it said after its row `row`, which is at `pos`.
+    /// What it said after row `row` of its last step, which is at `pos`.
+    /// Catching up counts as a step of one row, the last.
     fn said(&self, row: usize, pos: usize, sm: Sampling) -> impl Iterator<Item = (u32, f32)> {
-        let top = &self.top.slice::<[u32; 2]>()[row * TOP..][..TOP];
-        let top: [(f32, u32); TOP] = std::array::from_fn(|i| (f32::from_bits(top[i][0]), top[i][1]));
+        let top: [(f32, u32); TOP] = self.find.read(row);
         top.into_iter().map(|t| t.1).zip(chances(top, pos, sm))
     }
 }
@@ -111,7 +105,7 @@ impl Qwen4 {
     pub fn guess(&self, g: &mut Guesser, pending: u32, sm: Sampling) -> io::Result<Tree> {
         let rows = self.catch_up(g, pending, true)?;
         let past = self.text.len();
-        let mut all: Vec<(usize, u32, f32)> = g.said(rows - 1, past, sm).map(|(token, p)| (ROOT, token, p)).collect();
+        let mut all: Vec<(usize, u32, f32)> = g.said(0, past, sm).map(|(token, p)| (ROOT, token, p)).collect();
         // its rows of the last step: the guess each one follows, and the slots
         // of the guesses before it
         let mut step: Vec<(usize, Vec<u32>)> = vec![(ROOT, Vec::new())];
@@ -136,7 +130,7 @@ impl Qwen4 {
                 self.ask(g, t, base + from, (past + path.len(), all[i].1))?;
                 now.push((i, path));
             }
-            self.run_guess(g, Kind { rows: now.len(), own: true, say: true, long: false }, past)?;
+            self.run_guess(g, Kind { rows: now.len(), own: true, say: true, long: 0 }, past)?;
             (first, base) = (all.len(), 0);
             for (t, &(i, ref path)) in now.iter().enumerate() {
                 let p = all[i].2;
@@ -165,7 +159,7 @@ impl Qwen4 {
             let place = past + i + 1;
             self.ask(g, i, row, (place, self.text.get(place).copied().unwrap_or(next)))?;
         }
-        self.run_guess(g, Kind { rows: t, own: false, say, long: false }, past)?;
+        self.run_guess(g, Kind { rows: t, own: false, say, long: 0 }, past)?;
         g.shown = true;
         Ok(t)
     }
@@ -196,15 +190,14 @@ impl Qwen4 {
         r.mark("guess");
         r.mul_part(WRITE, &m.join, 0, Input::half(&m.h), x, d, (r.t * self.s.streams as u32, m.join.groups));
         r.mark("guess");
-        self.layer(&mut r, x, &m.layer, false, kind.long);
-        if kind.say {
+        if !kind.say {
+            self.show(&mut r, x, &m.layer);
+        } else {
+            self.layer(&mut r, x, &m.layer, false, kind.long);
             self.before(&mut r, x, &m.last, true);
-            r.mul_part(WRITE, &self.head, 0, Input::half(&w.mixed_h), m.logits.addr, COMMON, (r.t, (COMMON / 64) as u32));
-            r.mark("guess");
-            r.go(m.top_pipe, [m.logits.addr, m.top.addr], [COMMON as u32, COMMON as u32], [r.t, 1, 1]);
-        } else if self.s.streams > 1 {
-            // nobody reads on from a single stream
-            self.join(&mut r, x);
+            // after catching up only the last row matters
+            let part = if kind.own { (0, r.t) } else { (r.t - 1, 1) };
+            m.find.record(&mut r, &self.head, &w.mixed_h, part);
         }
         g.end(&c)?;
         Ok(c)

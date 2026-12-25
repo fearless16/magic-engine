@@ -3,7 +3,8 @@
 // step they are mixed into one, afterwards each takes its share of the result.
 // MODE 0: add the last result to a stream (JOIN), then norm it.
 //         One workgroup per (row, stream).
-// MODE 1: silu of the 256 values in the middle of the gate.  One per row.
+// MODE 1: silu of the `share` values in the middle of the gate, then zeros up to a
+//         multiple of 256.  One per row.
 // MODE 2: mean over the streams, each times its sigmoid gate.  One per row.
 #extension GL_GOOGLE_include_directive : require
 #define WAVES
@@ -36,9 +37,11 @@ void main() {
     const uint t = gl_WorkGroupID.x;
     const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
     if (MODE == 1) {
-        for (uint i = me * 2; i < p.share; i += LANES_ALL * 2) {
-            const vec2 v = vec2(middle(t, i), middle(t, i + 1)) / float(S);
-            p.h.v[tile(t, i, p.share)] = f16vec2(v / (1.0 + exp(-v)));
+        const uint wide = (p.share + 255) / 256 * 256;
+        for (uint i = me * 2; i < wide; i += LANES_ALL * 2) {
+            vec2 v = vec2(0.0);
+            if (i < p.share) v = vec2(middle(t, i), middle(t, i + 1)) / float(S);
+            p.h.v[tile(t, i, wide)] = f16vec2(v / (1.0 + exp(-v)));
         }
         return;
     }

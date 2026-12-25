@@ -49,7 +49,28 @@ pub fn open(file: &[u8]) -> io::Result<Image> {
             to[i] = ((from[2 - i] as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
         }
     }
-    Ok(turn(Image { w: raw.w, h: raw.h, rgb }, raw.held))
+    Ok(turn(Image { w: raw.w, h: raw.h, rgb }, held_in_png(file).unwrap_or(raw.held)))
+}
+
+/// How the camera was held, if a PNG says so: Windows does not look there.
+fn held_in_png(file: &[u8]) -> Option<u16> {
+    let mut at = file.starts_with(b"\x89PNG").then_some(8)?;
+    let notes = loop {
+        let long = u32::from_be_bytes(file.get(at..at + 4)?.try_into().ok()?) as usize;
+        match file.get(at + 4..at + 8)? {
+            b"eXIf" => break file.get(at + 8..at + 8 + long)?,
+            _ => at += long + 12,
+        }
+    };
+    let little = notes.starts_with(b"II");
+    let two = |at: usize| {
+        let b = [*notes.get(at)?, *notes.get(at + 1)?];
+        Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    // the place of a list: how many, then 12 bytes for each, the value in the last four
+    let [a, b] = [two(4)? as usize, two(6)? as usize];
+    let list = if little { b << 16 | a } else { a << 16 | b };
+    (0..two(list)? as usize).map(|i| list + 2 + i * 12).find(|&at| two(at) == Some(0x112)).and_then(|at| two(at + 8))
 }
 
 /// Is the file there up to the last byte of the picture?  None: not a kind we
