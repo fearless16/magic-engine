@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
-#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #pragma use_vulkan_memory_model
 #define WAVES
 #include "common.glsl"
@@ -18,10 +18,10 @@
 // goes along as f32.  A row sees all of the FINE positions or none.
 layout(constant_id = 0) const uint HD = 128; // values per head
 layout(constant_id = 1) const uint QB = 4;   // blocks of 16 queries
-layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly buffer F32x4 { vec4 v[]; };
+layout(constant_id = 2) const uint G = 1;    // heads that share a key head
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer OutF16x4 { f16vec4 v[]; };
 layout(push_constant, scalar) uniform P {
-    F32x4 q; F16x4 k; OutF16x4 weights; RwF32 tops; Pass ps; uint nh; uint nkv;
+    F16 ask; F16x4 k; OutF16x4 weights; RwF32 tops; Pass ps; uint nh; uint nkv;
     uint window; uint rows;
     uint from;   // part of the text this stretch starts with
     uint tiles;  // FINE positions each, room for that many in a stretch
@@ -37,60 +37,59 @@ const uint KB = FINE / 16; // blocks of 16 positions
 const uint AHEAD = 2;
 
 void main() {
-    // What this lane owns: of the left factor 8 values of row `row` from
-    // `half8`, of the right factor and the result 8 values of column `row`.
+    // What this lane owns: of the left factor (keys) 8 values of position
+    // `row` from `half8`, of the right factor (queries) 8 values of query
+    // `row`, of the result positions `half8`.. of query `row`.  So all that a
+    // query needs lies in two lanes.
     const uint lane = gl_SubgroupInvocationID, row = lane & 15, half8 = lane / 16 * 8;
-    const uint g = p.nh / p.nkv, at_once = p.blocks / QB, kh = gl_WorkGroupID.x / at_once, block = gl_WorkGroupID.x % at_once * QB, tile = gl_WorkGroupID.y;
+    const uint at_once = p.blocks / QB, kh = gl_WorkGroupID.x / at_once, block = gl_WorkGroupID.x % at_once * QB, tile = gl_WorkGroupID.y;
     const uint at = (first_seg(p.ps.past, p.window) + p.from) * SEG + tile * FINE;
 
-    uint key[KB], ask[QB];
+    uint key[KB];
     [[unroll]] for (uint i = 0; i < KB; i++) key[i] = (p.ps.slots[at + i * 16 + row] * p.nkv + kh) * (HD / 4) + half8 / 4;
-    [[unroll]] for (uint j = 0; j < QB; j++) {
-        const uint n = (block + j) * 16 + row;
-        ask[j] = (n / g * p.nh + kh * g + n % g) * (HD / 4) + half8 / 4;
-    }
+    const uint ask = (kh * p.blocks + block) * HD * 16;
     MC s[QB * KB];
     [[unroll]] for (uint i = 0; i < QB * KB; i++) s[i] = MC(0.0);
-    [[dont_unroll]] for (uint d = 0; d < HD / 4; d += 4 * AHEAD) {
+    [[dont_unroll]] for (uint d = 0; d < HD / 16; d += AHEAD) {
         f16vec4 kv[AHEAD * KB * 2];
-        [[unroll]] for (uint i = 0; i < KB; i++) [[unroll]] for (uint c = 0; c < AHEAD * 2; c++) kv[c / 2 * KB * 2 + i * 2 + c % 2] = p.k.v[key[i] + d + c / 2 * 4 + c % 2];
+        [[unroll]] for (uint i = 0; i < KB; i++) [[unroll]] for (uint c = 0; c < AHEAD * 2; c++) kv[c / 2 * KB * 2 + i * 2 + c % 2] = p.k.v[key[i] + d * 4 + c / 2 * 4 + c % 2];
         [[unroll]] for (uint c = 0; c < AHEAD; c++) {
-            vec4 qv[QB * 2];
-            [[unroll]] for (uint j = 0; j < QB * 2; j++) qv[j] = p.q.v[ask[j / 2] + d + c * 4 + j % 2];
-            MB k[KB];
-            [[unroll]] for (uint i = 0; i < KB; i++) [[unroll]] for (uint e = 0; e < 8; e++) k[i][e] = kv[(c * KB + i) * 2 + e / 4][e % 4];
-            [[unroll]] for (uint j = 0; j < QB; j++) {
-                MA q;
-                [[unroll]] for (uint e = 0; e < 8; e++) q[e] = float16_t(qv[j * 2 + e / 4][e % 4]);
-                [[unroll]] for (uint i = 0; i < KB; i++) s[j * KB + i] = coopMatMulAdd(q, k[i], s[j * KB + i]);
+            MB q[QB];
+            [[unroll]] for (uint j = 0; j < QB; j++) coopMatLoad(q[j], p.ask.v, ask + (j * (HD / 16) + d + c) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < KB; i++) {
+                MA k;
+                [[unroll]] for (uint e = 0; e < 8; e++) k[e] = kv[(c * KB + i) * 2 + e / 4][e % 4];
+                [[unroll]] for (uint j = 0; j < QB; j++) s[j * KB + i] = coopMatMulAdd(k, q[j], s[j * KB + i]);
             }
         }
     }
 
-    const float scale = inversesqrt(float(HD));
+    // Rows come after all committed positions, so without a window only the
+    // last tiles can be too new for one of them.
+    const bool plain = p.window == 0 && at < far_part(p.ps.past + 1, 0).y;
     [[unroll]] for (uint j = 0; j < QB; j++) {
-        const uint n = (block + j) * 16 + half8;
-        float16_t w[KB * 8];
-        [[unroll]] for (uint e = 0; e < 8; e++) {
-            const uint t = (n + e) / g;
-            const uvec2 far = t < p.rows ? far_part(p.ps.pos[t] + 1, p.window) : uvec2(0);
-            const bool sees = at >= far.x && at < far.y;
-            precise float a[KB];
-            [[unroll]] for (uint i = 0; i < KB; i++) a[i] = s[j * KB + i][e] * scale;
-            float top = a[0];
-            [[unroll]] for (uint i = 1; i < KB; i++) top = max(top, a[i]);
-            top = subgroupClusteredMax(top, 16);
-            if (row == 0) p.tops.v[(kh * p.tiles + tile) * p.blocks * 16 + n + e] = sees ? top : -3.4e38;
-            [[unroll]] for (uint i = 0; i < KB; i++) {
-                precise const float below = a[i] - top;
-                precise const float weight = exp(below);
-                w[i * 8 + e] = sees ? float16_t(weight) : float16_t(0.0);
-            }
+        const uint n = (block + j) * 16 + row, t = n / G;
+        bool sees = t < p.rows;
+        if (!plain && sees) {
+            const uvec2 far = far_part(p.ps.pos[t] + 1, p.window);
+            sees = at >= far.x && at < far.y;
         }
+        precise float a[KB * 8];
+        [[unroll]] for (uint i = 0; i < KB * 8; i++) a[i] = s[j * KB + i / 8][i % 8];
+        float top = a[0];
+        [[unroll]] for (uint i = 1; i < KB * 8; i++) top = max(top, a[i]);
+        top = max(top, subgroupShuffleXor(top, 16));
+        if (lane < 16) p.tops.v[(kh * p.tiles + tile) * p.blocks * 16 + n] = sees ? top : -3.4e38;
         [[unroll]] for (uint i = 0; i < KB; i++) {
+            f16vec4 w[2];
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                precise const float below = a[i * 8 + e] - top;
+                precise const float weight = exp(below);
+                w[e / 4][e % 4] = float16_t(weight);
+            }
             const uint to = (((kh * p.tiles + tile) * KB + i) * p.blocks + block + j) * 64 + row * 4 + half8 / 4;
-            p.weights.v[to] = f16vec4(w[i * 8], w[i * 8 + 1], w[i * 8 + 2], w[i * 8 + 3]);
-            p.weights.v[to + 1] = f16vec4(w[i * 8 + 4], w[i * 8 + 5], w[i * 8 + 6], w[i * 8 + 7]);
+            p.weights.v[to] = sees ? w[0] : f16vec4(0.0hf);
+            p.weights.v[to + 1] = sees ? w[1] : f16vec4(0.0hf);
         }
     }
 }

@@ -338,13 +338,13 @@ fn long_attention_speed() {
         let slots = past + 64;
         let pass = Pass::new(&gpu, slots).expect("buffer");
         pass.keep(0, &(0..past as u32).collect::<Vec<_>>());
-        for (heads, name) in [((16, 8, 128), "0.6B"), ((16, 2, 128), "Glimmer"), ((24, 4, 256), "RVN")] {
+        for (heads, name) in [((16, 2, 128), "Glimmer"), ((24, 4, 256), "RVN")] {
             let (nh, nkv, hd) = heads;
             let b = |n: usize| gpu.buffer(n as u64 * 4, Place::Vram).expect("buffer");
             let (q, att, k, v) = (b(64 * nh * hd), b(64 * nh * hd), b(slots * nkv * hd / 2), b(slots * nkv * hd / 2));
             let far = Far::new(&up, heads, slots, STRETCH).expect("pipelines").expect("matrix cores");
             let mut line = format!("{past:>6} {name:<8} floor {:>5.0} us", (past * nkv * hd * 4) as f64 / 630e3);
-            for t in [1, 8, 16, 64] {
+            for t in [1, 8, 16, 32, 64] {
                 pass.write(past, Sampling::default(), (1.0, 0.0), &row_chain(t, |i| past + i));
                 let n = far.prepare(past, 0, t, heads);
                 let c = gpu.cmd().expect("commands");

@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// The queries of a pass the way far_score.comp takes them: as f16, times the
+// scale of the scores, in blocks of 16 queries by 16 values.  The queries of
+// all rows that share a key head follow each other.
+layout(constant_id = 0) const uint HD = 128; // values per head
+layout(constant_id = 2) const uint G = 1;    // heads that share a key head
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer OutF16x4 { f16vec4 v[]; };
+layout(push_constant, scalar) uniform P { F32x4 q; OutF16x4 ask; uint nh; uint rows; uint blocks; } p;
+
+void main() {
+    // x: heads, y: rows
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, n = t * G + h % G;
+    const float scale = inversesqrt(float(HD));
+    for (uint c = gl_SubgroupInvocationID; c < HD / 4; c += 64) {
+        const vec4 v = p.q.v[(t * p.nh + h) * (HD / 4) + c];
+        p.ask.v[((h / G * p.blocks + n / 16) * (HD / 16) + c / 4) * 64 + n % 16 * 4 + c % 4] = f16vec4(v * scale);
+    }
+}

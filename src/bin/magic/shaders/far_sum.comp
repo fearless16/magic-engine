@@ -96,7 +96,7 @@ void main() {
             }
             MA a[QB];
             [[unroll]] for (uint j = 0; j < QB; j++) {
-                coopMatLoad(a[j], p.weights.v, (((kh * p.tiles + tile) * (FINE / 16) + i) * p.blocks + block + j) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(a[j], p.weights.v, (((kh * p.tiles + tile) * (FINE / 16) + i) * p.blocks + block + j) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint e = 0; e < 8; e++) {
                     // all in f16: from an f32 product the driver rounds once
                     // or twice, as it likes, and other row counts get other bits

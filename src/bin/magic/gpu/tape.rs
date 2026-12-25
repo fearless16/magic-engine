@@ -187,6 +187,9 @@ impl Tape<'_> {
 /// read.  The weights in between take `weights` bytes, little enough for the
 /// cache of the GPU, so a long text goes through in stretches.
 pub struct Far {
+    /// first the queries as f16, in the order `score` reads them
+    ask: Pipe,
+    asked: Buf,
     /// by blocks of 16 queries that a workgroup takes, less one
     score: [Pipe; 4],
     sum: [Pipe; 4],
@@ -220,7 +223,10 @@ impl Far {
         if !up.far || hd % 64 != 0 || hd > WIDEST_HEAD || nh % nkv != 0 {
             return Ok(None);
         }
-        let one = |spv: &[u8], lanes: u32, blocks: u32, swap: u32| up.gpu.pipeline(spv, 32, &[hd as u32, blocks, 0, lanes, swap]);
+        // experiment: other kernels without a new build
+        let own = |name: &str, spv: &[u8]| std::env::var(name).map_or(spv.to_vec(), |f| std::fs::read(f).expect("a kernel"));
+        let (score, sum) = (own("FAR_SCORE", spv!("far_score")), own("FAR_SUM", spv!("far_sum")));
+        let one = |spv: &[u8], lanes: u32, blocks: u32, swap: u32| up.gpu.pipeline(spv, 32, &[hd as u32, blocks, (nh / nkv) as u32, lanes, swap]);
         let each = |spv: &[u8], lanes: u32| -> io::Result<[Pipe; 4]> {
             let [a, b, c, d] = [1, 2, 3, 4].map(|blocks| one(spv, lanes, blocks, 1));
             Ok([a?, b?, c?, d?])
@@ -228,9 +234,11 @@ impl Far {
         let segs = kv_slots.div_ceil(SEG);
         let most = segs.div_ceil(Self::share(MAX_ROWS, (nh, nkv)).segs);
         Ok(Some(Far {
-            score: each(spv!("far_score"), 32)?,
-            sum: each(spv!("far_sum"), 256)?,
-            sum_many: one(spv!("far_sum"), 256, 4, 0)?,
+            ask: up.gpu.pipeline(spv!("far_ask"), 64, &[hd as u32, 0, (nh / nkv) as u32])?,
+            asked: up.gpu.buffer((MAX_ROWS * nh * hd * 2) as u64, Place::Vram)?,
+            score: each(&score, 32)?,
+            sum: each(&sum, 256)?,
+            sum_many: one(&sum, 256, 4, 0)?,
             rest: attention(up.gpu, seen, false, true)?,
             weights: up.gpu.buffer(Self::work(nh), Place::Vram)?,
             parts: up.gpu.buffer((segs * Self::part(nh, hd)) as u64, Place::Vram)?,
@@ -294,6 +302,8 @@ impl Far {
             for i in 0..n {
                 let tiles = (tiles - i * each).min(each);
                 let runs = [[share.groups * nkv, tiles, 1, 0], [share.groups * nkv * (hd / 64), tiles.div_ceil(SEG / MAX_ROWS), 1, 0]];
+                let mut runs = runs;
+                if let Ok(s) = std::env::var("FAR_STEP") { runs[if s == "score" { 1 } else { 0 }] = [0; 4]; }
                 args[if window == 0 { 0 } else { self.most } + i] = runs.map(|r| r.map(|v| v as u32));
             }
             n
@@ -308,10 +318,14 @@ impl Far {
         let tops = self.weights.addr + Self::weights(h.nh) as u64;
         let (first, n) = if h.window == 0 { (0, stretches) } else { (self.most, stretches.min((h.window as usize / SEG + 2).div_ceil(share.segs))) };
         let sum = if blocks < Self::MANY { self.sum[share.at_once - 1] } else { self.sum_many };
+        if n > 0 {
+            r.go(self.ask, [h.q, self.asked.addr], [h.nh as u32, r.t, blocks as u32], [h.nh as u32, r.t, 1]);
+            r.g.barrier(r.c);
+        }
         for i in 0..n {
             let nums = [h.nh as u32, h.nkv as u32, h.window, r.t, (i * share.segs) as u32, tiles as u32, blocks as u32];
             let at = (first + i) as u64 * Self::ARGS;
-            r.g.dispatch_from(r.c, self.score[share.at_once - 1], [h.q, h.k, self.weights.addr, tops, h.ps], nums, &self.args, at);
+            r.g.dispatch_from(r.c, self.score[share.at_once - 1], [self.asked.addr, h.k, self.weights.addr, tops, h.ps], nums, &self.args, at);
             r.g.barrier(r.c);
             let [a, b, c, d, e, f, g] = nums;
             r.g.dispatch_from(r.c, sum, [h.v, self.weights.addr, tops, self.parts.addr, h.ps], [a, b, c, d, e, f, g, self.segs], &self.args, at + 16);
