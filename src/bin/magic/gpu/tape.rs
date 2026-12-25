@@ -191,8 +191,8 @@ pub struct Far {
     ask: Pipe,
     asked: Buf,
     /// by blocks of 16 queries that a workgroup takes, less one
-    score: [Pipe; 4],
-    sum: [Pipe; 4],
+    score: [Pipe; 2],
+    sum: [Pipe; 2],
     /// the same with other loads, for `MANY` blocks and more
     sum_many: Pipe,
     rest: Pipe,
@@ -223,24 +223,18 @@ impl Far {
         if !up.far || hd % 64 != 0 || hd > WIDEST_HEAD || nh % nkv != 0 {
             return Ok(None);
         }
-        // experiment: other kernels without a new build
-        let own = |name: &str, spv: &[u8]| std::env::var(name).map_or(spv.to_vec(), |f| std::fs::read(f).expect("a kernel"));
-        let (score, sum) = (own("FAR_SCORE", spv!("far_score")), own("FAR_SUM", spv!("far_sum")));
         let one = |spv: &[u8], lanes: u32, blocks: u32, swap: u32| up.gpu.pipeline(spv, 32, &[hd as u32, blocks, (nh / nkv) as u32, lanes, swap]);
-        let each = |spv: &[u8], lanes: u32| -> io::Result<[Pipe; 4]> {
-            let [a, b, c, d] = [1, 2, 3, 4].map(|blocks| one(spv, lanes, blocks, 1));
-            Ok([a?, b?, c?, d?])
-        };
+        let each = |spv: &[u8], lanes: u32| -> io::Result<[Pipe; 2]> { Ok([one(spv, lanes, 1, 1)?, one(spv, lanes, Self::AT_ONCE as u32, 1)?]) };
         let segs = kv_slots.div_ceil(SEG);
         let most = segs.div_ceil(Self::share(MAX_ROWS, (nh, nkv)).segs);
         Ok(Some(Far {
             ask: up.gpu.pipeline(spv!("far_ask"), 64, &[hd as u32, 0, (nh / nkv) as u32])?,
-            asked: up.gpu.buffer((MAX_ROWS * nh * hd * 2) as u64, Place::Vram)?,
-            score: each(&score, 32)?,
-            sum: each(&sum, 256)?,
-            sum_many: one(&sum, 256, 4, 0)?,
+            asked: up.gpu.buffer(Self::asked(nh, hd) as u64, Place::Vram)?,
+            score: each(spv!("far_score"), 32)?,
+            sum: each(spv!("far_sum"), 256)?,
+            sum_many: one(spv!("far_sum"), 256, Self::AT_ONCE as u32, 0)?,
             rest: attention(up.gpu, seen, false, true)?,
-            weights: up.gpu.buffer(Self::work(nh), Place::Vram)?,
+            weights: up.gpu.buffer((Self::weights(nh) + Self::weights(nh) / MAX_ROWS * 2) as u64, Place::Vram)?,
             parts: up.gpu.buffer((segs * Self::part(nh, hd)) as u64, Place::Vram)?,
             segs: segs as u32,
             args: up.gpu.buffer((2 * most) as u64 * Self::ARGS, Place::VramMapped)?,
@@ -254,15 +248,26 @@ impl Far {
         (32 << 20).max(MAX_ROWS * nh * 2 * SEG)
     }
 
-    /// Bytes it takes besides those per position: the weights, and an f32 for
+    /// Bytes of the queries of a full pass as f16.
+    fn asked(nh: usize, hd: usize) -> usize {
+        MAX_ROWS * nh * hd * 2
+    }
+
+    /// Bytes it takes besides those per position: queries, weights, and an f32 for
     /// every `MAX_ROWS` of them.
-    pub fn work(nh: usize) -> u64 {
-        (Self::weights(nh) + Self::weights(nh) / MAX_ROWS * 2) as u64
+    pub fn work(nh: usize, hd: usize) -> u64 {
+        (Self::weights(nh) + Self::weights(nh) / MAX_ROWS * 2 + Self::asked(nh, hd)) as u64
     }
 
     /// Blocks of 16 queries per key head from which arithmetic is the limit,
-    /// not memory (R9700, 110,000 positions: 3 blocks gain, 24 lose 1.3x).
-    const MANY: usize = 8;
+    /// not memory (R9700, 60,000 positions, sums: 8 blocks take 405 us with
+    /// swapped loads and 540 without, 12 blocks 560 and 510).
+    const MANY: usize = 12;
+
+    /// Blocks that one workgroup does together.  Up to this many go one by one
+    /// instead: more groups on the same keys kept the GPU busier (3 blocks
+    /// 520 us against 880), and beyond it reading the keys once per four wins.
+    const AT_ONCE: usize = 4;
 
     /// Bytes per stretch in `args`: x, y, z and nothing, for both steps.
     const ARGS: u64 = 32;
@@ -279,7 +284,7 @@ impl Far {
 
     fn share(t: usize, (nh, nkv): (usize, usize)) -> Share {
         let blocks = (t * (nh / nkv)).div_ceil(16);
-        let at_once = blocks.min(4);
+        let at_once = if blocks <= Self::AT_ONCE { 1 } else { Self::AT_ONCE };
         let groups = blocks.div_ceil(at_once);
         Share { at_once, groups, segs: Self::weights(nh) / (groups * at_once * 16 * nkv * 2 * SEG) }
     }
@@ -302,8 +307,6 @@ impl Far {
             for i in 0..n {
                 let tiles = (tiles - i * each).min(each);
                 let runs = [[share.groups * nkv, tiles, 1, 0], [share.groups * nkv * (hd / 64), tiles.div_ceil(SEG / MAX_ROWS), 1, 0]];
-                let mut runs = runs;
-                if let Ok(s) = std::env::var("FAR_STEP") { runs[if s == "score" { 1 } else { 0 }] = [0; 4]; }
                 args[if window == 0 { 0 } else { self.most } + i] = runs.map(|r| r.map(|v| v as u32));
             }
             n
@@ -317,7 +320,8 @@ impl Far {
         let (tiles, blocks) = (share.segs * SEG / MAX_ROWS, share.groups * share.at_once);
         let tops = self.weights.addr + Self::weights(h.nh) as u64;
         let (first, n) = if h.window == 0 { (0, stretches) } else { (self.most, stretches.min((h.window as usize / SEG + 2).div_ceil(share.segs))) };
-        let sum = if blocks < Self::MANY { self.sum[share.at_once - 1] } else { self.sum_many };
+        let pick = (share.at_once > 1) as usize;
+        let sum = if blocks < Self::MANY { self.sum[pick] } else { self.sum_many };
         if n > 0 {
             r.go(self.ask, [h.q, self.asked.addr], [h.nh as u32, r.t, blocks as u32], [h.nh as u32, r.t, 1]);
             r.g.barrier(r.c);
@@ -325,7 +329,7 @@ impl Far {
         for i in 0..n {
             let nums = [h.nh as u32, h.nkv as u32, h.window, r.t, (i * share.segs) as u32, tiles as u32, blocks as u32];
             let at = (first + i) as u64 * Self::ARGS;
-            r.g.dispatch_from(r.c, self.score[share.at_once - 1], [self.asked.addr, h.k, self.weights.addr, tops, h.ps], nums, &self.args, at);
+            r.g.dispatch_from(r.c, self.score[pick], [self.asked.addr, h.k, self.weights.addr, tops, h.ps], nums, &self.args, at);
             r.g.barrier(r.c);
             let [a, b, c, d, e, f, g] = nums;
             r.g.dispatch_from(r.c, sum, [h.v, self.weights.addr, tops, self.parts.addr, h.ps], [a, b, c, d, e, f, g, self.segs], &self.args, at + 16);

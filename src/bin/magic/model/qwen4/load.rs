@@ -424,7 +424,7 @@ impl Qwen4 {
         let (eyes_weights, eyes_work) = plan.eyes;
         // our small buffers take 0.25 GB, and the driver counts up to 0.8 GB
         // more than all we ask for (measured)
-        let need = size - in_ram + state_bytes + slot_bytes * deltas as u64 + (1 << 30) + eyes_work + if guesses { Finder::bytes(embd.rows, s.d) } else { 0 } + if one { Far::work(s.nh) } else { 0 };
+        let need = size - in_ram + state_bytes + slot_bytes * deltas as u64 + (1 << 30) + eyes_work + if guesses { Finder::bytes(embd.rows, s.d) } else { 0 } + if one { Far::work(s.nh, s.hd) } else { 0 };
         // keys, values and the index of every layer, the rotation, two lists of
         // slots, and the scores of the blocks
         let fulls = known - deltas;

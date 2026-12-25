@@ -178,7 +178,7 @@ impl Dense {
         let mut near_each = near_layers * each;
         // the rotation and two lists of slots
         let mut far_each = (s.layers as u64 - near_layers) * each + s.hd as u64 * 4 + 12 + Far::each(s.nh, s.hd);
-        let mut need = src.size(None) + (256 << 20) + Far::work(s.nh);
+        let mut need = src.size(None) + (256 << 20) + Far::work(s.nh, s.hd);
         if let Some(d) = &plan.drafter {
             need += std::fs::metadata(d)?.len() + (256 << 20);
             let (w, bytes) = Flash::cache(d)?;
