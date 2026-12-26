@@ -979,18 +979,27 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 - **`cargo clean` would delete the trained drafters, all logs, and the code for E25–E30, E32 and E33.** Git ignores everything under `target/`.
 - **Editing `README.md`, `arch.md`, `src/ops/softmax.rs` or `src/ops/rope.rs` in `archive/cpu-storage-engine/` changes the test text** for E1–E6, E21 and M1, so their numbers would shift slightly.
 
-Disk use was about 100 GB on 2026-12-27, after old builds and logs were deleted (old engine programs too; the engine builds again from any commit):
+Disk use is about 40 GB. On 2026-12-27 old builds, logs, model copies and traces (64 GB) were deleted.
+
+What is there:
 
 | Data | Size | If deleted |
 |---|---|---|
 | `target/research-cache/e11_map_06b.bin`, `e18_lin_06b.bin`, `e18_mlp_06b.bin` | 57 MB | **Keep.** Needs retraining |
-| `target/research/` logs, scripts and code, without the model copies and recordings | under 1 GB | **Keep.** Cannot be regenerated as they are |
-| `target/research-cache/` traces (`e18_*`, `e19_*`, `e23_*`) | about 33 GB | Can be regenerated, in minutes to hours. E38–E40 read `e22_route_q4_*`, `e23_q4_geval64.bin` and `q4_head.f16` |
-| `target/research/e32/` 27B copies | about 33 GB | About 5.5 minutes each to rebuild |
-| `target/research/e33/` 0.6B copies | about 1.3 GB | Under a minute each to rebuild |
+| `target/research/` logs, scripts and code, without the recordings | under 1 GB | **Keep.** Cannot be regenerated as they are |
+| `target/research-cache/` other files | about 4 GB | E38–E40 read `e22_route_q4_*`, `e23_q4_geval64.bin` and `q4_head.f16` |
 | `target/research/e64/rec/` recordings of Glimmer | about 28 GB | `magic record` in the copy of the engine there makes them again. E64 to E67 and E69 read them |
 | `target/research/e52/`, `e68/`, `e69/` recordings | about 8 GB | The scripts there make them again |
 | `target/research/e57/` DFlash 2 files | 1.4 GB | A download; the engine does not use them |
+
+What was deleted, and how to make it again:
+
+| Data | Size | From |
+|---|---|---|
+| E32: Q3_K_M, Q2_K and IQ2_XXS copies of the 27B | 33 GB | `llama-quantize` with `target/research/e32/imat27.gguf`; the settings are in `quant_*.log` and `pquant_*.log` there. About 5.5 minutes each |
+| E33: four copies of the 0.6B | 1.3 GB | The same with `target/research/e33/im.gguf`. Under a minute each |
+| `e18_distill.trace.bin`, `e19_distill_s1`, `_s2` | 16 GB | E11 writes them again from the `.txt` of the same name (`E11_EXTRA`) |
+| `e23_q4_ta00` to `ta07` | 15 GB | `research e23` with the texts in `target/research/e23_inputs/`; the command is in the README there |
 
 ---
 
