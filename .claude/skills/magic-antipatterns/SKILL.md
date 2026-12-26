@@ -72,7 +72,7 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 |---|---|
 | The low-bit copy test was started without a control | Run the new code path once with settings that must change nothing. It has to reproduce the known number before any other result counts |
 | A Python copy of the 0.6B had the wrong rotation. Its control said 100%, because it was compared with itself, and the "discovery" (99.5% with a 3-bit copy) was measured on text that repeated itself | A control inside one program proves nothing about the program. First match another engine (95% or more), then check that the text does not repeat, and let the script stop when either fails |
-| An idea was presented to the user as new and untested. It stood in `TODO.md` section 2, half of it already measured (E34), and in a paper | Search `RESEARCH.md`, `TODO.md` and the web before the first sentence about an idea, also when the user only wants an answer |
+| An idea was presented to the user as new and untested. It stood in the plan (now `DONE.md`, section 2), half of it already measured (E34), and in a paper | Search `RESEARCH.md`, `DONE.md`, `TODO.md` and the web before the first sentence about an idea, also when the user only wants an answer |
 | That test was checked on random weights only | Measure on the real model too. Random numbers do not behave like weights |
 | Agreement measured on Qwen3.8-27B was put into the budget for Glimmer | A number belongs to its model, format and text. Moved to another one it is *projected* |
 | 670 tok/s was reported as our speed on the 0.6B. It was the plain column of `magic bench` | The first number of `magic bench` is plain, the second is ours |
@@ -185,6 +185,6 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 2. `magic bench` ends with `identical text ... n/n`.
 3. `magic check` is at 97% or better, if weights, shaders or model code changed.
 4. No leftovers: `git status --short` shows nothing you cannot explain.
-5. `TODO.md` holds the measured numbers.
+5. `DONE.md` holds the measured numbers, and `TODO.md` only what is open.
 
 Anything you skipped, say so.

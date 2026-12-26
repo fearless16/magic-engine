@@ -79,7 +79,7 @@ Most of a pass is reading weights (63% of a guessed Qwen4 pass, measured before 
 
 **Experts that do not fit** (`Held` in `model/qwen4/`). `mem::experts` decides how many experts per layer the GPU holds; all others lie in cells in system memory. In every pass `route.comp` lists the experts the rows need, `hold.comp` finds a slot for each that is missing (the one used longest ago goes), and `swap.comp` brings them in. `matmul_f16.comp` gets the address of every expert from that list, so it neither knows nor cares where one lies, and the bits stay the same. Spare cells hold copies of experts on the GPU: one with a copy is thrown out without being written back. If a pass needs more than there are slots, the rest is read straight from system memory.
 
-The measured times are in [TODO.md](TODO.md), section 6; what else was learned about the driver is in the skill `magic-kernel`.
+The measured times are in [DONE.md](DONE.md), section 6; what else was learned about the driver is in the skill `magic-kernel`.
 
 ## Where new things go
 

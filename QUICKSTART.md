@@ -185,11 +185,11 @@ Every answer has `timings`, by the names llama.cpp uses. In a stream they come w
 
 | Architecture | Weights | Speed for one chat (measured) |
 |---|---|---|
-| `qwen3` | Q8_0 | 0.6B: 774 tok/s free chat, 1584 tok/s code edit |
-| `qwen4exp` | Q4_K_M | Qwen4-35B-A3B: 187 tok/s free chat, 228 tok/s code edit. Reads a prompt at up to about 4000 tok/s. Still writes 87 tok/s without guesses at 128,000 tokens |
+| `qwen3` | Q8_0 | 0.6B: 940 tok/s free chat, 2515 tok/s code edit |
+| `qwen4exp` | Q4_K_M | Qwen4-35B-A3B: 211 tok/s free chat, 228 tok/s code edit. Reads a prompt at up to about 4000 tok/s. Still writes 87 tok/s without guesses at 128,000 tokens |
 | `qwen4exp` | Q2_0 | Qwen3.8-Flash-Next 125B (66 GB, needs 64 GB of RAM): 73 to 77 tok/s free chat. No pictures |
-| `qwen35` | Q4_K_M, Q6_K | RVN 27B (Q4_K_M): 85 tok/s free chat, 171 tok/s code edit, with the layer that guesses inside its file. Qwen3.8-27B (Q6_K): 68 tok/s free chat. They read a prompt at about 1400 tok/s. No pictures yet; a system message is allowed at the start only |
-| `muse-glimmer` | Q4_K | 30B: 80 tok/s free chat, 213 tok/s code edit, with its DFlash file |
+| `qwen35` | Q4_K_M, Q6_K | RVN 27B (Q4_K_M): 90 tok/s free chat, 171 tok/s code edit, with the layer that guesses inside its file. Qwen3.8-27B (Q6_K): 77 tok/s free chat. They read a prompt at about 1400 tok/s. No pictures yet; a system message is allowed at the start only |
+| `muse-glimmer` | Q4_K | 30B: 82 tok/s free chat, 277 tok/s code edit, with its DFlash file |
 
 Put a `dflash-*.gguf` file next to its model and it is used by itself. It changes the speed, never the text.
 

@@ -8,7 +8,7 @@ description: Write, change or speed up a GPU shader or the pass recording in mag
 Order of work:
 
 1. `magic bench <model> profile` shows where a pass spends its time, at 0 and 1000 tokens of context. Work on the largest line, not on a guess.
-2. Work out the floor: bytes read / 630 GB/s. If the step is already near it, a better kernel cannot help; read fewer bytes or get more tokens per pass. The matrices are there since 2026-12-24 (table in `TODO.md`, section 6).
+2. Work out the floor: bytes read / 630 GB/s. If the step is already near it, a better kernel cannot help; read fewer bytes or get more tokens per pass. The matrices are there since 2026-12-24 (table in `DONE.md`, section 6).
 3. Try the idea alone: `magic probe <file.spv> <q8|q4k|q5k|q6k|iq4> 1 2 4` times one shader on real matrix sizes with the columns in 1, 2 and 4 parts, without a model.
 4. Edit, then `bash src/bin/magic/shaders/build.sh` (needs `glslc`). It rebuilds every `.spv`. Source and `.spv` always go into the same commit. Then `cargo test --release --bin magic gpu::` compares the kernels with plain arithmetic; a time counts only after that. A new kernel or weight type gets its test in `gpu/tests.rs` first.
 5. A shader that more than one model uses gets its pipeline in `gpu/pipes.rs` and one method on `Tape` (`gpu/tape.rs`), which is the only place that lists its arguments: addresses first, then 32-bit numbers. One that a single model uses is started with `Tape::go` in that model's folder.

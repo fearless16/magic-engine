@@ -19,7 +19,7 @@ const STEPS: usize = 8;
 /// row in the exact pass: next to nothing on dense models, and up to a tenth of
 /// a pass where every row wants experts of its own.  `dearer`: what one more
 /// row costs, as a part of a pass with one row.  The line goes through what was
-/// best on RVN (0.008) and Qwen4 (0.08), see TODO.md.
+/// best on RVN (0.008) and Qwen4 (0.08), see DONE.md.
 pub fn least(dearer: f64) -> f32 {
     (0.35 + 4.0 * dearer).clamp(0.35, 0.65) as f32
 }

@@ -1,16 +1,27 @@
-# CPU / SSD research log (E1–E71)
+# Research log (E1–E71)
 
-**Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
+What was tried, what was measured, what is closed, and how to run it again.
 
-**Goal:** run any GGUF model on the CPU, streaming from SSD where needed, with no GPU at inference. Target: 50 tok/s raw on a 27–30B dense model, output identical to plain greedy decoding, no per-model training.
+| Experiments | About | What became of it |
+|---|---|---|
+| E1–E33 (until 2026-12-23) | 50 tok/s on the CPU alone, streaming from SSD | Not reached. Paused; the code is in `archive/` |
+| E34–E37 | Low-bit copies and prices of guesses for the GPU engine | E37 is in the engine, the copies are closed |
+| E38–E49 | Models larger than GPU memory or RAM, on recordings and on paper | The basis of E50 |
+| E50, E51 | Experts used last on the GPU, the 125B, long chats | In the engine |
+| E52–E62 | Qwen3.8-27B, attention and delta nets, prompts, DFlash 2, prices of guesses | Partly in the engine, see section 4 |
+| E63 | What can guess well enough for 5x | No candidate found |
+| E64–E70 | Learning from the chat, choosing better, a meter on every weight | The chooser (E66, E70) is in the engine, the rest is closed |
+| E71 | Prompts in passes of 512 rows | In the engine |
 
-**Test machine:** Ryzen 7 9700X (8C/16T), 64 GB DDR5-6000, WD SN7100 NVMe. A Radeon AI PRO R9700 was used only offline, to generate data and take measurements.
+Sections 1 to 3 are about the CPU work: run any GGUF model on the CPU, streaming from SSD where needed. Its target was 50 tok/s on a 27–30B dense model, with the text of plain greedy decoding and no training per model. The goal of the GPU engine is in [AGENTS.md](AGENTS.md).
+
+**Test machine:** Ryzen 7 9700X (8C/16T), 64 GB DDR5-6000, WD SN7100 NVMe, Radeon AI PRO R9700 32 GB. For the CPU work the graphics card only made data and measurements.
 
 Every number below was measured unless it is marked *projected*.
 
 ---
 
-## 1. Where it stands
+## 1. Where the CPU work stands
 
 | Result | Number | Limits |
 |---|---|---|
@@ -23,7 +34,7 @@ Every number below was measured unless it is marked *projected*.
 
 **Not reached:** 50 tok/s for a single free chat on a 27B model.
 
-**None of this is in the main engine.** It all lives in `archive/cpu-storage-engine/src/bin/research/` and `target/research/`.
+**Nothing of this table is in the main engine.** It lives in `archive/cpu-storage-engine/src/bin/research/` and `target/research/`.
 
 ---
 
@@ -69,7 +80,7 @@ So a dense 27B needs a guesser of well under 1 GB per token (E49: one that guess
 
 **In general: 50 tok/s on this CPU needs `active GB per token / E <= 1.14`.** Active GB allowed for E = 1 / 2.4 / 3.5 / 5: 1.1 / 2.7 / 4.0 / 5.7. That is the size of a mixture's active part, not of its file.
 
-Qwen4-35B-A3B on the CPU alone, *projected* from the bytes per pass in `TODO.md` (rows of the new layer and 1.3 GB per pass for its guesses assumed; the second number with the output head proved from 4 bits, E40, and a 3-bit head for guessing): free chat 25 to 31 tok/s (E 2.36), code edits **52 to 63** (E 5.63). Free chat needs E = 4.5 for 50.
+Qwen4-35B-A3B on the CPU alone, *projected* from the bytes per pass in `DONE.md` (rows of the new layer and 1.3 GB per pass for its guesses assumed; the second number with the output head proved from 4 bits, E40, and a 3-bit head for guessing): free chat 25 to 31 tok/s (E 2.36), code edits **52 to 63** (E 5.63). Free chat needs E = 4.5 for 50.
 
 One more lever: the CPU cores get 57 GB/s, but the memory gave 71 GB/s when a second reader joined (*measured* with the graphics card). The small graphics unit inside the 9700X could be that second reader; it is not visible to Windows on this PC. At 71 GB/s Qwen4 needs E = 3.4 and the dense 27B 11.6 (*projected*; what that unit really reads is not known).
 
@@ -525,7 +536,7 @@ Not measured yet:
 - decoding speed of an entropy code (only estimated)
 - the E1–E6 ideas on a 27–30B model; they were closed on 0.6B only
 
-The GPU engine runs the Qwen3.8-27B since 2026-12-25 (`TODO.md`, 21e); the archived CPU engine does not.
+The GPU engine runs the Qwen3.8-27B since 2026-12-25 (`DONE.md`, 21e); the archived CPU engine does not.
 
 ### What can guess well enough (E63)
 
@@ -929,23 +940,28 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 
 | Experiment | Code | Logs and data |
 |---|---|---|
+| A1, A2 | Not kept: code for the first CPU engine, deleted on 2026-12-24 | Only the numbers in section 4 |
 | E1–E24, M1, E31 | `archive/cpu-storage-engine/src/bin/research/` | `target/research/*.log`, `target/research/e31/` |
 | E25 | `target/research/scoreboard/scoreboard.py` | `target/research/scoreboard/all.jsonl` |
 | E26–E30 | `target/research/e26_agentic/src/` | `target/research/e26_agentic/` |
 | E32 | `target/research/e26_agentic/src/bin/tier.rs` | `target/research/e32/` |
+| E33 | `target/research/e33/rd.py`, `eig.py`, `gain.py` | `target/research/e33/*.log` |
+| E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
+| E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
+| E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E38, E39 | `target/research/e38/route.py`, `route2.py`, `route3.py` | Recording: `target/research-cache/e22_route_q4_*.bin` |
 | E40 | `target/research/e38/head.py` | `target/research-cache/q4_head.f16`, `e23_q4_geval64.bin` |
+| E41 | `target/research/e38/kv.py` | Texts: `target/research/e36/texts2.json` |
 | E42, E43 | `target/research/e42/neuron.py n`, `depth.py d 2` and `d 3` | `neuron.log`, `depth2.log`, `depth3.log` there |
 | E44 | `target/research/e42/route4.py`, `ladder.py` (the projected table), `ahead.py` (earlier layers) | The recording of E38; `.log` files there |
 | E45 | `target/research/e42/holes.py`, `hint.py` (about 3 minutes each) | `target/hybrid/qwen4_plain.json` |
-| E52 | `target/research/e52/`: `engine/` (copy with hooks), `depth.py`, `first2.py`, `att.py`, `head.py` | `states.bin`, `top*.log` and the other logs there |
-| E51 | The engine; `target/research/e51/longchat.py`, `regress.sh`, `probes.sh`, `big3.sh` | Logs there; the text is `long.txt` |
-| E50 | The engine; `target/research/e50/standin.py`, then `standin_ref.py <gguf> <json>` and `magic check`; `q27_ref.py 0` and `3` | Logs there |
-| E49 | `target/research/e49/peak.rs` and `walls.rs` (`rustc -O -C target-cpu=native`; `walls` needs an idle PC, `walls*.log` were taken while a game ran), `any.py` (projected tables), `bytes.py` | `peak.log`, `any.log` there |
-| E48 | `target/research/e48/behind.py 3` and `2` (3 minutes), `bigmoe.py`, `together.py` (projected tables) | Logs there |
-| E47 | `target/research/e47/stack.py <step>` (about 7 minutes with three at once), `law.py` (the equation) | Logs there; needs `target/research/e33/fwd.pt` |
 | E46 | `target/research/e42/whole.py` | `whole.log` there |
-| E41 | `target/research/e38/kv.py` | Texts: `target/research/e36/texts2.json` |
+| E47 | `target/research/e47/stack.py <step>` (about 7 minutes with three at once), `law.py` (the equation) | Logs there; needs `target/research/e33/fwd.pt` |
+| E48 | `target/research/e48/behind.py 3` and `2` (3 minutes), `bigmoe.py`, `together.py` (projected tables) | Logs there |
+| E49 | `target/research/e49/peak.rs` and `walls.rs` (`rustc -O -C target-cpu=native`; `walls` needs an idle PC, `walls*.log` were taken while a game ran), `any.py` (projected tables), `bytes.py` | `peak.log`, `any.log` there |
+| E50 | The engine; `target/research/e50/standin.py`, then `standin_ref.py <gguf> <json>` and `magic check`; `q27_ref.py 0` and `3` | Logs there |
+| E51 | The engine; `target/research/e51/longchat.py`, `regress.sh`, `probes.sh`, `big3.sh` | Logs there; the text is `long.txt` |
+| E52 | `target/research/e52/`: `engine/` (copy with hooks), `depth.py`, `first2.py`, `att.py`, `head.py` | `states.bin`, `top*.log` and the other logs there |
 | E63 | `target/research/e63/depth.patch` (against `src/bin/magic/model/dense.rs`), `fit.py`, `score.py`, `ladder.py`, `sib/` | `target/research/e63/*.out`, `sib/*.json` |
 | E64 | `target/research/e64/`: `engine/` (copy with `magic record` and `magic replay`), `base.py`, `few.py`, `fit.py`, `learn2.py` | `rec/raw.bin` (6.6 GB, the drafter's 64 offers and states), `rec/*.log`, `rec/r1` to `r7` |
 | E65 | `target/research/e64/`: `joint.py`, `engine/src/bin/magic/e65.rs` (`magic joint`), `pools.py`, `names.py` | `live2.txt`, `live3.txt`, `rec/joint.off`, `rec/pools-63live-d64-copy.bin` |
@@ -955,11 +971,6 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E69 | `target/research/e69/`: `judge.py` (net), `prior.py`, `prior_n.py` (its start), `fixed.py` (right scores), `online.py`, `full.py` (counts), `ridge.py`, `cost.py` | `p/full-*.txt`, `p/log-*.txt`, `p/prior*.pt` |
 | E70 | `src/bin/magic/guess/choose.rs`, `Session::practise`; the counts: `target/research/e69/plain2.py` | `target/research/e69/p/plain-*.txt`, `few-*.txt`, `e70-live/` |
 | E71 | `Pass::chain`, `Model::widest`, `matmul_wide.comp`, `crowd.comp`, `crowd_rows.comp` | `magic bench <model> long <file>`; no logs kept |
-| E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
-| E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
-| E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
-| E33 | `target/research/e33/rd.py`, `eig.py`, `gain.py` | `target/research/e33/*.log` |
-| A1, A2 | Not kept: code for the first CPU engine, deleted on 2026-12-24 | Only the numbers in section 4 |
 
 ---
 
@@ -968,15 +979,18 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 - **`cargo clean` would delete the trained drafters, all logs, and the code for E25–E30, E32 and E33.** Git ignores everything under `target/`.
 - **Editing `README.md`, `arch.md`, `src/ops/softmax.rs` or `src/ops/rope.rs` in `archive/cpu-storage-engine/` changes the test text** for E1–E6, E21 and M1, so their numbers would shift slightly.
 
-Disk use is about 71 GB:
+Disk use was about 100 GB on 2026-12-27, after old builds and logs were deleted (old engine programs too; the engine builds again from any commit):
 
 | Data | Size | If deleted |
 |---|---|---|
 | `target/research-cache/e11_map_06b.bin`, `e18_lin_06b.bin`, `e18_mlp_06b.bin` | 57 MB | **Keep.** Needs retraining |
-| `target/research/` logs, scripts and code, without the model copies | under 0.2 GB | **Keep.** Cannot be regenerated as they are |
+| `target/research/` logs, scripts and code, without the model copies and recordings | under 1 GB | **Keep.** Cannot be regenerated as they are |
 | `target/research-cache/` traces (`e18_*`, `e19_*`, `e23_*`) | about 33 GB | Can be regenerated, in minutes to hours. E38–E40 read `e22_route_q4_*`, `e23_q4_geval64.bin` and `q4_head.f16` |
 | `target/research/e32/` 27B copies | about 33 GB | About 5.5 minutes each to rebuild |
 | `target/research/e33/` 0.6B copies | about 1.3 GB | Under a minute each to rebuild |
+| `target/research/e64/rec/` recordings of Glimmer | about 28 GB | `magic record` in the copy of the engine there makes them again. E64 to E67 and E69 read them |
+| `target/research/e52/`, `e68/`, `e69/` recordings | about 8 GB | The scripts there make them again |
+| `target/research/e57/` DFlash 2 files | 1.4 GB | A download; the engine does not use them |
 
 ---
 

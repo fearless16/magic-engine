@@ -42,5 +42,5 @@ Do these in order. A number from a run that skipped a step is not reported.
 - Free chat and code edit go on separate lines. Only free chat counts for the goal.
 - Say whether guessing was on, and whether the other engine had it too.
 - Total throughput over many chats is not the speed of one chat. Never mix them.
-- Mark each number *measured* or *projected*, and write measured ones into `TODO.md`.
+- Mark each number *measured* or *projected*, and write measured ones into `DONE.md`.
 - A difference under 3% is noise until three runs show it.
