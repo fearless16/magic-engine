@@ -22,7 +22,7 @@ Where it stands, 2026-12-26, *measured*, free chat greedy / T=.7 / T=1, tok/s ag
 - [x] B2. Rounds in alternating order; median, lowest, highest; "noise". Check: pure functions with known numbers
 - [x] B3. Gates fail when nothing was compared. Check: 0/0 and 2/3 fail, 3/3 passes
 - [x] B4. Goal line for the four models of AGENTS.md. Check: known numbers; other names get none; zero passes
-- [x] B5. Free chat like real use, a long context, copying on its own lines, about 3 minutes by default. Check: unit tests; the time needs a run with the GPU
+- [x] B5. Free chat like real use, a long context, copying on its own lines, about 3 minutes by default. Check: unit tests; the whole run on Glimmer 30B took 2 min 32 s (*measured* 2026-12-26: free chat 78.5 tok/s, 41% of the goal, identical text 48/48)
 - [x] B6. The goal line stays on the four prompts of earlier numbers, thinking off; the other three prompts are a set "thinking" of their own; one line per prompt. Check: unit tests for the four prompts, one set per selector word and the cut of non-ASCII text; a run of the 0.6B
 
 The API hands over exactly what the model said, whatever the size. Chunks 1-4 were written in one go before this list existed, so each is reviewed and checked on its own:
