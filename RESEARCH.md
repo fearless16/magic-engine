@@ -379,6 +379,8 @@ What limits it:
 | 128,000 | 272, 535 | 275.8, 131.7 | 14, 16 | 44, 66 |
 | 153,408 | 204, 431 | 317.0, 146.3 | 14, 15 | 51, 78 |
 
+*The last column is too high, before and after* (found 2026-12-26): the plain answer ran first and the copy guesser had learned it by the time the guessed one was timed. The other columns are not touched by that. `magic bench long` now starts both answers with the same memory.
+
 - At 153,408 tokens attention takes 94.6 ms of a 64-row pass (261.3 before) and 35.2 ms of a 1-row pass (38.3 before).
 - *What is left is an assumption, not a law:* that one row reads every old key and value once. With it, plain writing falls to half. E52c measured how many a row really needs: 73% of the blocks for 1 row and 99.5% for 64, so on Qwen3.8-27B the assumption holds. Only width helps: the same reading serves 64 rows. Or a choice of what to read, as Qwen4 has it; for a model that was not trained so that is an approximation, allowed as a guesser only.
 - *Reading order matters more than arithmetic.* A version that took one head over the whole text first was slower: the parts of one head lie on few memory channels.

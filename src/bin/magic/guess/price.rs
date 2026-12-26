@@ -2,6 +2,7 @@
 
 /// Measured on this machine when a model is loaded, so no number here is
 /// chosen by hand.
+#[derive(Clone)]
 pub struct Price {
     /// Measured (rows, ms) of a pass, by rows.
     cost: Vec<(usize, f64)>,

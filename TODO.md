@@ -12,7 +12,7 @@ Where it stands, 2026-12-26, *measured*, free chat greedy / T=.7 / T=1, tok/s ag
 | Qwen3-0.6B | 803 / 772 / 707 | 3044 |
 | RVN Q4_K_M (27B, no goal set) | 97 / 94 / 86 | |
 
-`magic bench <model> work` against long answers in the real opencode: RVN 80 / 80.3, Qwen4 189 / 183.8, Qwen3.8 59 / 61.8 (two answers only; a third did not end within 560 s).
+`magic bench <model> work` against long answers in the real opencode: RVN 80 / 80.3, Qwen4 189 / 183.8, Qwen3.8 59 / 61.8 (two answers only; a third did not end within 560 s). Qwen4 and the 0.6B did more than one round then, and later rounds remembered the answers of the ones before. Fixed 2026-12-27, *measured* again: Qwen4 197 over three rounds (161 to 243 per answer, each round draws other texts), 0.6B 187, the same in all four rounds.
 
 ## Now: small chunks, in this order (skill `magic-plan`)
 

@@ -313,26 +313,18 @@ fn cycle(st: &Stats, draft_ms: f64) -> Option<String> {
 /// the experts was moved.
 fn both_ways(s: &mut Session, prompt: &Prompt, max: [usize; 2], order: [usize; 2], sm: Sampling, sum: &mut [Stats; 2], moved: &mut [[u64; 3]; 2]) -> io::Result<([Vec<u32>; 2], [Stats; 2])> {
     let most = s.dec.guesses;
-    let known = s.dec.chooser.saved();
     let (mut out, mut each) = ([Vec::new(), Vec::new()], [Stats::default(); 2]);
     for mode in order {
-        s.dec.guesses = if mode == 0 { 0 } else { most };
-        // nothing carried over between runs
-        s.dec.mem = Memory::default();
-        s.dec.chooser.resume(&known);
         s.dec.model.truncate(0)?;
-        let st = s.dec.generate(prompt, max[mode], sm, &|_| true, |t, _| {
+        each[mode] = s.dec.apart(prompt, [0, most][mode], max[mode], sm, |t, _| {
             out[mode].push(t);
             true
-        });
-        s.dec.guesses = most;
-        each[mode] = st?;
+        })?;
         sum[mode].add(&each[mode]);
         if let Some(now) = s.dec.model.moved() {
             moved[mode].iter_mut().zip(now).for_each(|(a, b)| *a += b);
         }
     }
-    s.dec.chooser.resume(&known);
     Ok((out, each))
 }
 
@@ -439,7 +431,8 @@ pub fn work(s: &mut Session) -> io::Result<()> {
         }
         let ask = Message::user(&format!("{files}\n{}", TASKS[i % TASKS.len()]));
         let prompt = s.words.chat(&[ask], &[], Effort::Most)?;
-        let st = s.dec.generate(&prompt, WORK_NEW, Sampling { seed: 7 + i as u32, ..s.usual.sampling }, &|_| true, |_, _| true)?;
+        // a round knows nothing of the ones before, so their number does not count
+        let st = s.dec.apart(&prompt, s.dec.guesses, WORK_NEW, Sampling { seed: 7 + i as u32, ..s.usual.sampling }, |_, _| true)?;
         let read = match st.prompt - st.reused {
             new if new >= 1000 => format!("{:.0} t/s", new as f64 / st.prompt_s),
             _ => "-".into(),
@@ -470,10 +463,7 @@ pub fn long(mut s: Session, file: &str) -> io::Result<()> {
         let most = s.dec.guesses;
         let mut each = [Stats::default(); 2];
         for (mode, st) in each.iter_mut().enumerate() {
-            s.dec.guesses = if mode == 0 { 0 } else { most };
-            let made = s.dec.generate(&whole, LONG_NEW, Sampling::default(), &|_| true, |_, _| true);
-            s.dec.guesses = most;
-            *st = made?;
+            *st = s.dec.apart(&whole, [0, most][mode], LONG_NEW, Sampling::default(), |_, _| true)?;
             s.dec.model.truncate(depth - 1)?;
         }
         let left = s.dec.model.text().len();

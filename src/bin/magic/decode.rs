@@ -379,6 +379,23 @@ impl Decoder {
         Ok((same, next))
     }
 
+    /// `generate` for a measurement, with at most `guesses` per pass: it knows
+    /// nothing of the answers before it, and leaves nothing to those after it
+    /// but the text of the model.
+    pub fn apart(&mut self, prompt: &Prompt, guesses: usize, max_new: usize, sm: Sampling, emit: impl FnMut(u32, &Stats) -> bool) -> io::Result<Stats> {
+        let (most, price, known) = (self.guesses, self.price.clone(), self.chooser.saved());
+        // `generate` teaches the memory only what the model has yet to read
+        let read = self.learned(&prompt.tokens);
+        self.mem = Memory::default();
+        self.mem.learn(&prompt.tokens[..read], 0);
+        self.chooser.resume(&known);
+        self.guesses = guesses;
+        let st = self.generate(prompt, max_new, sm, &|_| true, emit);
+        (self.guesses, self.price) = (most, price);
+        self.chooser.resume(&known);
+        st
+    }
+
     /// Generate up to `max_new` tokens.  `emit` sees every token except the
     /// stop token, with the numbers so far, and returns false to end early.
     /// `go_on` is asked while the prompt is read, which can take long; see `read`.
@@ -984,6 +1001,54 @@ mod tests {
         assert_eq!(answer(&mut d, &other).reused, 2048);
         assert_eq!(sure(&d, &text, 2500), once, "learned twice after a park");
         assert_eq!(sure(&d, &other, 2920), once, "what is new is learned");
+    }
+
+    /// The same greedy answer twice: whoever comes second must not know it from
+    /// the first, nor pay for the price that plain passes made up.
+    #[test]
+    fn an_answer_apart_is_like_the_first_of_a_new_program() {
+        // no pass of the fake takes that long, so the price stays as it is
+        let new = || Decoder { price: Price::new(vec![(1, 10.0), (64, 20.0)], 0.0, 1), guesses: MAX_ROWS - 1, ..decoder(Fake { step: 1, ..Default::default() }) };
+        let (text, sm) = (chat(0, 1, 3000), Sampling::default());
+        let answer = |d: &mut Decoder| d.generate(&text.clone().into(), 60, sm, &|_| true, |_, _| true).expect("an answer").passes;
+        let first = answer(&mut new());
+        // the text was read by the model alone, as `magic bench long` does
+        let mut d = new();
+        d.model.feed(&text, sm).expect("read");
+        for guesses in [0, MAX_ROWS - 1, 0, MAX_ROWS - 1] {
+            let st = d.apart(&text.clone().into(), guesses, 60, sm, |_, _| true).expect("an answer");
+            assert_eq!((st.new, st.passes), (60, if guesses == 0 { 59 } else { first }), "{guesses} guesses");
+            assert_eq!(d.guesses, MAX_ROWS - 1);
+            d.model.truncate(text.len() - 1).expect("cut");
+        }
+        // what it is good for
+        assert!(answer(&mut d) < first, "an answer that is known takes fewer passes than {first}");
+
+        let mut d = decoder(Fake { slow: true, ..Default::default() });
+        d.apart(&text.clone().into(), 0, 30, sm, |_, _| true).expect("an answer");
+        assert_eq!(d.price.ms(16), 1.0, "passes of 5 ms where 1 was expected");
+        d.generate(&text.clone().into(), 30, sm, &|_| true, |_, _| true).expect("an answer");
+        assert!(d.price.ms(16) > 20.0, "else the line above says nothing");
+    }
+
+    /// The tasks of `magic bench work`: long texts with the same start in
+    /// turns, each of them set aside for the next.
+    #[test]
+    fn a_question_asked_again_is_answered_as_the_first_time() {
+        let mut d = Decoder { price: Price::new(vec![(1, 10.0), (64, 20.0)], 0.0, 1), guesses: MAX_ROWS - 1, ..decoder(Fake::default()) };
+        let tasks = [1, 2].map(|id| chat(2000, id, 1500));
+        let mut rounds = Vec::new();
+        for _ in 0..3 {
+            rounds.push(tasks.each_ref().map(|t| {
+                let st = d.apart(&t.clone().into(), MAX_ROWS - 1, 60, Sampling::default(), |_, _| true).expect("an answer");
+                // learned once, whether it was read now or lay there
+                (st.passes, sure(&d, t, 3000), sure(&d, t, 3499))
+            }));
+        }
+        assert!(rounds[0][0].1 > 0.0 && rounds.iter().all(|r| *r == rounds[0]), "{rounds:?}");
+        assert!(!d.model.parked().is_empty(), "nothing was set aside");
+        let st = d.generate(&tasks[0].clone().into(), 60, Sampling::default(), &|_| true, |_, _| true).expect("an answer");
+        assert!(st.passes < rounds[0][0].0, "an answer that is known takes fewer passes");
     }
 
     #[test]
