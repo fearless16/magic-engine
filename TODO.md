@@ -22,7 +22,7 @@ Where it stands, 2026-12-26, *measured*, free chat greedy / T=.7 / T=1, tok/s ag
 - [x] B2. Rounds in alternating order; median, lowest, highest; "noise". Check: pure functions with known numbers
 - [ ] B3. Gates fail when nothing was compared. Check: 0/0 and 2/3 fail, 3/3 passes
 - [ ] B4. Goal line for the four models of AGENTS.md. Check: known numbers; other names get none; zero passes
-- [ ] B5. Free chat like real use, a long context, copying on its own lines, about 3 minutes by default. Check: unit tests; the time needs a run with the GPU
+- [x] B5. Free chat like real use, a long context, copying on its own lines, about 3 minutes by default. Check: unit tests; the time needs a run with the GPU
 
 The API hands over exactly what the model said, whatever the size. Chunks 1-4 were written in one go before this list existed, so each is reviewed and checked on its own:
 

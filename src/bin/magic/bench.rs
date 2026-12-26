@@ -11,9 +11,11 @@ use crate::json;
 use crate::rows::{MAX_ROWS, ROOT, Sampling};
 use crate::session::Session;
 
-const NEW: usize = 256;
-/// Times every set of prompts is measured.
+/// Times every set of prompts is measured; the pictures twice.
 const ROUNDS: usize = 3;
+/// Bytes of source code before the question of the long context, about 2000
+/// tokens.
+const CONTEXT: usize = 8000;
 /// Tokens of a plain answer in a round: plain decoding is steady, so the time
 /// goes to the guessed side.
 const PLAIN: usize = 48;
@@ -66,23 +68,44 @@ fn drawing() -> Vec<u8> {
     file
 }
 
-/// Prompts by name; those with a picture only if the model can see it.
-fn cases(s: &Session) -> io::Result<Vec<(&'static str, Vec<Message>)>> {
+/// Prompts that are measured together and reported on their own line.
+struct Set {
+    name: &'static str,
+    prompts: Vec<Message>,
+    effort: Effort,
+    /// Most tokens of a guessed answer.
+    new: usize,
+    rounds: usize,
+}
+
+/// The sets of text.  Free text and text that copies are never in one set.
+fn sets() -> Vec<Set> {
+    // what people ask: to explain, to tell, to think, to write code, in Hinglish
     let free = [
         "Explain how a refrigerator keeps food cold.",
-        "Plan a three-day trip to Jaipur on a student budget.",
-        "Why do onions make people cry?",
         "Write a short story about a chai seller who learns to code.",
+        "A train leaves at 9:40 and covers 270 km at 60 km/h with two halts of 8 minutes. When does it arrive, and how fast must it go to arrive half an hour earlier?",
+        "Write a Rust program that reads a text file and prints its ten most frequent words.",
+        "Mujhe ghar par paneer banana sikhao, aur agar paneer sakht ho jaye to kya galti hui hogi?",
     ];
     let code = ["Rename the variable `items` to `products` everywhere", "Add a doc comment to every function"];
-    let mut v = vec![
-        ("free chat", free.map(Message::user).to_vec()),
-        ("code edit", code.map(|ask| Message::user(&format!("{ask} and return the full code:\n\n{CODE}"))).to_vec()),
-    ];
+    let end = FILES.as_bytes()[..CONTEXT].iter().rposition(|&b| b == b'\n').unwrap_or(0);
+    let long = format!("{}\n\nWhat are the weakest points of this design? Answer in your own words, without quoting code.", &FILES[..end]);
+    vec![
+        Set { name: "free chat", prompts: free.map(Message::user).to_vec(), effort: Effort::Most, new: 320, rounds: ROUNDS },
+        Set { name: "long context", prompts: vec![Message::user(&long)], effort: Effort::Most, new: 192, rounds: ROUNDS },
+        Set { name: "code edit", prompts: code.map(|ask| Message::user(&format!("{ask} and return the full code:\n\n{CODE}"))).to_vec(), effort: Effort::Off, new: 192, rounds: ROUNDS },
+    ]
+}
+
+/// The sets for this model: with pictures if it can see them.
+fn cases(s: &Session) -> io::Result<Vec<Set>> {
+    let mut v = sets();
     if let Some(shelf) = &s.shelf {
         let picture = shelf.open(&drawing())?;
         let ask = |text: &str| Message { pictures: vec![(0, picture.clone())], ..Message::user(text) };
-        v.push(("picture", ["Describe this picture in detail.", "Write a short story about this picture."].map(ask).to_vec()));
+        let prompts = ["Describe this picture in detail.", "Write a short story about this picture."].map(ask).to_vec();
+        v.push(Set { name: "picture", prompts, effort: Effort::Off, new: 128, rounds: 2 });
     }
     Ok(v)
 }
@@ -558,29 +581,29 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
     if std::env::args().any(|a| a == "profile") {
         return Ok(());
     }
-    let sets: Vec<_> = cases(&s)?.into_iter().filter(|c| c.0.contains(only)).collect();
+    let sets: Vec<Set> = cases(&s)?.into_iter().filter(|c| c.name.contains(only)).collect();
     let mut gate = Gate::default();
-    println!("\ntok/s as the middle of {ROUNDS} rounds (lowest to highest), at most {NEW} tokens guessed and {PLAIN} plain per prompt, {} guesses per pass", s.dec.guesses);
+    println!("\ntok/s as the middle of several rounds (lowest to highest), at most {PLAIN} tokens of a plain answer, {} guesses per pass", s.dec.guesses);
     let usual = s.usual.sampling;
-    if let Some(first) = sets.first().and_then(|c| c.1.first()) {
+    if let Some((set, first)) = sets.first().and_then(|c| Some((c, c.prompts.first()?))) {
         // greedy, plain sampling, and the limits most files ask for; then one
         // whole answer, since the rounds compare only its start
-        let ids = s.words.chat(std::slice::from_ref(first), &[], Effort::Off)?;
+        let ids = s.words.chat(std::slice::from_ref(first), &[], set.effort)?;
         let limits = Sampling { temperature: 1.0, top_k: 20, top_p: 0.95, ..Default::default() };
-        let ways = [(Sampling::default(), CHECK), (Sampling { temperature: 0.7, ..Default::default() }, CHECK), (limits, CHECK), (Sampling { seed: 7, ..usual }, NEW)];
+        let ways = [(Sampling::default(), CHECK), (Sampling { temperature: 0.7, ..Default::default() }, CHECK), (limits, CHECK), (Sampling { seed: 7, ..usual }, set.new)];
         for (way, max) in ways {
             let (out, _) = both_ways(&mut s, &ids, [max; 2], [0, 1], way, &mut Default::default(), &mut Default::default())?;
             gate.count(agree(&out[0], &out[1], max), &first.content);
         }
     }
-    for (name, prompts) in sets {
+    for Set { name, prompts, effort, new, rounds } in sets {
         let (mut speeds, mut total, mut moved) = ([Vec::new(), Vec::new()], [Stats::default(); 2], Default::default());
         let (mut answers, mut texts) = (Vec::new(), Vec::new());
-        for round in 0..ROUNDS {
+        for round in 0..rounds {
             let mut sum = [Stats::default(); 2];
             for (i, p) in prompts.iter().enumerate() {
-                let ids = s.words.chat(std::slice::from_ref(p), &[], Effort::Off)?;
-                let (out, each) = both_ways(&mut s, &ids, [PLAIN, NEW], order(round), Sampling { seed: 7 + i as u32, ..usual }, &mut sum, &mut moved)?;
+                let ids = s.words.chat(std::slice::from_ref(p), &[], effort)?;
+                let (out, each) = both_ways(&mut s, &ids, [PLAIN, new], order(round), Sampling { seed: 7 + i as u32, ..usual }, &mut sum, &mut moved)?;
                 gate.count(agree(&out[0], &out[1], PLAIN), &p.content);
                 answers.push(each[1].speed());
                 let [_, guessed] = out;
@@ -597,7 +620,9 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
         }
         let [Some(plain), Some(fast)] = speeds.map(|v| Spread::of(&v)) else { continue };
         let noise = if plain.differs(&fast) { "" } else { " noise" };
-        println!("{name:<14} plain {plain}   guessed {fast}   {:.2}x{noise}   {:.2} tokens per pass", fast.median / plain.median.max(1e-9), total[1].per_pass());
+        let how = if effort == Effort::Off { "no thinking" } else { "thinking" };
+        println!("{name} ({how}, {} prompts, at most {new} tokens)", prompts.len());
+        println!("  plain {plain}   guessed {fast}   {:.2}x{noise}   {:.2} tokens per pass", fast.median / plain.median.max(1e-9), total[1].per_pass());
         if let Some(one) = Spread::of(&answers) {
             println!("  single guessed answers {:.1} to {:.1} tok/s", one.low, one.high);
         }
@@ -613,12 +638,30 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
     if gate.same != gate.n {
         return Err(io::Error::other("guessing changed the text"));
     }
-    if only.is_empty() { work(&mut s) } else { Ok(()) }
+    if only.is_empty() {
+        println!("long answers over long files, as a coding agent asks for them: magic bench <model> work");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_text_is_like_real_use_and_fits_the_time() {
+        let sets = sets();
+        let names: Vec<_> = sets.iter().map(|s| s.name).collect();
+        assert_eq!(names, ["free chat", "long context", "code edit"]);
+        let [free, long, code] = &sets[..] else { panic!("three sets") };
+        assert!(free.prompts.len() == 5 && free.new > 256 && free.effort == Effort::Most && code.effort == Effort::Off);
+        assert!(free.prompts.iter().all(|p| !p.content.contains(CODE)) && code.prompts.iter().all(|p| p.content.contains(CODE)));
+        let n = long.prompts[0].content.len();
+        assert!((CONTEXT - 200..CONTEXT + 200).contains(&n), "{n}");
+        // writing alone, at 80 tok/s guessed and 38 plain; reading comes on top
+        let s: f64 = sets.iter().map(|s| (s.rounds * s.prompts.len()) as f64 * (s.new as f64 / 80.0 + PLAIN as f64 / 38.0)).sum();
+        assert!((100.0..125.0).contains(&s), "{s}");
+    }
 
     #[test]
     fn rounds_give_a_middle_and_its_ends() {
