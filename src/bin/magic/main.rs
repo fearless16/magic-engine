@@ -56,7 +56,8 @@ magic - CPU + GPU inference engine
   magic run <model> <text>   answer once in the terminal
   magic serve [model]        OpenAI-compatible server
   magic bench [model] [name] plain against guessed decoding, with a check;
-                             name: only the prompts called so (free, code)
+                             name: only the prompts called so (free, long,
+                             code, picture)
   magic bench <model> work   the speed a coding agent such as opencode sees:
                              long text, much thinking, the usual sampling
   magic bench <model> long <file>
@@ -165,6 +166,7 @@ fn real_main() -> io::Result<()> {
     let set = set;
     rayon::ThreadPoolBuilder::new().num_threads(mem::threads()).build_global().map_err(io::Error::other)?;
     let session = |name: Option<&str>| load(&set, name).map(|(_, s)| s);
+    let bench = |name: Option<&str>, only: &str| load(&set, name).and_then(|(model, s)| bench::run(s, &model, only));
     match w.as_slice() {
         [] | ["serve"] => serve(&set, None),
         ["serve", m] => serve(&set, Some(m)),
@@ -180,11 +182,11 @@ fn real_main() -> io::Result<()> {
         ["models"] => models::print(&set.folders()),
         ["probe"] => probe::run(),
         ["probe", spv, kind, parts @ ..] => probe::kernel(spv, weights::Kind::named(kind).ok_or_else(|| bad(format!("{kind} is not a weight type")))?, &numbers(parts)?),
-        ["bench"] => bench::run(session(None)?, ""),
-        ["bench", m] | ["bench", m, "profile"] => bench::run(session(Some(m))?, ""),
+        ["bench"] => bench(None, ""),
+        ["bench", m] | ["bench", m, "profile"] => bench(Some(m), ""),
         ["bench", m, "work"] => bench::work(&mut session(Some(m))?),
         ["bench", m, "long", file] => bench::long(session(Some(m))?, file),
-        ["bench", m, only] => bench::run(session(Some(m))?, only),
+        ["bench", m, only] => bench(Some(m), only),
         ["guess", m, file] => bench::guess(session(Some(m))?, file),
         ["check", m, file] => bench::check_ids(session(Some(m))?, file),
         ["check", m, file, text @ ..] if !text.is_empty() => bench::check(session(Some(m))?, &text.join(" "), file),

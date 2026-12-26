@@ -68,6 +68,38 @@ fn drawing() -> Vec<u8> {
     file
 }
 
+/// The set whose speed counts for the goal.
+const FREE: &str = "free chat";
+
+/// The yardstick of AGENTS.md: model file, tok/s it has to reach on free chat.
+/// Only printed; nothing in the engine reads it.
+const GOALS: [(&str, f64); 4] = [
+    ("Muse-Glimmer-1.5-30B-UD-Q4_K_XL", 190.0),
+    ("Qwen3.8-27B-Q6_K", 133.0),
+    ("Qwen4-35B-A3B-UD-Q4_K_M", 599.0),
+    ("Qwen3-0.6B-Q8_0", 3044.0),
+];
+
+/// How far free chat is from the goal of this model file, and what would close
+/// it.  None for a model without a goal, or if nothing was measured.
+fn goal_line(model: &str, speed: &Spread, st: &Stats) -> Option<String> {
+    let is = |file: &str| {
+        let (model, file) = (model.to_lowercase(), file.to_lowercase());
+        model.strip_prefix(&file).is_some_and(|rest| rest.is_empty() || rest.starts_with("-00001-of-"))
+    };
+    let (_, goal) = GOALS.into_iter().find(|&(file, _)| is(file))?;
+    if st.passes == 0 || st.decode_s <= 0.0 || st.per_pass() <= 0.0 {
+        return None;
+    }
+    let ms = 1e3 * st.decode_s / st.passes as f64;
+    Some(format!(
+        "goal {goal:.0} tok/s, now {speed}, {:.0}%, needs {:.1} tokens per pass at this pass time or {:.1} ms per pass at this acceptance",
+        100.0 * speed.median / goal,
+        goal * ms / 1e3,
+        1e3 * st.per_pass() / goal
+    ))
+}
+
 /// Prompts that are measured together and reported on their own line.
 struct Set {
     name: &'static str,
@@ -92,7 +124,7 @@ fn sets() -> Vec<Set> {
     let end = FILES.as_bytes()[..CONTEXT].iter().rposition(|&b| b == b'\n').unwrap_or(0);
     let long = format!("{}\n\nWhat are the weakest points of this design? Answer in your own words, without quoting code.", &FILES[..end]);
     vec![
-        Set { name: "free chat", prompts: free.map(Message::user).to_vec(), effort: Effort::Most, new: 320, rounds: ROUNDS },
+        Set { name: FREE, prompts: free.map(Message::user).to_vec(), effort: Effort::Most, new: 320, rounds: ROUNDS },
         Set { name: "long context", prompts: vec![Message::user(&long)], effort: Effort::Most, new: 192, rounds: ROUNDS },
         Set { name: "code edit", prompts: code.map(|ask| Message::user(&format!("{ask} and return the full code:\n\n{CODE}"))).to_vec(), effort: Effort::Off, new: 192, rounds: ROUNDS },
     ]
@@ -574,7 +606,7 @@ fn report(name: &str, price: &Price, texts: &[Replay], tree: impl Fn(&Draft, &Me
 }
 
 /// `only` picks the prompts whose name contains it.
-pub fn run(mut s: Session, only: &str) -> io::Result<()> {
+pub fn run(mut s: Session, model: &str, only: &str) -> io::Result<()> {
     println!("\npass time by number of rows (weights read per pass: {:.0} MB)", s.dec.model.facts().weight_bytes as f64 / 1e6);
     // from before the background work began: it would disturb a measurement now
     for (rows, ms) in s.dec.price.curve() {
@@ -594,7 +626,7 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
     if sets.is_empty() {
         return Err(io::Error::other(format!("no prompt is called '{only}': nothing was compared")));
     }
-    let mut gate = Gate::default();
+    let (mut gate, mut last) = (Gate::default(), None);
     println!("\ntok/s as the middle of several rounds (lowest to highest), at most {PLAIN} tokens of a plain answer, {} guesses per pass", s.dec.guesses);
     let usual = s.usual.sampling;
     if let Some((set, first)) = sets.first().and_then(|c| Some((c, c.prompts.first()?))) {
@@ -642,11 +674,17 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
             println!("  {line}");
         }
         experts(&moved);
+        if name == FREE {
+            last = goal_line(model, &fast, &total[1]);
+        }
     }
     println!("\nidentical text with and without guessing: {}/{}", gate.same, gate.n);
     gate.verdict()?;
     if only.is_empty() {
         println!("long answers over long files, as a coding agent asks for them: magic bench <model> work");
+    }
+    if let Some(line) = last {
+        println!("{line}");
     }
     Ok(())
 }
@@ -675,6 +713,24 @@ mod tests {
         assert!(Gate { same: 0, n: 0 }.verdict().is_err());
         assert!(Gate { same: 2, n: 3 }.verdict().is_err());
         assert!(Gate { same: 3, n: 3 }.verdict().is_ok());
+    }
+
+    #[test]
+    fn the_goal_line_knows_the_four_models_only() {
+        let speed = Spread::of(&[80.4, 82.1, 84.0]).unwrap();
+        // 25 passes of 40 ms that brought 3.28 tokens each
+        let mut st = Stats::default();
+        (st.new, st.passes, st.decode_s) = (82, 25, 1.0);
+        let per = st.per_pass();
+        let line = goal_line("Muse-Glimmer-1.5-30B-UD-Q4_K_XL", &speed, &st).unwrap();
+        assert_eq!(line, format!("goal 190 tok/s, now 82.1 (80.4 to 84.0), 43%, needs 7.6 tokens per pass at this pass time or {:.1} ms per pass at this acceptance", 1e3 * per / 190.0));
+        assert!(goal_line("qwen4-35b-a3b-ud-q4_k_m-00001-of-00002", &speed, &st).unwrap().starts_with("goal 599 "));
+        for other in ["Qwen3-0.6B-Q4_K_M", "Qwen3.8-27B-Q6_K-finetune", "RVN"] {
+            assert!(goal_line(other, &speed, &st).is_none(), "{other}");
+        }
+        assert!(goal_line("Qwen3-0.6B-Q8_0", &speed, &Stats::default()).is_none());
+        st.decode_s = 0.0;
+        assert!(goal_line("Qwen3-0.6B-Q8_0", &speed, &st).is_none());
     }
 
     #[test]
