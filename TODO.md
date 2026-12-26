@@ -161,6 +161,17 @@ Later, by the user's wish: model speed (index shader).
 - [x] Qwen4 sees pictures (section 6)
 - [x] Small matrices near memory speed: Qwen4 free chat 187, code edit 230 tok/s, Glimmer free chat 80 (end of section 6)
 
+Against llama.cpp with its own guessing at its best setting, same prompts, free text, tok/s, *measured* (llama.cpp 2026-12-23 to 27, ours 2026-12-27):
+
+| Model | llama.cpp plain | llama.cpp guessing | magic | same next token | against guessing |
+|---|---|---|---|---|---|
+| Glimmer 30B | 37.6 | 52.1 (DFlash, 4) | **92.4** | 98.9% | 1.8x |
+| RVN | 34.5 | 56.8 (MTP, 3) | **91.2** | | 1.6x |
+| Qwen3.8-27B | 26.4 | 48.5 (MTP, 3) | **78.2** | 99.9% | 1.6x |
+| Qwen4-35B-A3B | 116.9 | 129.5 (MTP, 1) | **201.7** | 95.8% | 1.55x |
+
+Texts changed by guessing: 0. On 2026-12-27 llama.cpp gave only 13 to 15 tok/s on Qwen3.8 and 61 to 68 on Qwen4; for Qwen4 a part of it was memory spilled to the system, for Qwen3.8 the cause is open, so the table keeps its better numbers of the days before.
+
 ## 1. A real model on our engine: done (2026-12-23)
 
 Muse Glimmer 1.5 30B Q4_K_XL with the DFlash file published for it. All *measured*:
@@ -394,6 +405,7 @@ The equation is in `RESEARCH.md`, "The two walls of the CPU": active GB per toke
   - 200 requests in a row, 63 of them given up: memory 4851 to 4856 MB, handles 519 to 529
 - [ ] Send the arguments of a tool call while they are written; now the call comes as a whole
 - [x] Tools for Glimmer (2026-12-26), each call a message of its own. The prompt is that of the model's template, letter for letter. *Measured*: the coding job passes, results of tools read 49 to 195 tokens anew, two calls at once and `parallel_tool_calls: false` work. Without a thought the model ends a value that holds `"</tool_call>"` at the quote; llama.cpp writes the same letters for the same prompt
+- [x] Names of tools from Glimmer (2026-12-27). Its template shows them as `tool.function`, so it calls `read` as `read.read`, and opencode refuses that. *Measured* over 45 s of tool questions: 41 of 159 calls had such a name before, 0 of 166 now. A name like `bash.exec` (1 of the 159), whose last part is no tool, stays as it is and the client says so
 - [ ] A call of Qwen4 or `qwen35` that writes a file with a whole call in it ends at the end of the inner one, if that has two parameters. Its marks are the same, so the reader would have to wait for what follows
 - [ ] Tools for Qwen3: `chat.rs` writes and reads them for Qwen4, `qwen35` and Glimmer
 - [ ] `response_format`: JSON that is sure to fit a schema has to mask tokens where the GPU samples. Refused with 400 until then

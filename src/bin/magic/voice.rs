@@ -332,6 +332,16 @@ mod tests {
         // without a thought, and with something said after the call
         let got = say(&format!(" to=w<|message|>{}{next} to=user<|message|>ok", block("a")), false);
         assert_eq!(got, [wrote("a"), text("ok")]);
+        // its template shows names as `tool.function`, so it writes `w.w` for `w`;
+        // a name that nobody offered stays as it is, and the client says so
+        for (name, want) in [("w.w", "w"), ("functions.w", "w"), ("a.b.w", "w"), ("w.x", "w.x"), ("xw", "xw"), ("w.", "w."), ("W.W", "W.W")] {
+            let got = say(&format!(" to={name}<|message|>{}", block("a").replace("\"w\"", &format!("\"{name}\""))), false);
+            assert_eq!(got, [Piece::Call(Call { id: String::new(), name: want.into(), args: obj([("text", "a".into())]) })], "{name}");
+        }
+        let mut both = Reader::new(vec![obj([("name", "w".into())]), obj([("name", "my.w".into())])], &[]).headed(true);
+        both.push(Said::Mark(Mark::Call));
+        both.push(Said::Text(block("a").replace("\"w\"", "\"my.w\"")));
+        assert!(matches!(&both.finish()[..], [Piece::Call(c)] if c.name == "my.w"));
         // a file about the format, and control tokens that are only named in it
         let inner = format!("{} and </atem:parameter> </atem:invoke> <tool_call> x", block("z"));
         let got = say(&format!(" to=w<|message|>{}", block(&inner)), false);

@@ -899,10 +899,22 @@ impl Reader {
         self.at == At::Thought
     }
 
+    fn tool(&self, name: &str) -> Option<&Value> {
+        self.tools.iter().map(|t| t.get("function").unwrap_or(t)).find(|f| f["name"].as_str() == Some(name))
+    }
+
     /// What the tool says about its arguments.
     fn schema(&self, name: &str) -> &Value {
-        let tool = self.tools.iter().map(|t| t.get("function").unwrap_or(t)).find(|f| f["name"].as_str() == Some(name));
-        tool.map_or(&Value::Null, |f| &f["parameters"])
+        self.tool(name).map_or(&Value::Null, |f| &f["parameters"])
+    }
+
+    /// The template of Glimmer shows names as `tool.function`, so it may call
+    /// `read` as `read.read`.
+    fn without_prefix(&self, name: String) -> String {
+        match name.rsplit_once('.') {
+            Some((_, last)) if self.tool(&name).is_none() && self.tool(last).is_some() => last.to_string(),
+            _ => name,
+        }
     }
 
     /// The calls of a message of Glimmer, if it holds nothing else.
@@ -915,7 +927,7 @@ impl Reader {
         let mut calls = Vec::new();
         while !rest.is_empty() {
             let (name, r) = rest.strip_prefix(INVOKE[0])?.split_once("\">")?;
-            let name = from_quotes(name);
+            let name = self.without_prefix(from_quotes(name));
             let schema = self.schema(&name);
             let (mut r, mut args) = (r.trim_start(), Vec::new());
             while let Some(p) = r.strip_prefix(PARAMETER[0]) {
