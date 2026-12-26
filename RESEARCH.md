@@ -295,6 +295,7 @@ What limits it:
 | E62 | Attention where every row looks at its own list of blocks (Qwen4 with its index), on the matrix cores: the 8 heads that share keys and values read them once together instead of each alone (`attn_cm.comp`) | *Measured* on Qwen4, 10 layers of full attention, ms per pass, before and after. After 6,000 tokens: 1 row 0.59 / 0.75, 4 rows 0.60 / 0.72, 8 rows 1.03 / 0.71, 16 rows 2.33 / 0.71, 64 rows 9.15 / 1.63; the whole pass of 64 rows 38.9 / 30.8. What made it fast: all loads of a part at once (64 rows 4.6 to 2.0 ms), and no exchange over 32 lanes where a broadcast does. 16 or 32 subgroups per group instead of 8 are slower. Reading a text of 4,000 to 22,000 tokens 1377-1407 to 1640-1702 tok/s | Works, in the engine. Reading about 20% faster; a guessed pass of 1 to 4 rows loses 0.15 ms, one of 8 rows gains 0.3. Agreement with llama.cpp 1533 of 1600, long texts 289, 299 and 299 of 300 |
 | E63 | Where a 5x guesser could come from: half of the model itself, or a small model of the same or another family | See "What can guess well enough (E63)" in section 7. The middle of Glimmer does not know the end (0.26 the same next token at half depth, with a fitted map); a 4B model gives 2.6 to 4.6 tokens per pass; a low-bit copy as a middle step is worth nothing with today's guesser (*projected*) | **Closed** in these forms |
 | E64 | A guesser that learns on the CPU while chatting: small corrections to what the DFlash 2 drafter of Glimmer offers, learned from the text the model writes. Tested offline, the exact model unchanged | See "A guesser that learns from the chat (E64)" in section 7. *Measured* on the later turns of 6 chats, tokens per pass: today 3.37, best learner 3.38, copy alone 1.41. Picking the true token whenever it is among the drafter's first 16 gives 4.32, among its first 64 gives 5.59 | **Closed** on Glimmer for corrections of its offers (the bar was 4.5). Not tested: training the whole drafter, other models |
+| E65 | Best case of all free sources together on Glimmer: the drafter's 64 offers, the copy guesser and the model's own second choices of the pass before, with perfect choosing | See "All free sources together (E65)" in section 7. Tokens per pass, best case: drafter 5.59, with the copy guesser 6.24, with the first 4 choices of every row of the last pass 6.98 (204 tok/s calculated), with all 64 choices 9.85 (286). The same number of extra names from the drafter's own longer list gives nearly as much | Naming is **not** the limit, choosing is. Open: a chooser that gets part of this without knowing the truth |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -576,9 +577,41 @@ Turns 3 to 5 of chats 7 to 12 (18 texts). Tokens per pass *measured* in the repl
 
 - **It memorises, it does not carry over.** Learned on half of the chats (102,614 rows), the map lowers the loss there from 1.306 to 1.276, and on the other half it stays at 1.412. The rates were tried on these same chats, so the numbers above are kind to the learner.
 - **A lower loss is not more tokens.** The few weights lowered the held-out loss from 1.285 to 1.201 and lost tokens per pass.
-- **The offers are the ceiling.** The true token is among the first 64 in 96% of the first rows, 87% of the second, 67% of the fifth and 48% of the fifteenth. The goal needs about 7.3 at today's cycle, so on Glimmer no way of choosing among these offers is enough by itself. With perfect choosing the cycle would still have to be 1.2 times shorter.
+- **The offers are the ceiling.** The true token is among the first 64 in 96% of the first rows, 87% of the second, 67% of the fifth and 48% of the fifteenth. The goal needs about 7.3 at today's cycle, so perfect choosing among these 64 is not enough by itself. E65 shows that a longer list lifts this ceiling.
 
-What blocks is the assumption that this drafter names all candidates. The cheapest test of it: add what other free sources name (the copy guesser, the model's own second choices of the pass before) to the recorded 64 and take the best case again.
+What blocks is the assumption that this drafter names all candidates. E65 tested it.
+
+### All free sources together (E65)
+
+The recording of E64, turns 3 to 5 of chats 7 to 12 (18 texts, 6380 tokens), Glimmer 30B. Best case: the true token goes first whenever a source names it, as long as every step before it was named too. **Nobody can choose like this; the numbers say what the names are worth, not what the engine would do.** "Second choices" are the 64 likeliest tokens of every row of the pass before, wrong branches included, looked up at any place. Those runs drove the exact model with real passes.
+
+Tokens per pass *measured*, tok/s calculated from measured pass times (a game ran, so nothing was timed):
+
+| Names from | Tokens per pass | tok/s |
+|---|---|---|
+| Today, real choosing | 3.37 | 92 |
+| Drafter's first 64 | 5.59 | 164 |
+| + copy guesser | 6.24 | 182 |
+| + first 4 second choices of every row (46 names) | 6.98 | **204** |
+| + all 64 second choices (598 names) | 9.85 | **286** |
+
+These use trees cut by price, about 19 rows. The goal is 190.
+
+Are the second choices special, or does any longer list do it? Passes of 64 rows, all on top of drafter and copy guesser (6.20 by this count):
+
+| Extra names | About 95 | About 300 | About 1000 |
+|---|---|---|---|
+| Second choices of the last pass | 7.81 | 9.69 | 13.16 |
+| The drafter's own list, made longer | 7.44 | 8.93 | 10.98 |
+| Last different tokens of the chat | 6.83 | 7.69 | 8.87 |
+| Control: second choices of 40 passes before | 6.56 | 7.05 | 8.33 |
+
+- **Controls.** The replay gives E64's 3.37, 4.32 and 5.59 again. Live passes without second choices give the same 6.25 as the replay, and the model draws the recorded token in 97.7% of the rows. The second table is counted from the passes of one live run; run live, its first column gave 7.89 (counted 7.81) and the control 6.50 (counted 6.56), its last one 13.39 (counted 13.16).
+- **Part of the gain is only the length of the list.** A thousand old names lift 6.2 to 8.3. The gain of the last pass over that control is 1.3 tokens at 95 names and 4.8 at 1000.
+- **They know the word, not the place.** Where drafter and copy guesser first fail, 78% of the missing tokens are somewhere in the last pass, but only 27% in a row that predicts that same place.
+- **The names were never the limit.** Just reading the drafter's list to 160 instead of 64 gives a best case of 7.44, above the 7.3 the goal needs. Today's choosing gets 3.37 out of a possible 5.59, and more names make choosing harder.
+
+What blocks now is the assumption that the drafter's score is the best way to choose. The cheapest test: on this recording, raise a candidate's score when the last pass named it (by its chance there and its distance), with a few weights fitted on chats 1 to 6, and count real tokens per pass on these 18 texts. The bar is 3.37.
 
 ---
 
@@ -636,6 +669,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E41 | `target/research/e38/kv.py` | Texts: `target/research/e36/texts2.json` |
 | E63 | `target/research/e63/depth.patch` (against `src/bin/magic/model/dense.rs`), `fit.py`, `score.py`, `ladder.py`, `sib/` | `target/research/e63/*.out`, `sib/*.json` |
 | E64 | `target/research/e64/`: `engine/` (copy with `magic record` and `magic replay`), `base.py`, `few.py`, `fit.py`, `learn2.py` | `rec/raw.bin` (6.6 GB, the drafter's 64 offers and states), `rec/*.log`, `rec/r1` to `r7` |
+| E65 | `target/research/e64/`: `joint.py`, `engine/src/bin/magic/e65.rs` (`magic joint`), `pools.py`, `names.py` | `live2.txt`, `live3.txt`, `rec/joint.off`, `rec/pools-63live-d64-copy.bin` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
