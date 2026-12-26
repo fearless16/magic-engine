@@ -16,7 +16,8 @@
 // The split is fixed per matrix, so a row's result does not depend on NT or
 // on which rows share the pass.
 layout(constant_id = 0) const uint NT = 16;  // 16, 32, 48 or 64
-// 0 write, 3 first and 4 second matrix of the chosen experts
+// 0 write, 3 first and 4 second matrix of the chosen experts, 5 and 6 the same
+// for batches of rows that chose the same one (crowd.glsl)
 layout(constant_id = 1) const uint MODE = 0;
 layout(constant_id = 4) const uint TYPE = 0; // see kinds.glsl
 
@@ -27,7 +28,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly b
     uint args[8]; uint experts[512]; uint rank[512 * 64]; uint more[3136]; uint64_t at[2 * 512];
 };
 layout(push_constant, scalar) uniform P {
-    U32x4 w; Plan plan; F16 x; U32 unused2; RwF32 y;
+    U32x4 w; Plan plan; F16 x; U32 of; RwF32 y;
     uint nb; uint rows; uint stride; uint groups;
     uint batch; // rows of x per expert, a multiple of 16
 } p;
@@ -56,9 +57,10 @@ void main() {
     const uint low = gl_WorkGroupID.y * 16; // first row of this workgroup
     const uint g = low / 64;
     U32x4 w = p.w;
-    if (MODE >= 3) w = U32x4(p.plan.at[(MODE - 3) * 512 + z]);
+    if (MODE == 3 || MODE == 4) w = U32x4(p.plan.at[(MODE - 3) * 512 + z]);
+    if (MODE >= 5) w = U32x4(p.plan.at[(MODE - 5) * 512 + p.of.v[z]]);
     const uint t0 = gl_WorkGroupID.x * NT;
-    const uint xt = ((MODE == 4 ? z * p.batch : 0) + t0) / 16; // where the rows of x are
+    const uint xt = ((MODE >= 4 ? z * p.batch : 0) + t0) / 16; // where the rows of x are
     MC c[BATCHES];
     [[unroll]] for (uint j = 0; j < BATCHES; j++) c[j] = MC(0.0);
 
@@ -127,7 +129,7 @@ void main() {
         return;
     }
     if (stretch != 0) return;
-    const uint yt = (MODE == 3 ? z * p.batch : 0) + t0;
+    const uint yt = (MODE == 3 || MODE >= 5 ? z * p.batch : 0) + t0;
     [[unroll]] for (uint j = 0; j < BATCHES; j++) {
         MC sum = c[j];
         [[unroll]] for (uint s = 1; s < STRETCHES; s++) {

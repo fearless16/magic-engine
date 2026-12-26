@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -336,7 +337,9 @@ pub fn parts(path: &Path) -> Vec<PathBuf> {
 /// A table that stays in its file: only the rows a pass needs are read, and
 /// Windows keeps the used ones in memory that is free anyway.
 pub struct Table {
-    file: File,
+    /// One for each thread: Windows lets reads through one handle wait for each
+    /// other, also when all they want is in memory.
+    files: Vec<File>,
     at: u64,
     pub rows: u64,
     pub cols: usize,
@@ -357,7 +360,7 @@ impl Table {
         if free < size + total / 4 {
             return Ok(()); // it would push out what other programs use
         }
-        let file = self.file.try_clone()?;
+        let file = self.files[0].try_clone()?;
         let (mut at, end) = (self.at, self.at + size);
         std::thread::spawn(move || {
             let mut b = vec![0u8; 8 << 20];
@@ -377,9 +380,10 @@ impl Table {
         if row >= self.rows || out.len() != self.cols {
             return Err(invalid("row outside the table"));
         }
+        let file = &self.files[rayon::current_thread_index().unwrap_or(0) % self.files.len()];
         let mut got = 0;
         while got < n {
-            match self.file.seek_read(&mut b[got..n], self.at + row * n as u64 + got as u64)? {
+            match file.seek_read(&mut b[got..n], self.at + row * n as u64 + got as u64)? {
                 0 => return Err(invalid("the table ends too early")),
                 k => got += k,
             }
@@ -392,6 +396,20 @@ impl Table {
         }
         Ok(())
     }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn ReOpenFile(file: RawHandle, access: u32, share: u32, flags: u32) -> RawHandle;
+}
+
+/// The same file opened once more, to read it.  `try_clone` gives a second name
+/// for the same open file, and those take turns.
+fn again(file: &File) -> io::Result<File> {
+    const READ: u32 = 0x8000_0000;
+    const SHARE_ALL: u32 = 7;
+    let h = unsafe { ReOpenFile(file.as_raw_handle(), READ, SHARE_ALL, 0) };
+    if h as isize == -1 { Err(io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_handle(h) }) }
 }
 
 /// Bytes of a tensor of weights in the file, and at most on the GPU, whose
@@ -505,7 +523,8 @@ impl Source {
         if size.and_then(|s| s.checked_add(t.data_offset)).is_none_or(|end| end > len) {
             return Err(invalid(format!("{name}: the file ends too early")));
         }
-        Ok(Table { file: file.try_clone()?, at: t.data_offset, rows, cols: cols as usize })
+        let files = (0..rayon::current_num_threads()).map(|_| again(file)).collect::<io::Result<_>>()?;
+        Ok(Table { files, at: t.data_offset, rows, cols: cols as usize })
     }
 
     /// The numbers of a tensor: plain ones as in the file, weights as their
@@ -954,6 +973,27 @@ mod tests {
         // Windows deletes it once nobody has it open
         let _ = std::fs::remove_dir_all(&dir);
         got
+    }
+
+    /// Row r of the table is r times a row that all share.
+    #[test]
+    fn many_threads_read_a_table_as_one_does() {
+        const ROWS: usize = 2048;
+        // 64 values: two blocks of a scale and 32 numbers of 4 bits
+        let numbers: Vec<u8> = (0..16).map(|i| i | (15 - i) << 4).collect();
+        let bytes: Vec<u8> = (0..ROWS).flat_map(|r| [f32_to_f16(r as f32).to_le_bytes().to_vec(), numbers.clone()].concat().repeat(2)).collect();
+        let src = opened("table", &[sample(&[], &[("t", &[64, ROWS as u64], 20, &bytes)])]).expect("a file");
+        let table = src.table("t").expect("a table");
+        assert_eq!(table.files.len(), rayon::current_num_threads());
+        let mut got = vec![0f32; 4 * ROWS * 64];
+        got.par_chunks_mut(64).enumerate().try_for_each(|(i, out)| table.read((i * 7 % ROWS) as u64, out)).expect("read");
+        // the first 16 values of a block are the lower halves of its bytes
+        let shared = |c: usize| if c % 32 < 16 { TABLE[c % 16] } else { TABLE[15 - c % 16] } as f32;
+        for (i, row) in got.chunks(64).enumerate() {
+            let r = (i * 7 % ROWS) as f32;
+            assert!(row.iter().enumerate().all(|(c, &v)| v == r * shared(c)), "row {r}: {row:?}");
+        }
+        assert!(table.read(ROWS as u64, &mut got[..64]).is_err());
     }
 
     #[test]

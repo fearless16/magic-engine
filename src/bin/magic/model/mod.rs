@@ -67,8 +67,14 @@ pub trait Model: Send {
         &[]
     }
 
+    /// Rows that `swallow` takes at most, now.
+    fn widest(&self) -> usize {
+        MAX_ROWS
+    }
+
     /// Reads a chain that stays: `forward` and `commit` when nobody asks what
-    /// the model says after these rows.
+    /// the model says after these rows.  `MAX_ROWS` or fewer, or whole blocks
+    /// of them up to `widest`.
     fn swallow(&mut self, tokens: &[u32]) -> io::Result<()> {
         self.forward(tokens, &chain(tokens.len()), Sampling::default())?;
         self.commit(tokens, &(0..tokens.len()).collect::<Vec<_>>());
@@ -177,19 +183,20 @@ pub trait Model: Send {
     /// the last of these tokens, or nothing if it did not get there.
     fn feed_while(&mut self, tokens: &[u32], sm: Sampling, all: bool, go_on: &dyn Fn(usize) -> bool) -> io::Result<Vec<u32>> {
         let mut next = Vec::new();
-        for (i, ch) in tokens.chunks(MAX_ROWS).enumerate() {
-            if !go_on(self.text().len()) {
-                break;
-            }
+        let mut at = 0;
+        while at < tokens.len() && go_on(self.text().len()) {
             // the next request most likely starts with the same prompt, or
             // goes back somewhere inside it
             let past = self.text().len();
-            let last = (i + 1) * MAX_ROWS >= tokens.len();
-            if last || past / EVERY != (past + ch.len()) / EVERY {
+            let last = at + MAX_ROWS >= tokens.len();
+            if last || crosses(past) {
                 self.remember();
             }
-            let end = (i * MAX_ROWS) + ch.len();
-            self.expect(&tokens[end..tokens.len().min(end + MAX_ROWS)]);
+            let most = if all { MAX_ROWS } else { self.widest() };
+            let ch = &tokens[at..][..piece(past, tokens.len() - at, most)];
+            at += ch.len();
+            let next_piece = piece(past + ch.len(), tokens.len() - at, if all { MAX_ROWS } else { self.widest().max(ch.len()) });
+            self.expect(&tokens[at..][..next_piece]);
             if !all && !last {
                 self.swallow(ch)?;
                 continue;
@@ -202,12 +209,28 @@ pub trait Model: Send {
         Ok(next)
     }
 
-    /// Where the time of a `t`-row pass over the last inputs goes.
+    /// Where the time of a `t`-row pass over the last inputs goes.  With more
+    /// than `MAX_ROWS` rows it is one that only reads.
     fn profile(&self, t: usize) -> io::Result<Steps> {
         let mut names = Vec::new();
         let c = self.stamped(t, &mut names)?;
         profile(self.gpu(), &c, &names)
     }
+}
+
+/// Does the pass of `MAX_ROWS` rows after `past` positions go over a place
+/// where the text is remembered?
+fn crosses(past: usize) -> bool {
+    past / EVERY != (past + MAX_ROWS) / EVERY
+}
+
+/// How many of `left` tokens the next pass reads if it can take `most`.  The
+/// last `MAX_ROWS` or fewer have a pass of their own, whose answer is asked
+/// for, and one that ought to be remembered before starts a new pass.
+fn piece(past: usize, left: usize, most: usize) -> usize {
+    let blocks = (left.saturating_sub(1) / MAX_ROWS).min(most / MAX_ROWS).max(1);
+    let until = (1..blocks).find(|b| crosses(past + b * MAX_ROWS)).unwrap_or(blocks);
+    left.min(until * MAX_ROWS)
 }
 
 /// What `load` gets.

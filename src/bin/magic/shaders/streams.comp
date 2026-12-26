@@ -12,6 +12,7 @@
 #include "half.glsl"
 layout(constant_id = 0) const uint MODE = 0;
 layout(constant_id = 1) const uint JOIN = 0;
+layout(constant_id = 2) const uint ROWS = 64; // of the widest pass
 layout(push_constant, scalar) uniform P {
     RwF32 x;      // [row][stream][n]
     F32 gain;     // [stream][n]
@@ -25,7 +26,7 @@ layout(push_constant, scalar) uniform P {
     uint n; uint lstride; uint share; float eps;
 } p;
 shared float sums[WAVES_N];
-const uint S = 4, ROWS = 64;
+const uint S = 4;
 
 float middle(uint t, uint i) {
     precise float a = p.low.v[t * p.lstride + i];

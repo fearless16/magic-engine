@@ -8,7 +8,7 @@ use crate::gpu::{Acts, Answers, Buf, Far, Finder, Gpu, Loader, Mat, Pass, Pipes,
 use crate::loader::gguf::GgufFileIndex;
 use crate::mem;
 use crate::model::{Plan, Recorded};
-use crate::rows::MAX_ROWS;
+use crate::rows::{MAX_ROWS, WIDE_ROWS};
 use crate::vision::Album;
 use crate::weights::{Kind, Raw, Source, interleave_words, invalid, whole};
 
@@ -424,14 +424,14 @@ impl Qwen4 {
         let (eyes_weights, eyes_work) = plan.eyes;
         // our small buffers take 0.25 GB, and the driver counts up to 0.8 GB
         // more than all we ask for (measured)
-        let need = size - in_ram + state_bytes + slot_bytes * deltas as u64 + (1 << 30) + eyes_work + if guesses { Finder::bytes(embd.rows, s.d) } else { 0 } + if one { Far::work(s.nh, s.hd) } else { 0 };
+        let need = size - in_ram + state_bytes + slot_bytes * deltas as u64 + (1 << 30) + eyes_work + if guesses { Finder::bytes(embd.rows, s.d) + Guesser::wide(&s) } else { 0 } + if one { Far::work(s.nh, s.hd) } else { 0 } + steps::Work::wide(&s);
         // keys, values and the index of every layer, the rotation, two lists of
-        // slots, and the scores of the blocks
+        // slots for every block of rows, and the scores of the blocks
         let fulls = known - deltas;
         let kv = (2 * s.nkv * s.hd * 2) as u64;
         // keys of tokens and of blocks take the same
         let keys = if one { 0 } else { (SCOUT * 2) as u64 };
-        let each = fulls as u64 * keys + s.hd as u64 * 4 + 8 + if one { Far::each(s.nh, s.hd) } else { steps::score_bytes(1 << 20) >> 20 };
+        let each = fulls as u64 * keys + s.hd as u64 * 4 + 4 * (2 * WIDE_ROWS / MAX_ROWS) as u64 + if one { Far::each(s.nh, s.hd) } else { steps::score_bytes(1 << 20) >> 20 };
         // what moves to system memory if the text needs it, in this order
         let mut parts = vec![mem::Part { fixed: eyes_weights, each: 0, slow: false }, mem::Part { fixed: 0, each: fulls as u64 * keys, slow: false }];
         parts.resize(2 + fulls, mem::Part { fixed: 0, each: kv, slow: false });
@@ -525,11 +525,12 @@ impl Qwen4 {
 
         let seen = if one { STRETCH } else { DENSE + MAX_ROWS };
         let mut p = Pipes::new(&gpu, kv_slots.min(seen), long)?;
+        p.widest = WIDE_ROWS;
         if !one {
             p.share_keys(&gpu, (s.nh, s.nkv, s.hd), long, from.up.far)?;
         }
         let answers = Answers::new(&gpu, &mut p, &head)?;
-        let far = if one { Far::new(&from.up, (s.nh, s.nkv, s.hd), kv_slots, kv_slots.min(seen))? } else { None };
+        let far = if one { Far::new(&from.up, (s.nh, s.nkv, s.hd), kv_slots, kv_slots.min(seen), WIDE_ROWS)? } else { None };
         last.need(&mut p, &gpu, s.d)?;
         all.iter().try_for_each(|l| l.need(&mut p, &gpu, s.d))?;
         guesser.iter().try_for_each(|g| g.need(&mut p, &gpu, s.d))?;
@@ -537,7 +538,7 @@ impl Qwen4 {
         p.need_quant(&gpu, Acts::Gated, s.nh * s.hd, true)?;
         let (e, w) = (steps::Extra::new(&gpu, ctx, &s)?, steps::Work::new(&gpu, ctx, &s)?);
         let weight_bytes = from.up.done();
-        let (pass, state, state_cmd) = (Pass::new(&gpu, kv_slots)?, gpu.buffer(state_bytes, Place::Vram)?, gpu.cmd()?);
+        let (pass, state, state_cmd) = (Pass::wide(&gpu, kv_slots, WIDE_ROWS)?, gpu.buffer(state_bytes, Place::Vram)?, gpu.cmd()?);
         let mut q = Qwen4 {
             gpu,
             s,

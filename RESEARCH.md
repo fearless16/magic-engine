@@ -1,4 +1,4 @@
-# CPU / SSD research log (E1–E70)
+# CPU / SSD research log (E1–E71)
 
 **Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
@@ -301,6 +301,7 @@ What limits it:
 | E68 | A meter on every weight (Qwen3-0.6B, Glimmer 30B): how much each one moves the final token, how few bits are enough if they are placed by that, and how much of every input is already known from earlier rows | See "What every weight does to the final token (E68)" in section 7. *Measured* offline: impacts cancel to 0.017% of their size and are spread over all weights; same winner with an ideal code: 3 bits .943, 2 bits .877, 1 bit .757; the last 64 rows save 0.4 to 0.5 bits. *Projected*: a copy reaches 62 tok/s alone, 103 with the drafter (goal 190) | **Closed** as the way to 5x: skipping weights, a low-bit copy with bits by impact, and the known span |
 | E69 | A judge that learns from the exact passes of the running chat (Glimmer 30B, offline): a net with 5.8 million weights that gets the last exact state and says what the model will say 1 to 8 places ahead | See "A judge that learns from the running chat (E69)" in section 7. Tokens per pass on recorded live rows, without the drafter: no judge 2.090, standing still 2.140, learning 2.177 (72.3 tok/s *calculated*, without the time of the judge; needed about 5.4). With the drafter 3.566 becomes 3.586 (104.3). Four times the text for its start adds 0.02. Also corrects the scores of E64 to E67 | **Closed** as the way to 5x: what it learns is real but small |
 | E70 | The chooser of E66 in the engine, fitted by itself on any model: linear weights, learned from the engine's own passes, first from six built-in questions when a model is loaded | See "The chooser in the engine (E70)" in section 7. *Measured* live, free chat, tok/s before and after: Glimmer 78.5 / 81.7, Glimmer without its drafter 38.5 / **56.3**, Qwen3-0.6B 806 / **940**, RVN 87.0 / 90.4, Qwen4 208.7 / 211.2, Qwen3.8-27B 76.5 / 77.4. Same text everywhere | **Works, in the engine.** Large without a drafter, small with a good one |
+| E71 | Prompts read in passes of 512 rows instead of 64; experts get only the rows that chose them | See "Prompts in wide passes (E71)" in section 7. *Measured*, the first 8,000 tokens of a prompt, tok/s, llama.cpp / ours: Qwen3.8-27B 910 / **1,388**, RVN 1,210 / **1,453**, Glimmer 1,276 / **1,436**, Qwen4 3,723 / **4,025** (before 1,646; 9,510 tokens in one go, all experts on the GPU). The same bits as in passes of 64 rows | **Works, in the engine.** Behind llama.cpp still on the 0.6B (about 2x) |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -846,6 +847,49 @@ Plain passes of the 0.6B got slower, 691.8 to 662 tok/s, because every pass now 
 
 **Verdict: works.** It gives most where it is needed most: models without a drafter. It is not the way to 5x by itself: Glimmer is at 43% of the goal.
 
+### Prompts in wide passes (E71)
+
+Reading a prompt needs no guesses and one answer, so nothing speaks against more rows per pass. llama.cpp takes 512, we took 64. E53 had measured at most 1.15x for wider matrices on the 27B models and left it there. That was the old kernel with more rows, not a kernel made for many rows.
+
+**What changed.**
+- A pass that only reads has up to 512 rows. Matrices, norms and gates take them together; attention, delta nets, n-grams and the index go through them in blocks of 64, each block with the ones before it as text.
+- `matmul_wide.comp`: one subgroup takes all columns, 64 or 128 rows of x and 16 or 32 weight rows at once, and the address of a block of weights is worked out once instead of at every load.
+- Experts: a pass of 64 rows calculates all rows for every expert that any row needs. With 512 rows nearly every expert is needed, so that would be 8 times the work for 8 times the rows, and more. Now the rows are gathered per expert in batches of 16.
+
+**Speed**, *measured* 2026-12-26, llama-bench `-ub 512 -b 2048 -fa on` at 8,192 tokens against the first 8,000 tokens of a real text with `magic bench <model> long`, context 153,600:
+
+| Model | llama.cpp | Before | After | After / llama.cpp |
+|---|---|---|---|---|
+| Qwen3.8-27B Q6_K | 910 | 1,092 | **1,388** | 1.53 |
+| RVN 27B Q4_K_M | 1,210 | about 1,160 | **1,453** | 1.20 |
+| Glimmer 30B | 1,276 | about 1,140 | **1,436** | 1.13 |
+| Qwen4-35B-A3B, 245 of 256 experts on the GPU | **3,723** | 1,646 | 3,574 | 0.96 |
+| Qwen4-35B-A3B, all experts, 9,510 tokens in one go, with the two repairs below | 3,723 | | **4,025** | 1.08 |
+| The same with 244 of 256 experts on the GPU, context 153,600 | 3,723 | | **3,775** | 1.01 |
+| Qwen3-0.6B | **25,298** (at 4,096) | 11,526 | 14,813 | about 0.5 |
+
+"About": taken from another run, over 9,000 tokens. llama.cpp held all experts of Qwen4 on the GPU.
+
+**The time that no profile shows** (Qwen4, context 16,384). The steps of a pass of 512 rows add up to 121 ms, the reading took 141 per 512 tokens. The guess was that the layer which guesses takes the difference. Stopwatches around the parts of the loop on the CPU said otherwise:
+
+| Part | Before | After |
+|---|---|---|
+| Rows of the n-gram table, looked up before the first pass while the GPU waits (later passes have them looked up ahead) | 46 ms, once per reading | 19 |
+| The layer that guesses is shown the last pass | 3.3 to 5.0 ms per pass, 8 times 64 rows | 2.7 to 2.9, once 512 rows |
+| Embeddings and n-grams copied to the GPU | 1.3 ms per pass | 1.3 |
+
+- *Reads that took turns.* 512 tokens need thousands of rows of the table, each a read of its own. All threads read through one file handle, and Windows lets such reads wait for each other, also when everything is in memory. Now every thread has the file open for itself. A pass of 64 rows, which looks its rows up itself, went from 36 to 32.4 ms with it.
+- *The comparison was unfair to us.* `bench long` reads 8,000 tokens in three parts, each with a first pass that waits and a last one of 64 rows; llama-bench reads them at once. It now prints the speed in one go too. In parts, the first 8,000 tokens went from 3,663 to 3,850 tok/s.
+
+**The same bits.** `a_prompt_read_without_answers_leaves_the_same` reads one text both ways and compares answers, drafts, states and snapshots: equal on all five models. With one line broken on purpose (every block takes the `Pass` of the first; the second batch of an expert gets another expert) the tests go red.
+
+**Where a pass of 512 rows goes now** (*measured* after 8,400 to 9,500 tokens):
+- Glimmer: matrices 244 ms, attention 120, the rest 37. 512 rows times 27.9 billion weights at the 66 T mult/s of the f16 cores are 216 ms, so the matrices are near their floor. Attention costs the same per row as with 64 rows, because it still goes block by block: that is the next thing to look at.
+- 0.6B: attention 40 ms, matrices 11. Here the attention is nearly all.
+- Qwen4: experts 33 ms, delta nets with their matrices 30, streams 19, attention 12, of about 121.
+
+**One thing that went wrong on the way.** The test on Qwen4 found no snapshots, then the model did not load at all ("out of GPU memory") with 20 GB of RAM free. An idle `llama-server` had reserved 27.8 GB, and Windows had 29 GB left to promise, less than the model needs in GPU and system memory together. After it was unloaded, the same program passed. `mem::ram` asks only for free memory, not for what may still be promised.
+
 ---
 
 ## 8. Running it again
@@ -908,6 +952,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E68 | `target/research/e68/`: `impact.py`, `units.py`, `bits.py` (0.6B), `gl.py`, `glimmer.py`, `where.py`, `span.py`, `budget.py`, `judge.py` | `units.log`, `bits*.log`, `glimmer.log`, `where.log`, `span.log`, `g/*.pt` |
 | E69 | `target/research/e69/`: `judge.py` (net), `prior.py`, `prior_n.py` (its start), `fixed.py` (right scores), `online.py`, `full.py` (counts), `ridge.py`, `cost.py` | `p/full-*.txt`, `p/log-*.txt`, `p/prior*.pt` |
 | E70 | `src/bin/magic/guess/choose.rs`, `Session::practise`; the counts: `target/research/e69/plain2.py` | `target/research/e69/p/plain-*.txt`, `few-*.txt`, `e70-live/` |
+| E71 | `Pass::chain`, `Model::widest`, `matmul_wide.comp`, `crowd.comp`, `crowd_rows.comp` | `magic bench <model> long <file>`; no logs kept |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |

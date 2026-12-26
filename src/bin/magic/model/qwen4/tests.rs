@@ -379,7 +379,21 @@ fn a_kept_text_reads_the_same() {
     let path = std::path::PathBuf::from(std::env::var("MAGIC_QWEN4").expect("the model file in MAGIC_QWEN4"));
     let depth: usize = std::env::var("MAGIC_DEPTH").map_or(3000, |d| d.parse().expect("a length"));
     let ctx = depth + 8000;
-    let root = std::env::temp_dir().join(format!("magic-kept-model-{}", std::process::id()));
+    // GPU memory comes back only when a process ends, and few models fit twice:
+    // each half of the test is a process of its own
+    let Ok(root) = std::env::var("MAGIC_KEPT") else {
+        let root = std::env::temp_dir().join(format!("magic-kept-model-{}", std::process::id()));
+        let me = std::env::current_exe().expect("this program");
+        let name = "model::qwen4::tests::a_kept_text_reads_the_same";
+        let half = |_: &&str| std::process::Command::new(&me).args(["--ignored", "--exact", "--nocapture", name]).env("MAGIC_KEPT", &root).status().expect("a process").success();
+        let done: Vec<&str> = ["keep", "recall"].into_iter().take_while(half).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(done, ["keep", "recall"], "the halves that went well");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    // what the first half leaves for the second: the answers and the draft
+    let note = root.join("want");
     let start = || {
         let idx = crate::loader::gguf::scan_gguf(&path).expect("a model file");
         let m = Qwen4::load(crate::model::Plan { path: path.clone(), idx, ctx, drafter: None, held: wished(), eyes: (0, 0) }).expect("a model");
@@ -409,30 +423,43 @@ fn a_kept_text_reads_the_same() {
     };
 
     let (mut m, mut shelf) = start();
-    let mut want = build(&mut m);
-    // at once: the guesser reads what is right before, which a wrong table hits
-    let draft = drafted(&mut m, want[depth - 1]);
-    want.extend(read(&mut m, &full[a2.start..]));
+    let first_half = !note.exists();
+    let (want, draft) = if first_half {
+        let mut want = build(&mut m);
+        // at once: the guesser reads what is right before, which a wrong table hits
+        let draft = drafted(&mut m, want[depth - 1]);
+        want.extend(read(&mut m, &full[a2.start..]));
+        (want, draft)
+    } else {
+        let all: Vec<u32> = std::fs::read(&note).expect("the note").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes"))).collect();
+        let (want, tree) = all.split_at(full.len());
+        // a parent, a token and a probability for each guess
+        (want.to_vec(), (tree.chunks_exact(3).map(|n| (if n[0] == ROOT as u32 { ROOT } else { n[0] as usize }, n[1])).collect(), tree.chunks_exact(3).map(|n| n[2]).collect()))
+    };
     let mut compared = 0;
     let mut check = |what: &str, got: Vec<u32>, from: usize| {
         let same = got.iter().zip(&want[from..]).filter(|(a, b)| a == b).count();
         println!("{what}: from {from}, {same}/{} the same", got.len());
-        assert_eq!(same, got.len(), "{what}");
+        assert!(same == got.len() && same > 0, "{what}");
         compared += got.len();
     };
 
-    build(&mut m);
-    let first = m.folded;
-    assert_eq!(keep(&mut m, &mut shelf), first);
-    assert_eq!(m.text(), &full[..depth], "keeping leaves the present text");
-    check("after keep", read(&mut m, &full[a2.clone()]), depth);
-    assert_eq!(keep(&mut m, &mut shelf), m.folded - first, "old rows written twice");
+    if first_half {
+        build(&mut m);
+        let first = m.folded;
+        assert_eq!(keep(&mut m, &mut shelf), first);
+        assert_eq!(m.text(), &full[..depth], "keeping leaves the present text");
+        check("after keep", read(&mut m, &full[a2.clone()]), depth);
+        assert_eq!(keep(&mut m, &mut shelf), m.folded - first, "old rows written twice");
+        assert_eq!(want.len(), full.len());
+        let tree = draft.0.iter().zip(&draft.1).flat_map(|(&(parent, token), &p)| [parent as u32, token, p]);
+        let bytes: Vec<u8> = want.iter().copied().chain(tree).flat_map(u32::to_le_bytes).collect();
+        std::fs::write(&note, bytes).expect("the note");
+        return;
+    }
 
-    // nothing in GPU memory may help: both are loaded anew, and another text
-    // is there first, with a wrong guess at its start so the slots differ
-    shelf.free(&m.gpu);
-    drop(m);
-    let (mut m, shelf) = start();
+    // another text is there first, with a wrong guess at its start so the
+    // slots differ
     let other = |m: &mut Qwen4| {
         shorten(m, 0);
         guessed(m, &b);
@@ -452,14 +479,15 @@ fn a_kept_text_reads_the_same() {
     println!("recall: {left} tokens, {:.3} GB in {:.0} ms, {:.2} GB/s", bytes as f64 / 1e9, s * 1e3, bytes as f64 / 1e9 / s);
     assert!(left == shelf.kept.chats[i].head.left(n) && left >= depth - 64 && left <= a2.end && m.text() == &full[..left]);
     tables_hold_the_slots(&m);
-    if left <= depth {
+    // the guesser drafts from rows read just now, so one at least is left to read
+    if left < depth {
         check("recalled", read(&mut m, &full[left..depth]), left);
         assert!(drafted(&mut m, want[depth - 1]) == draft, "the draft differs");
         println!("draft: the same");
         check("recalled, A2", read(&mut m, &full[a2.clone()]), depth);
     } else {
         other(&mut m);
-        recall(&mut m, &shelf, depth).expect("recall");
+        recall(&mut m, &shelf, depth - 1).expect("recall");
         let left = m.text().len();
         tables_hold_the_slots(&m);
         check("recalled", read(&mut m, &full[left..depth]), left);
@@ -506,7 +534,6 @@ fn a_kept_text_reads_the_same() {
     check("recalled once more", read(&mut m, &full[left..a2.end]), left);
 
     // what cannot be kept says so
-    let mut shelf = shelf;
     shorten(&mut m, 0);
     assert_eq!(m.keep(&mut shelf, &mut || false).expect("keep"), Saved::Unfit);
     let values = (0..16 * m.s.d).map(|i| (i * 37 % 101) as f32 / 500.0 - 0.1).collect();
@@ -514,8 +541,6 @@ fn a_kept_text_reads_the_same() {
     read(&mut m, &full[..600]);
     assert_eq!(m.keep(&mut shelf, &mut || false).expect("keep"), Saved::Unfit);
 
-    shelf.free(&m.gpu);
-    std::fs::remove_dir_all(&root).expect("the folder goes");
     println!("compared {compared} answers");
     assert!(compared > 0);
 }
@@ -899,7 +924,7 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
         let (first, second) = (raw(count * 2 * ffn, d), raw(count * d, ffn.next_multiple_of(64)));
         let (shared1, shared2) = (raw(2 * ffn, d), raw(d, ffn.next_multiple_of(64)));
         let router: Vec<f32> = (0..(count + 1) * d).map(|_| (next() % 2001) as f32 / 2000.0 - 0.5).collect();
-        let x: Vec<f32> = (0..MAX_ROWS * d).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let x: Vec<f32> = (0..WIDE_ROWS * d).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
         // what the shaders get is f16
         let x: Vec<f32> = x.into_iter().map(|v| f16_to_f32(f32_to_f16(v))).collect();
         let grid = |m: &Raw| -> Vec<Vec<f32>> { (0..m.rows).into_par_iter().map(|r| { let mut v = vec![0f32; m.cols]; assert!(m.read(r, &mut v)); v }).collect() };
@@ -920,10 +945,14 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
         p.need(&gpu, &layer.shared_second, crate::gpu::WRITE).expect("pipeline");
         p.need(&gpu, &layer.first, crate::gpu::FIRST).expect("pipeline");
         p.need(&gpu, &layer.second, crate::gpu::SECOND).expect("pipeline");
+        p.need(&gpu, &layer.first, crate::gpu::FIRST_OF_CROWD).expect("pipeline");
+        p.need(&gpu, &layer.second, crate::gpu::SECOND_OF_CROWD).expect("pipeline");
+        // what each row got in the narrow pass
+        let mut narrow: Vec<u32> = Vec::new();
         p.need_quant(&gpu, crate::gpu::Acts::Silu, ffn, true).expect("pipeline");
-        for t in [1usize, 17, MAX_ROWS] {
+        for t in [1usize, 17, MAX_ROWS, MAX_ROWS + 1, 200, WIDE_ROWS] {
             // whole passes: some shaders take several rows at once
-            let (mixed, half, out) = (gpu.buffer((MAX_ROWS * d * 4) as u64, Place::VramMapped).expect("buffer"), gpu.buffer((MAX_ROWS * d * 2) as u64, Place::VramMapped).expect("buffer"), gpu.buffer((t * d * 4) as u64, Place::Readback).expect("buffer"));
+            let (mixed, half, out) = (gpu.buffer((WIDE_ROWS * d * 4) as u64, Place::VramMapped).expect("buffer"), gpu.buffer((WIDE_ROWS * d * 2) as u64, Place::VramMapped).expect("buffer"), gpu.buffer((t * d * 4) as u64, Place::Readback).expect("buffer"));
             mixed.slice::<f32>()[..t * d].copy_from_slice(&x[..t * d]);
             for (i, v) in x[..t * d].iter().enumerate() {
                 let (r, c) = (i / d, i % d);
@@ -937,6 +966,13 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
             gpu.end(&c).expect("end");
             gpu.run(&c).expect("run");
             let got = out.slice::<f32>()[..t * d].to_vec();
+            // a row gets the same bits, whichever way the pass goes
+            let bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+            if t <= MAX_ROWS {
+                narrow = bits;
+            } else {
+                assert!(bits[..narrow.len()] == narrow[..], "{count} experts, {kind:?}: the first rows change with {t} rows");
+            }
             let (off, size) = (0..t).into_par_iter().map(|t| {
                 let x = &x[t * d..][..d];
                 let dot = |w: &[f32], x: &[f32]| w.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>();

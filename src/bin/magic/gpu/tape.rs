@@ -12,6 +12,9 @@ use crate::rows::{LISTED, MAX_ROWS, Said};
 /// row has to see before it is worth it.
 const SEG: usize = 8192;
 const LEAST: usize = 512;
+/// Bytes of the lists that index.comp makes for `MAX_ROWS` rows: BEST in
+/// attn.comp, and a number before them.
+pub const PICKS: u64 = (MAX_ROWS * (1 + 512) * 4) as u64;
 
 /// Where rows wait for a matrix: as f16 for the matrix cores, or as int8 with
 /// scales.
@@ -68,8 +71,18 @@ pub struct Heads {
     pub att: u64,
     pub k: u64,
     pub v: u64,
-    /// the `Pass` that says which slots its cache uses
+    /// the `Pass` that says which slots its cache uses, and how many bytes
+    /// after it that of the next `MAX_ROWS` rows lies
     pub ps: u64,
+    pub next: u64,
+}
+
+impl Heads {
+    /// The same for block `b` of `MAX_ROWS` rows.
+    fn block(self, b: u64) -> Heads {
+        let row = (self.nh * self.hd * 4 * MAX_ROWS) as u64;
+        Heads { q: self.q + b * row, att: self.att + b * row, ps: self.ps + b * self.next, ..self }
+    }
 }
 
 pub struct Tape<'a> {
@@ -152,6 +165,17 @@ impl Tape<'_> {
         self.g.dispatch_from(self.c, self.p.mul(m, mode, self.t, m.groups).0, places, self.sizes(m, stride), plan, at);
     }
 
+    /// The same for batches of 16 rows: `crowd` lists the expert of each, and
+    /// byte `at` of it says how many batches there are.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mul_crowd(&self, mode: u32, m: &Mat, from: Input, y: u64, stride: usize, (plan, crowd, list): (&Buf, &Buf, u64), at: u64) {
+        let mut places = Self::places(m, 0, from, y);
+        (places[1], places[3]) = (plan.addr, crowd.addr + list);
+        let mut sizes = self.sizes(m, stride);
+        sizes[4] = 16;
+        self.g.dispatch_from(self.c, self.p.mul(m, mode, 16, m.groups).0, places, sizes, crowd, at);
+    }
+
     fn places(m: &Mat, which: usize, from: Input, y: u64) -> [u64; 5] {
         let (x, xs) = if m.wide { (from.half, 0) } else { (from.ints, from.scales) };
         [m.buf.addr + m.each * which as u64, m.scales, x, xs, y]
@@ -161,28 +185,48 @@ impl Tape<'_> {
         [m.nb, m.rows, stride as u32, m.groups, self.t.next_multiple_of(16)]
     }
 
+    /// The blocks of `MAX_ROWS` rows of the pass, and how many rows each has.
+    pub fn blocks(&self) -> impl Iterator<Item = (u64, u32)> + use<> {
+        let (t, most) = (self.t, MAX_ROWS as u32);
+        (0..t.div_ceil(most)).map(move |b| (b as u64, (t - b * most).min(most)))
+    }
+
     /// Cuts rows of `width` values into heads: queries go to the work buffer,
     /// keys and values into the cache.
     pub fn split(&self, y: u64, width: usize, h: Heads) {
-        let places = [y, h.qk_norm, h.qk_norm + h.hd as u64 * 4, self.rope, h.q, h.k, h.v, h.ps];
         let nums = [h.nh as u32, h.nkv as u32, h.hd as u32, self.eps.to_bits(), width as u32, h.turn as u32];
-        self.go(self.p.split, places, nums, [self.t, (h.nh + 2 * h.nkv) as u32, 1]);
+        for (b, t) in self.blocks() {
+            let (h, y) = (h.block(b), y + b * (MAX_ROWS * width * 4) as u64);
+            let places = [y, h.qk_norm, h.qk_norm + h.hd as u64 * 4, self.rope, h.q, h.k, h.v, h.ps];
+            self.go(self.p.split, places, nums, [t, (h.nh + 2 * h.nkv) as u32, 1]);
+        }
     }
 
     /// `picks`: the list of index.comp if it chose what to look at, else 0.
     pub fn attn(&self, h: Heads, picks: u64) {
         if let (Some(pipe), 0) = (self.p.shared, h.window) {
-            let nums = [h.nh as u32, h.nkv as u32, picks as u32, (picks >> 32) as u32];
-            return self.go(pipe, [h.q, h.k, h.v, h.att, h.ps], nums, [self.t, h.nkv as u32, 1]);
+            for (b, t) in self.blocks() {
+                let (h, picks) = (h.block(b), picks_of(picks, b));
+                let nums = [h.nh as u32, h.nkv as u32, picks as u32, (picks >> 32) as u32];
+                self.go(pipe, [h.q, h.k, h.v, h.att, h.ps], nums, [t, h.nkv as u32, 1]);
+            }
+            return;
         }
-        self.attn_with(self.p.attn, h, picks, 0);
+        for (b, t) in self.blocks() {
+            self.attn_with(self.p.attn, h.block(b), t, picks_of(picks, b), 0);
+        }
     }
 
-    fn attn_with(&self, pipe: Pipe, h: Heads, more: u64, segs: u32) {
+    fn attn_with(&self, pipe: Pipe, h: Heads, t: u32, more: u64, segs: u32) {
         // one more address follows the numbers in this shader
         let nums = [h.nh as u32, h.nkv as u32, h.hd as u32, h.window, more as u32, (more >> 32) as u32, segs];
-        self.go(pipe, [h.q, h.k, h.v, h.att, h.ps], nums, [self.t, h.nh as u32, 1]);
+        self.go(pipe, [h.q, h.k, h.v, h.att, h.ps], nums, [t, h.nh as u32, 1]);
     }
+}
+
+/// The list of block `b`, if there are lists.
+fn picks_of(picks: u64, b: u64) -> u64 {
+    if picks == 0 { 0 } else { picks + b * PICKS }
 }
 
 /// Attention over a long text: the older part runs on the matrix cores, in
@@ -205,8 +249,8 @@ pub struct Far {
     /// what the second step hands to `rest`, and how many parts per query
     parts: Buf,
     segs: u32,
-    /// how often the two steps have to run, by stretch: for layers that look
-    /// at the whole text, then for those with a window
+    /// how often the two steps have to run, by block of rows and stretch: for
+    /// layers that look at the whole text, then for those with a window
     args: Buf,
     most: usize,
 }
@@ -222,8 +266,9 @@ struct Share {
 }
 
 impl Far {
-    /// None if the GPU or the model cannot do it.  `seen` as in `Pipes::new`.
-    pub fn new(up: &Loader, (nh, nkv, hd): (usize, usize, usize), kv_slots: usize, seen: usize) -> io::Result<Option<Far>> {
+    /// None if the GPU or the model cannot do it.  `seen` as in `Pipes::new`,
+    /// `rows`: those of the widest pass.
+    pub fn new(up: &Loader, (nh, nkv, hd): (usize, usize, usize), kv_slots: usize, seen: usize, rows: usize) -> io::Result<Option<Far>> {
         if !up.far || hd % 64 != 0 || hd > WIDEST_HEAD || nh % nkv != 0 {
             return Ok(None);
         }
@@ -241,7 +286,7 @@ impl Far {
             weights: up.gpu.buffer((Self::weights(nh) + Self::weights(nh) / MAX_ROWS * 2) as u64, Place::Vram)?,
             parts: up.gpu.buffer((segs * Self::part(nh, hd)) as u64, Place::Vram)?,
             segs: segs as u32,
-            args: up.gpu.buffer((2 * most) as u64 * Self::ARGS, Place::VramMapped)?,
+            args: up.gpu.buffer((rows.div_ceil(MAX_ROWS) * 2 * most) as u64 * Self::ARGS, Place::VramMapped)?,
             most,
         }))
     }
@@ -296,16 +341,23 @@ impl Far {
     }
 
     /// Before a pass of `t` rows after `past` positions: writes down how much
-    /// there is to do, and says in how many stretches.  0: nothing for it.
-    pub fn prepare(&self, past: usize, window: usize, t: usize, (nh, nkv, hd): (usize, usize, usize)) -> usize {
+    /// there is to do, and says in how many stretches at most.  0: nothing for
+    /// it.
+    pub fn prepare(&self, past: usize, window: usize, t: usize, heads: (usize, usize, usize)) -> usize {
+        let args = self.args.slice::<[[u32; 4]; 2]>();
+        args.fill([[0; 4]; 2]);
+        let blocks = args.chunks_exact_mut(2 * self.most).zip((0..t).step_by(MAX_ROWS));
+        blocks.map(|(args, b)| self.block(args, past + b, window, (t - b).min(MAX_ROWS), heads)).max().unwrap_or(0)
+    }
+
+    /// The same for one block of rows.
+    fn block(&self, args: &mut [[[u32; 4]; 2]], past: usize, window: usize, t: usize, (nh, nkv, hd): (usize, usize, usize)) -> usize {
         if past < LEAST {
             return 0;
         }
         let share = Self::share(t, (nh, nkv));
-        let args = self.args.slice::<[[u32; 4]; 2]>();
-        args.fill([[0; 4]; 2]);
         let [whole, _] = [0, window].map(|window| {
-            // the first position any row of this pass sees
+            // the first position any row of this block sees
             let from = if window == 0 { 0 } else { (past + 1).saturating_sub(window).next_multiple_of(MAX_ROWS) / SEG * SEG };
             let tiles = (past.saturating_sub(from)) / MAX_ROWS;
             let each = share.segs * SEG / MAX_ROWS;
@@ -322,26 +374,36 @@ impl Far {
 
     /// Takes the place of `Tape::attn`.  `stretches`: from `prepare`.
     pub fn attn(&self, r: &Tape, h: Heads, stretches: usize) {
-        let share = Self::share(r.t as usize, (h.nh, h.nkv));
+        for (b, t) in r.blocks() {
+            if b > 0 {
+                // the blocks share the buffers in between
+                r.g.barrier(r.c);
+            }
+            self.attn_block(r, h.block(b), stretches, b * (2 * self.most) as u64, t);
+        }
+    }
+
+    fn attn_block(&self, r: &Tape, h: Heads, stretches: usize, args: u64, t: u32) {
+        let share = Self::share(t as usize, (h.nh, h.nkv));
         let (tiles, blocks) = (share.segs * SEG / MAX_ROWS, share.groups * share.at_once);
         let tops = self.weights.addr + Self::weights(h.nh) as u64;
         let (first, n) = if h.window == 0 { (0, stretches) } else { (self.most, stretches.min((h.window as usize / SEG + 2).div_ceil(share.segs))) };
         let pick = (share.at_once > 1) as usize;
         let sum = if blocks < Self::MANY { self.sum[pick] } else { self.sum_many };
         if n > 0 {
-            r.go(self.ask, [h.q, self.asked.addr], [h.nh as u32, r.t, blocks as u32], [h.nh as u32, r.t, 1]);
+            r.go(self.ask, [h.q, self.asked.addr], [h.nh as u32, t, blocks as u32], [h.nh as u32, t, 1]);
             r.g.barrier(r.c);
         }
         for i in 0..n {
-            let nums = [h.nh as u32, h.nkv as u32, h.window, r.t, (i * share.segs) as u32, tiles as u32, blocks as u32];
-            let at = (first + i) as u64 * Self::ARGS;
+            let nums = [h.nh as u32, h.nkv as u32, h.window, t, (i * share.segs) as u32, tiles as u32, blocks as u32];
+            let at = (args + (first + i) as u64) * Self::ARGS;
             r.g.dispatch_from(r.c, self.score[pick], [self.asked.addr, h.k, self.weights.addr, tops, h.ps], nums, &self.args, at);
             r.g.barrier(r.c);
             let [a, b, c, d, e, f, g] = nums;
             r.g.dispatch_from(r.c, sum, [h.v, self.weights.addr, tops, self.parts.addr, h.ps], [a, b, c, d, e, f, g, self.segs], &self.args, at + 16);
             r.g.barrier(r.c);
         }
-        r.attn_with(self.rest, h, self.parts.addr, self.segs);
+        r.attn_with(self.rest, h, t, self.parts.addr, self.segs);
     }
 }
 

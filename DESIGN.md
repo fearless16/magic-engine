@@ -44,7 +44,7 @@ A module only uses the ones above it in this table. The order is the order of th
 
 1. `server` or `talk` reads the messages. Every connection has a thread of its own, up to 64; pictures are opened there, one at a time.
 2. `chat` writes the messages the way the model's own template does and turns them into tokens. That needs only `Words`, not the GPU. After it the GPU belongs to whoever holds the lock on the `Session`, so answers are made one after another. What a person typed is never read as a control token.
-3. `Decoder::read` compares them with the text the model already knows and with the parked ones. `choose` takes the one that saves the most reading, and has the present text parked first if 1024 or more of its tokens would be lost. Then it cuts back to where they differ and reads the rest, 64 rows per pass. How much may be parked says `mem::parked`. A chat on the disk is taken if it saves 1024 tokens more than any text in memory; one that turns out broken is deleted and its text read anew.
+3. `Decoder::read` compares them with the text the model already knows and with the parked ones. `choose` takes the one that saves the most reading, and has the present text parked first if 1024 or more of its tokens would be lost. Then it cuts back to where they differ and reads the rest, up to 512 rows per pass ("Reading a prompt" below). How much may be parked says `mem::parked`. A chat on the disk is taken if it saves 1024 tokens more than any text in memory; one that turns out broken is deleted and its text read anew.
 4. Then in turns: guess a tree, check it in one pass, keep the branch the model says itself. The token after that branch comes free, so every pass yields at least one.
 5. `voice` turns tokens into text, thoughts and tool calls, and the caller sends them on. In the server a second thread per answer (`attend`) owns the connection: it writes, breaks a long silence and notices a client that is gone. The decoder asks between passes if anybody still waits.
 
@@ -59,12 +59,21 @@ Steps of one turn run after each other: first the guesses, then the pass. The CP
 - **The head comes last.** It is written new, brought to the disk and renamed. Before a row that the old head names is written over, that head is removed. So a process that is killed leaves the old chat, the new one, or none, never a mixed one.
 - **The key** is a hash of the context, of the program and of path, length and time of the model files. After a new build the old chats fit no more and are the first to go when room is needed (`mem::disk`, setting `keep`).
 
+## Reading a prompt
+
+A pass that only reads text has up to `WIDE_ROWS` (512) rows; one that checks guesses has at most `MAX_ROWS` (64). `Model::widest` says how many the next pass may have, and `feed_while` cuts the prompt.
+
+- **A wide pass is a chain that stays.** No trees, no answers but the last: the rest of the prompt that fits into 64 rows is read by an ordinary pass, and that one has the output head.
+- **Layer by layer, blocks of 64 rows.** Matrices, norms and gates take all rows at once. Whatever looks at the text (attention, delta nets, n-grams, the index) runs block after block, each with a `Pass` of its own that counts the blocks before it as text. So these kernels know nothing of wide passes.
+- **The same bits.** A row says the same in a pass of 512 as in one of 64. `a_prompt_read_without_answers_leaves_the_same` compares answers, drafts and states.
+- **Experts get only their rows** (`crowd.comp`). In a narrow pass every expert that is needed calculates all rows. With 512 rows nearly all experts are needed, so the rows are gathered per expert, in batches of 16, and each batch is one run of the matrix.
+
 ## Matrices on the GPU
 
 Most of a pass is reading weights (63% of a guessed Qwen4 pass, measured before the last change to the kernels), so the best possible time of a matrix is its bytes / 630 GB/s. What it takes to get near that:
 
 - **Weights stay packed** as they are in the file and are unpacked in registers. 64 rows are interleaved word by word, so each lane reads its own row (`interleave` in `weights.rs`).
-- **Two kernels.** `matmul_f16.comp` runs on the matrix cores. `matmul.glsl` uses dot products. It does Q8_0 of the dense models, and Q4_K on a GPU without matrix cores or with a driver that spreads matrices in another way; `owner.comp` asks the driver at start. The other weight types, and Qwen4 as a whole, need the matrix cores.
+- **Three kernels.** `matmul_f16.comp` runs on the matrix cores. `matmul_wide.comp` does the same for passes of more than 64 rows, bit for bit, with more rows per workgroup and the address of each block of weights worked out once. `matmul.glsl` uses dot products. It does Q8_0 of the dense models, and Q4_K on a GPU without matrix cores or with a driver that spreads matrices in another way; `owner.comp` asks the driver at start. The other weight types, and Qwen4 as a whole, need the matrix cores.
 - **One rule shares out the work** (`waves` and `Mat::teams` in `gpu/mat.rs`), for every matrix and weight type. A workgroup never leaves its compute unit, so it takes only 16 weight rows, and a matrix with few rows still reaches all 64 units. If that keeps fewer than 2400 subgroups busy, the subgroups of a workgroup share the columns.
 - **The rule looks at the matrix only**, never at the number of rows in a pass. Otherwise sums would be rounded differently with and without guesses, and guessing could change the text.
 

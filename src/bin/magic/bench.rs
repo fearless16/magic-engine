@@ -463,7 +463,8 @@ pub fn long(mut s: Session, file: &str) -> io::Result<()> {
     let depths = (0..).map(|i| 2000usize << i).take_while(|&n| n < ids.len()).collect::<Vec<_>>();
     for depth in depths.into_iter().chain([ids.len()]) {
         let t = Instant::now();
-        s.dec.model.feed(&ids[done..depth], Sampling::default())?;
+        // as a prompt is read: only the last answer counts
+        s.dec.model.feed_while(&ids[done..depth], Sampling::default(), false, &|_| true)?;
         let read = (depth - done) as f64 / t.elapsed().as_secs_f64();
         let whole: Prompt = ids[..depth].to_vec().into();
         let most = s.dec.guesses;
@@ -481,7 +482,17 @@ pub fn long(mut s: Session, file: &str) -> io::Result<()> {
         println!("{depth:>8}{read:>8.0} t/s{:>11.1} ms{:>8.0} t/s{:>8.0} t/s{:>16.2}", s.dec.pass_ms(MAX_ROWS)?, plain.speed(), fast.speed(), fast.per_pass());
         done = depth;
     }
-    println!("where a {MAX_ROWS}-row pass goes after {done} tokens:");
+    // what the parts above lose at each end counts here once, as for a prompt
+    s.dec.model.truncate(0)?;
+    let t = Instant::now();
+    s.dec.model.feed_while(&ids, Sampling::default(), false, &|_| true)?;
+    println!("{:>8}{:>8.0} t/s in one go", ids.len(), ids.len() as f64 / t.elapsed().as_secs_f64());
+    let widest = s.dec.model.widest();
+    if widest > MAX_ROWS {
+        println!("where a {widest}-row pass goes after {done} tokens:");
+        steps(&s, widest)?;
+    }
+    println!("where a {MAX_ROWS}-row pass goes there:");
     steps(&s, MAX_ROWS)?;
     println!("where a 1-row pass goes there:");
     s.dec.pass_ms(1)?;

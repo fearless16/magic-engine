@@ -1,0 +1,48 @@
+#version 460
+// The rows of a pass with more than 64 of them on their way through the experts.
+// MODE 0: copies a row to where the experts it chose read it.  One workgroup per
+//         row.
+// MODE 1: silu(gate) * up of one expert for one row, as the input of its second
+//         matrix.  One per (row, choice).
+// MODE 2: the results of a row's experts, by their shares.  One per row.
+#extension GL_GOOGLE_include_directive : require
+#define WAVES
+#include "common.glsl"
+#include "half.glsl"
+#include "crowd.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint K = 8; // experts per row
+layout(push_constant, scalar) uniform P {
+    F32 y; F32 shared_; Crowd plan; F16x2 x; OutF16x2 h; RwF32 o;
+    uint n;
+    uint wide; // columns of what is written to `h`, zeros from n on
+} p;
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
+    if (MODE == 0) {
+        for (uint i = me * 2; i < p.n; i += LANES_ALL * 2) {
+            const f16vec2 v = p.x.v[tile(t, i, p.n)];
+            [[unroll]] for (uint k = 0; k < K; k++) p.h.v[tile(p.plan.slot[t * K + k], i, p.n)] = v;
+        }
+        return;
+    }
+    if (MODE == 1) {
+        const uint slot = p.plan.slot[t * K + gl_WorkGroupID.y], at = slot * 2 * p.n;
+        for (uint i = me * 2; i < p.wide; i += LANES_ALL * 2) {
+            if (i >= p.n) {
+                p.h.v[tile(slot, i, p.wide)] = f16vec2(0.0);
+                continue;
+            }
+            const vec2 g = vec2(p.y.v[at + i], p.y.v[at + i + 1]), u = vec2(p.y.v[at + p.n + i], p.y.v[at + p.n + i + 1]);
+            p.h.v[tile(slot, i, p.wide)] = f16vec2(g / (1.0 + exp(-g)) * u);
+        }
+        return;
+    }
+    for (uint i = me; i < p.n; i += LANES_ALL) {
+        precise float a = p.shared_.v[t * p.n + i] * p.plan.common_[t];
+        [[unroll]] for (uint k = 0; k < K; k++) a = fma(p.plan.share[t * K + k], p.y.v[p.plan.slot[t * K + k] * p.n + i], a);
+        p.o.v[t * p.n + i] = a;
+    }
+}

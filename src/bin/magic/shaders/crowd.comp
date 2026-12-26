@@ -1,0 +1,52 @@
+#version 460
+// route.comp for a pass with more than 64 rows, see crowd.glsl.
+// MODE 0: the K best experts of a row and their shares.  One workgroup per row.
+// MODE 1: which experts the pass needs, and the batches.  One workgroup.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "experts.glsl"
+#include "crowd.glsl"
+layout(constant_id = 0) const uint MODE = 0;
+layout(constant_id = 1) const uint K = 8;
+layout(constant_id = 2) const uint PARTS = 4; // 64 experts each
+layout(push_constant, scalar) uniform P {
+    F32 y; Crowd plan; RwPlan few; uint64_t home1; uint64_t home2;
+    uint n; uint stride; uint rows; uint g1; uint g2; uint each1; uint each2;
+} p;
+shared uint count[PARTS * 64];
+#include "choice.glsl"
+
+void main() {
+    if (MODE == 0) {
+        choice(gl_WorkGroupID.x);
+        return;
+    }
+    const uint lane = gl_SubgroupInvocationID;
+    [[unroll]] for (uint i = lane; i < PARTS * 64; i += 64) count[i] = 0;
+    barrier();
+    for (uint i = lane; i < p.rows * K; i += 64) atomicAdd(count[p.plan.id[i]], 1);
+    barrier();
+    // number the experts that are needed, in order, and their batches
+    uint n = 0, batches = 0;
+    [[unroll]] for (uint i = 0; i < PARTS; i++) {
+        const uint e = i * 64 + lane, need = min(count[e], 1), own = (count[e] + 15) / 16;
+        const uint z = n + subgroupExclusiveAdd(need), first = batches + subgroupExclusiveAdd(own);
+        n += subgroupAdd(need);
+        batches += subgroupAdd(own);
+        if (need == 1) {
+            p.few.experts[z] = e;
+            p.few.at[z] = p.home1 + uint64_t(e) * p.each1;
+            p.few.at[512 + z] = p.home2 + uint64_t(e) * p.each2;
+        }
+        for (uint j = 0; j < own; j++) p.plan.of[first + j] = z;
+        count[e] = first * 16;
+    }
+    if (lane == 0) {
+        p.few.args[2] = n; // for hold.comp
+        p.plan.args[0] = 1; p.plan.args[1] = p.g1; p.plan.args[2] = batches;
+        p.plan.args[4] = 1; p.plan.args[5] = p.g2; p.plan.args[6] = batches;
+    }
+    barrier();
+    // which row of a batch it gets does not change what a row is told
+    for (uint i = lane; i < p.rows * K; i += 64) p.plan.slot[i] = atomicAdd(count[p.plan.id[i]], 1);
+}

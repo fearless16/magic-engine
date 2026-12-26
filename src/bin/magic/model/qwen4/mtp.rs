@@ -9,7 +9,7 @@ use super::{Before, Layer, Qwen4, Sizes};
 use crate::gpu::{Buf, Cmd, Finder, Gpu, Input, Mat, Pass, Pipe, Pipes, Place, Tape, WRITE, spv};
 use crate::guess::{TOP, Tree, chances};
 use crate::model::Recorded;
-use crate::rows::{MAX_ROWS, ROOT, Sampling};
+use crate::rows::{MAX_ROWS, ROOT, Sampling, WIDE_ROWS};
 
 /// Rows the guesser takes per step, and steps.
 pub const FAN: usize = 4;
@@ -62,13 +62,19 @@ pub struct Guesser {
 }
 
 impl Guesser {
+    /// Bytes that being shown more than `MAX_ROWS` rows at once takes: `e`, `h`
+    /// and `x`.
+    pub fn wide(s: &Sizes) -> u64 {
+        ((WIDE_ROWS - MAX_ROWS) * s.d * 4 * (1 + 2 * s.streams)) as u64
+    }
+
     /// It is layer number `l` of the file.
     pub fn load(from: &mut Parts, gpu: &Gpu, s: &Sizes, l: usize, kv_slots: usize, find: Finder) -> io::Result<Guesser> {
         let n = |t: &str| format!("blk.{l}.{t}.weight");
         let body = from.full(l)?;
         let mut gains = from.src.vector(&n("nextn.enorm"), s.d)?;
         gains.extend(from.src.vector(&n("nextn.hnorm"), s.streams * s.d)?);
-        let r = MAX_ROWS;
+        let r = WIDE_ROWS;
         let mapped = |n: usize| gpu.buffer((n * 4) as u64, Place::VramMapped);
         let vram = |n: usize| gpu.buffer(n as u64, Place::Vram);
         let last = if s.streams == 1 {
@@ -87,7 +93,7 @@ impl Guesser {
             from: mapped(r)?,
             h: vram(r * s.streams * 2 * s.d * 2)?,
             x: vram(r * s.streams * s.d * 4)?,
-            pass: Pass::new(gpu, kv_slots)?,
+            pass: Pass::wide(gpu, kv_slots, WIDE_ROWS)?,
             cmds: Recorded::new(),
             due: Vec::new(),
             shown: true,
@@ -158,19 +164,25 @@ impl Qwen4 {
     }
 
     /// Shows the guesser the rows that became text since its last turn; `next`
-    /// is the token after the text.  Returns how many there were.
+    /// is the token after the text.  Returns how many there were in its last
+    /// pass: it takes `WIDE_ROWS` at a time.
     pub fn catch_up(&self, g: &mut Guesser, next: u32, say: bool) -> io::Result<usize> {
-        let t = g.due.len();
-        let past = self.text.len() - t;
-        let rows: Vec<(usize, u32)> = (0..t).map(|i| (if i == 0 { ROOT } else { i - 1 }, self.slots.at(past + i))).collect();
-        g.pass.write(past, Sampling::default(), (1.0, 0.0), &rows);
-        for (i, &row) in g.due.iter().enumerate() {
-            let place = past + i + 1;
-            self.ask(g, i, row, (place, self.text.get(place).copied().unwrap_or(next)))?;
+        let due = g.due.clone();
+        let mut past = self.text.len() - due.len();
+        let mut last = 0;
+        for rows in due.chunks(WIDE_ROWS) {
+            g.pass.chain(past, &(past..past + rows.len()).map(|i| self.slots.at(i)).collect::<Vec<_>>());
+            for (i, &row) in rows.iter().enumerate() {
+                let place = past + i + 1;
+                self.ask(g, i, row, (place, self.text.get(place).copied().unwrap_or(next)))?;
+            }
+            let say = say && past + rows.len() == self.text.len();
+            self.run_guess(g, Kind { rows: rows.len(), own: false, say, long: 0 }, past)?;
+            past += rows.len();
+            last = rows.len();
         }
-        self.run_guess(g, Kind { rows: t, own: false, say, long: 0 }, past)?;
         g.shown = true;
-        Ok(t)
+        Ok(last)
     }
 
     /// `past`: committed positions of its pass; `kind.long` follows from it.

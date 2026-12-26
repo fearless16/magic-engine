@@ -6,6 +6,10 @@ use std::time::Instant;
 
 /// Rows one pass takes at most; fixed in the shaders.
 pub const MAX_ROWS: usize = 64;
+/// Rows of a pass that only reads a chain which stays: whole blocks of
+/// `MAX_ROWS`.  The matrices take them all at once; what looks at the text goes
+/// block by block, as if they were passes that follow each other.
+pub const WIDE_ROWS: usize = 8 * MAX_ROWS;
 /// Parent of a row that follows the committed text directly.
 pub const ROOT: usize = usize::MAX;
 

@@ -51,7 +51,7 @@ A second chat or a sub-agent must not throw away what was read of a long one:
     - [x] a. `Slots` as numbers and back, `mem::disk`, `model/kept.rs`: head and folder, without GPU. Check: any cut or changed byte of a head is refused; the oldest go first, never the wanted one
     - [x] b1. Rows to the files and back. Every slot of the file has a tag, the hash of the text up to its row, so one rule covers growing, cutting, windows and interruptions: a row is written if the tag differs. One file per set of slots. Check: GPU buffers against plain arrays through any order of growing, cutting, interrupting, and a copy of the folder at every point where the process could be killed
     - [x] b2. Snapshots, by the same tags. The same check
-    - [x] c. Hybrid models. Check: g on both of them. The finer one, `a_kept_text_reads_the_same` with the drafts compared too, is written but was never run: it needs a model and a long time
+    - [x] c. Hybrid models. Check: g on both of them. The finer one, `a_kept_text_reads_the_same`, compares every answer and the drafts to the bit, each half in a process of its own. *Measured* 2026-12-26 on Qwen4 and RVN: all the same
     - [x] d. Dense models. Check: g on three of them
     - [x] e. `Decoder::read` takes a kept chat if that saves 1024 tokens more than any text in memory; a broken one costs a new reading, never an error. Both tests go red with that line broken
     - [x] f. The server keeps the present text 2 s after an answer and stops at once when a request comes; setting `keep` (GB, 30; 0: none)
@@ -219,7 +219,10 @@ Going on with a text of code, 150 tokens, greedy, one text per length, all *meas
 
 Guessing changed none of these texts. The older part of the text is read on the matrix cores (`attn_cm.comp`): 64 rows after 12000 tokens take 0.27 ms per layer instead of 2.2.
 
-- [ ] Reading a prompt is still 1.2x (Glimmer) to 2.1x (0.6B) slower than llama.cpp. It reads 512 rows per pass, we read 64
+- [x] Reading a prompt in passes of 512 rows (E71). *Measured* over 8,000 tokens, llama.cpp / ours: Qwen3.8-27B 910 / 1,388, RVN 1,210 / 1,453, Glimmer 1,276 / 1,436, Qwen4 3,723 / 4,025 (all experts on the GPU, 9,510 tokens in one go)
+- [ ] Still slower than llama.cpp at reading: the 0.6B (about 2x), where llama.cpp reads 25,298 tok/s. Qwen4 at a context of 153,600, with 244 of 256 experts on the GPU, is level with it: 3,775 against 3,723. Attention goes in blocks of 64 rows and costs as much per row as before: 120 of 400 ms on Glimmer, 40 of about 52 on the 0.6B
+- [ ] Short prompts, such as the next turn of a chat: the last 64 rows or fewer have a pass of their own, because only it says an answer (32 ms on Qwen4, where 64 more rows in a wide pass cost about 14), and the first pass still waits 19 ms for the n-gram table, one read per row. Asking a wide pass for the answer of its last row, and mapping the file, would take most of both (*projected*)
+- [ ] `mem::ram` does not see what Windows may still promise (commit limit). With another program holding much of it, Qwen4 loads without snapshots or not at all, instead of holding fewer experts (*measured*, E71)
 
 ## 1b. Qwen4-35B-A3B on our engine: done (2026-12-23)
 
@@ -419,7 +422,7 @@ Quality and speed (*measured* 2026-12-24):
 - [x] PNG, JPEG, GIF, BMP, WebP; resizing equal to the reference bit for bit. The server fetches nothing from the web
 - [x] Encoder for `qwen3vl_merger`
 - [x] Picture vectors, 2D positions and the picture's key in `Model` and `Decoder`: two pictures with the same words are not taken for each other
-- [ ] Read long prompts in wider passes. This is where we lose to llama.cpp, with pictures and without. Budget first. 128 rows were *projected* at 1.6x; the kernel, *measured* in E53, gives at most 1.15x on the matrices of the 27B models. Open only for Qwen4 (experts, not measured) and the 0.6B; the number 64 stands in `common.glsl`, `past.glsl`, `experts.glsl`, `matmul_f16.comp`, `streams.comp` and in the strides of `attn`, `index`, `delta` and `route`. The first expert matrix calculates all rows for every expert that any row needs, so gather the rows per expert in the same step
+- [x] Read long prompts in wider passes: E71, section 1 above. Not measured with pictures in the prompt
 - [ ] Vision for `muse-glimmer-1.5`: 50 layers, windows of 32 x 32 patches, every 4th and the last see all, Q4_1/Q8_0/BF16 weights, 1.7 GB, Lanczos. Its text model takes ordinary positions between `<|image_start|>` and `<|image_end|>` and norms picture vectors as it norms tokens
 - [ ] Load the vision file with the first picture only. Now it takes 1.2 GB from the start
 

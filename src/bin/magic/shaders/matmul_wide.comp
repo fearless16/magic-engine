@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#define WAVES
+#include "common.glsl"
+// matmul_f16.comp for passes of more than 64 rows, bit for bit the same.  With
+// that many rows there is work for the whole GPU however small the matrix, so
+// one subgroup takes all columns: the stretches that several subgroups share
+// there come one after the other here, and are added up in the same order.
+//
+// The driver works out the address of every load anew.  Pointers to the start
+// of a super-block, made once, are what makes this faster than the other one.
+layout(constant_id = 0) const uint NT = 64;   // rows of x: 64 or 128
+layout(constant_id = 1) const uint TEAMS = 1; // times 16 weight rows
+layout(constant_id = 2) const uint STRETCHES = 1;
+layout(constant_id = 4) const uint TYPE = 0;  // see kinds.glsl
+
+layout(push_constant, scalar) uniform P {
+    U32x4 w; U32 unused1; F16 x; U32 unused2; RwF32 y;
+    uint nb; uint rows; uint stride; uint groups; uint unused3;
+} p;
+
+const uint BATCHES = NT / 16;
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#include "kinds.glsl"
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, row = lane & 15;
+    const uint low = gl_WorkGroupID.y * 16 * TEAMS; // first weight row
+    const uint xt = gl_WorkGroupID.x * BATCHES;
+    const uint units = p.nb / 8; // super-blocks of 256 columns
+    const uint per = (units + STRETCHES - 1) / STRETCHES;
+    MC sum[TEAMS * BATCHES];
+    [[dont_unroll]] for (uint stretch = 0; stretch < STRETCHES; stretch++) {
+        MC c[TEAMS * BATCHES];
+        [[unroll]] for (uint j = 0; j < TEAMS * BATCHES; j++) c[j] = MC(0.0);
+        const uint last = min(units, (stretch + 1) * per);
+        for (uint u = stretch * per; u < last; u++) {
+            F16 x[BATCHES];
+            [[unroll]] for (uint j = 0; j < BATCHES; j++)
+                x[j] = F16(uint64_t(p.x) + uint64_t((xt + j) * units + u) * (16 * 256 * 2));
+            U32x4 w = U32x4(uint64_t(p.w) + uint64_t(((low / 64 * units + u) * 4 + low % 64 / 16) * UNIT) * 16);
+            uvec4 heads[TEAMS];
+            uint scales[TEAMS];
+            [[unroll]] for (uint a = 0; a < TEAMS; a++) {
+                const uint at = a * UNIT;
+                heads[a] = uvec4(0);
+                scales[a] = 0;
+                if (TYPE == IQ4XS || TYPE == Q2) {
+                    const uvec4 two = w.v[at + row / 2];
+                    heads[a] = uvec4((row & 1) == 0 ? two.xy : two.zw, 0, 0);
+                } else if (TYPE != F16_) {
+                    heads[a] = w.v[at + row];
+                }
+                if (TYPE == Q6K) scales[a] = w.v[at + 16 + row / 8][row % 8 / 2] >> (row % 2 * 16);
+            }
+            [[unroll]] for (uint q = 0; q < 4; q++) {
+                uvec4 word[TEAMS], more[TEAMS], plain[TEAMS * 4];
+                [[unroll]] for (uint a = 0; a < TEAMS; a++) {
+                    const uint from = a * UNIT + HEAD;
+                    word[a] = more[a] = uvec4(0);
+                    if (TYPE != Q2 && TYPE != F16_) word[a] = w.v[from + (TYPE == Q8 ? q * 64 : q * 32) + lane];
+                    if (TYPE == Q8) more[a] = w.v[from + q * 64 + 32 + lane];
+                    if (TYPE == Q5K) more[a] = w.v[from + 128 + lane];
+                    if (TYPE == Q6K) more[a] = w.v[from + 128 + q / 2 * 32 + lane];
+                    if (TYPE == Q2) more[a] = w.v[from + q / 2 * 32 + lane];
+                    if (TYPE == F16_) [[unroll]] for (uint k = 0; k < 4; k++) plain[a * 4 + k] = w.v[from + (q * 4 + k) * 32 + lane];
+                }
+                [[unroll]] for (uint k = 0; k < 4; k++) {
+                    MB b[BATCHES];
+                    [[unroll]] for (uint j = 0; j < BATCHES; j++)
+                        coopMatLoad(b[j], x[j].v, (q * 4 + k) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint a = 0; a < TEAMS; a++) {
+                        h = heads[a];
+                        d = scales[a];
+                        f16vec2 s = f16vec2(1.0hf, 0.0hf);
+                        if (TYPE != F16_) s = scale_of(q * 4 + k);
+                        MA m;
+                        if (TYPE == F16_) {
+                            [[unroll]] for (uint e = 0; e < 8; e++) m[e] = unpackFloat2x16(plain[a * 4 + k][e / 2])[e % 2];
+                        } else if (TYPE == Q8) {
+                            const uvec4 all = k < 2 ? word[a] : more[a];
+                            const uvec2 two = (k & 1) == 0 ? all.xy : all.zw;
+                            [[unroll]] for (uint e = 0; e < 8; e++)
+                                m[e] = float16_t(bitfieldExtract(int(two[e / 4]), int(e % 4 * 8), 8)) * s.x;
+                        } else {
+                            [[unroll]] for (uint e = 0; e < 4; e++) {
+                                const f16vec2 v = fma(pair_of(word[a][k], more[a], q, k, e), s.xx, s.yy);
+                                m[e * 2] = v.x;
+                                m[e * 2 + 1] = v.y;
+                            }
+                        }
+                        [[unroll]] for (uint j = 0; j < BATCHES; j++) c[a * BATCHES + j] = coopMatMulAdd(m, b[j], c[a * BATCHES + j]);
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint j = 0; j < TEAMS * BATCHES; j++) {
+            if (stretch == 0) sum[j] = c[j];
+            else sum[j] = sum[j] + c[j];
+        }
+    }
+    [[unroll]] for (uint a = 0; a < TEAMS; a++) [[unroll]] for (uint j = 0; j < BATCHES; j++)
+        coopMatStore(sum[a * BATCHES + j], p.y.v, (xt + j) * 16 * p.stride + low + a * 16, p.stride, gl_CooperativeMatrixLayoutColumnMajor);
+}

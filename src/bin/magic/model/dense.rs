@@ -12,7 +12,7 @@ use crate::gpu::{ADD, Acts, Answers, Buf, Cmd, Far, Gpu, Heads, Input, Loader, M
 use crate::guess::{Draft, Lattice};
 use crate::loader::gguf::GgufFileIndex;
 use crate::mem;
-use crate::rows::{MAX_ROWS, Said, Sampling};
+use crate::rows::{MAX_ROWS, Said, Sampling, WIDE_ROWS};
 use crate::weights::{Kind, Raw, Source, invalid};
 
 pub const FAMILY: Family = Family { names: &["qwen3", "muse-glimmer"], supports, sees: false, own_layer: false, load: |p| Ok(Box::new(Dense::load(p)?)) };
@@ -114,6 +114,11 @@ fn replaces(near: &Slots, text: &[u32], old: &[u32]) -> bool {
     text.starts_with(old) && cut_to(near, text.len(), old.len()) == old.len()
 }
 
+/// What a recorded pass depends on: its rows, whether it says what comes next,
+/// and in how many stretches the matrix cores read the older part of the text
+/// (`reach_far`).
+type Shaped = (usize, bool, usize);
+
 struct Dense {
     gpu: Gpu,
     shape: Shape,
@@ -125,8 +130,7 @@ struct Dense {
     p: Pipes,
     w: Work,
     answers: Answers,
-    /// by rows and `long` of `record`
-    cmds: Recorded<(usize, usize)>,
+    cmds: Recorded<Shaped>,
     long: Option<Far>,
     text: Vec<u32>,
     /// for layers that look at the whole text
@@ -176,21 +180,25 @@ impl Dense {
         let each = (s.nkv * s.hd * 2 * 2) as u64;
         let near_layers = windows.iter().filter(|&&w| w > 0).count() as u64;
         let mut near_each = near_layers * each;
-        // the rotation and two lists of slots
-        let mut far_each = (s.layers as u64 - near_layers) * each + s.hd as u64 * 4 + 12 + Far::each(s.nh, s.hd);
+        // the rotation, the slots, and two lists of them for every block of rows
+        let mut far_each = (s.layers as u64 - near_layers) * each + s.hd as u64 * 4 + 4 * (1 + 2 * WIDE_ROWS / MAX_ROWS) as u64 + Far::each(s.nh, s.hd);
         let mut need = src.size(None) + (256 << 20) + Far::work(s.nh, s.hd);
         if let Some(d) = &plan.drafter {
             need += std::fs::metadata(d)?.len() + (256 << 20);
             let (w, bytes) = Flash::cache(d)?;
             *(if w > 0 && w <= window { &mut near_each } else { &mut far_each }) += bytes;
         }
-        need += near_each * (window + BACK) as u64;
+        need += near_each * (window + BACK + WIDE_ROWS) as u64;
+        let widest = s.d.max(s.nh * s.hd).max(s.ffn) as u64;
+        let wide_y = ((2 * s.nh + 2 * s.nkv) * s.hd).max(2 * s.ffn).max(s.d) as u64;
+        // what `Work` takes for more rows than one block
+        need += (WIDE_ROWS - MAX_ROWS) as u64 * (4 * (s.d as u64 + wide_y + 2 * (s.nh * s.hd) as u64) + widest * if s.gated { 13 } else { 5 } / 4);
         let longest = src.int("context_length").unwrap_or(mem::USUAL);
         let (ctx, _) = mem::context(gpu.vram_free(), (0, 0), need, far_each, plan.ctx, longest, &[])?;
         mem::report(plan.ctx, ctx, longest, None);
         let kv_slots = ctx + MAX_ROWS;
         let near_keep = if window == 0 { 0 } else { ctx.min(window + BACK) };
-        let near_slots = near_keep + MAX_ROWS;
+        let near_slots = near_keep + WIDE_ROWS;
         let kv_bytes = |window: u32| (if window > 0 { near_slots } else { kv_slots }) as u64 * each / 2;
 
         let mut up = Loader::new(&gpu)?;
@@ -234,7 +242,8 @@ impl Dense {
 
         let seen = kv_slots.min(STRETCH);
         let mut p = Pipes::new(&gpu, seen, false)?;
-        let long = Far::new(&up, (s.nh, s.nkv, s.hd), kv_slots, seen)?;
+        p.widest = WIDE_ROWS;
+        let long = Far::new(&up, (s.nh, s.nkv, s.hd), kv_slots, seen, WIDE_ROWS)?;
         let answers = Answers::new(&gpu, &mut p, &head)?;
         let into_x = if s.gated { WRITE } else { ADD };
         for l in &layers {
@@ -249,10 +258,9 @@ impl Dense {
 
         let host = Host { layers: s.layers, d: s.d, nh: s.nh, hd: s.hd, vocab: s.vocab, eps: s.eps, theta: s.theta, head: &head, kv_slots, near: (window as u32, near_slots) };
         let flash = plan.drafter.as_ref().map(|d| Flash::load(d, &mut up, &mut p, &host)).transpose()?;
-        let r = MAX_ROWS as u64;
+        let r = WIDE_ROWS as u64;
         let (df, dy) = flash.as_ref().map_or((0, 0), |f| f.widths());
-        let widest = s.d.max(s.nh * s.hd).max(s.ffn).max(df) as u64;
-        let wide_y = ((2 * s.nh + 2 * s.nkv) * s.hd).max(2 * s.ffn).max(s.d).max(dy) as u64;
+        let (widest, wide_y) = (widest.max(df as u64), wide_y.max(dy as u64));
         let v = |n: u64| gpu.buffer(n, Place::Vram);
         let w = Work {
             x: gpu.buffer(r * s.d as u64 * 4, Place::VramMapped)?,
@@ -264,7 +272,7 @@ impl Dense {
             att: v(r * (s.nh * s.hd) as u64 * 4)?,
         };
         let weight_bytes = up.done();
-        let (far_pass, near_pass) = (Pass::new(&gpu, kv_slots)?, Pass::new(&gpu, kv_slots)?);
+        let (far_pass, near_pass) = (Pass::wide(&gpu, kv_slots, WIDE_ROWS)?, Pass::wide(&gpu, kv_slots, WIDE_ROWS)?);
         let copies = gpu.cmd()?;
         Ok(Dense {
             gpu,
@@ -292,9 +300,8 @@ impl Dense {
         })
     }
 
-    /// Records the whole pass for `t` rows.  `long`: in how many stretches the matrix cores read the older part of
-    /// the text (`reach_far`).
-    fn record(&self, (t, long): (usize, usize), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
+    /// Records the whole pass.
+    fn record(&self, (t, says, long): Shaped, stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
         let (g, s, desk) = (&self.gpu, &self.shape, self.w.desk());
         let Desk { x: xs, y: ys, to, .. } = desk;
         let c = g.cmd()?;
@@ -321,9 +328,14 @@ impl Dense {
                 (true, _) => Turn::Neighbours,
             };
             let ps = if l.window > 0 { &self.near_pass } else { &self.far_pass }.addr();
-            let h = Heads { nh: s.nh, nkv: s.nkv, hd: s.hd, window: l.window, turn, qk_norm: nrm(2 * d), q: desk.q, att: desk.att, k: l.k.addr, v: l.v.addr, ps };
+            let h = Heads { nh: s.nh, nkv: s.nkv, hd: s.hd, window: l.window, turn, qk_norm: nrm(2 * d), q: desk.q, att: desk.att, k: l.k.addr, v: l.v.addr, ps, next: self.far_pass.next() };
             r.split(ys, wide, h);
             r.mark("split heads");
+            if !says && i + 1 == self.layers.len() {
+                // later rows look at what is in the caches now, and nobody
+                // looks at the rest
+                break;
+            }
             match &self.long {
                 Some(far) if long > 0 => far.attn(&r, h, long),
                 _ => r.attn(h, 0),
@@ -357,11 +369,13 @@ impl Dense {
                 r.mark("quant");
             }
         }
-        if !s.gated {
+        if says && !s.gated {
             r.input(&self.head, Acts::Normed, Quant { gain: self.out_norm.addr, ..x }, to);
             r.mark("quant");
         }
-        self.answers.record(&mut r, &self.head, to);
+        if says {
+            self.answers.record(&mut r, &self.head, to);
+        }
         if let Some(f) = &self.flash {
             f.inject(&mut r, desk, if f.near { &self.near_pass } else { &self.far_pass }.addr());
         }
@@ -420,6 +434,34 @@ impl Dense {
         }
     }
 
+    /// Runs a pass over `tokens`, whose `Pass` is written.
+    fn run(&self, tokens: &[u32], key: Shaped) -> io::Result<()> {
+        let s = &self.shape;
+        let mut row = vec![0f32; s.d];
+        for (to, &tok) in self.w.x.slice::<f32>().chunks_exact_mut(s.d).zip(tokens) {
+            self.embd.token(tok, &mut row)?;
+            if s.gated {
+                let mean = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+                let inv = 1.0 / (mean + s.eps).sqrt();
+                row.iter_mut().for_each(|v| *v *= inv);
+            }
+            to.copy_from_slice(&row);
+        }
+        self.gpu.run(&self.cmds[&key])
+    }
+
+    /// Is there room for `t` rows, and which pass do they need?
+    fn ready(&mut self, t: usize, says: bool) -> io::Result<Shaped> {
+        if self.text.len() + t > self.ctx {
+            return Err(io::Error::other("context is full"));
+        }
+        let key = (t, says, self.reach_far(t));
+        if !self.cmds.contains_key(&key) {
+            self.cmds.insert(key, self.record(key, None)?);
+        }
+        Ok(key)
+    }
+
     /// Before a pass of `t` rows: tells the matrix cores how much of the text
     /// they have to read, and says in how many stretches.
     fn reach_far(&self, t: usize) -> usize {
@@ -444,31 +486,32 @@ impl Model for Dense {
     fn forward(&mut self, tokens: &[u32], parents: &[usize], sm: Sampling) -> io::Result<Vec<u32>> {
         let t = tokens.len();
         assert!((1..=MAX_ROWS).contains(&t) && parents.len() == t);
-        let past = self.text.len();
-        if past + t > self.ctx {
-            return Err(io::Error::other("context is full"));
-        }
-        let s = &self.shape;
+        let key = self.ready(t, true)?;
+        let (s, past) = (&self.shape, self.text.len());
         self.far_pass.write(past, sm, (s.logit_scale, s.logit_cap), &self.far.rows(parents));
         if self.near.window() > 0 {
             self.near_pass.write(past, sm, (s.logit_scale, s.logit_cap), &self.near.rows(parents));
         }
-        let mut row = vec![0f32; s.d];
-        for (to, &tok) in self.w.x.slice::<f32>().chunks_exact_mut(s.d).zip(tokens) {
-            self.embd.token(tok, &mut row)?;
-            if s.gated {
-                let mean = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
-                let inv = 1.0 / (mean + s.eps).sqrt();
-                row.iter_mut().for_each(|v| *v *= inv);
-            }
-            to.copy_from_slice(&row);
-        }
-        let key = (t, self.reach_far(t));
-        if !self.cmds.contains_key(&key) {
-            self.cmds.insert(key, self.record(key, None)?);
-        }
-        self.gpu.run(&self.cmds[&key])?;
+        self.run(tokens, key)?;
         Ok(self.answers.read(t))
+    }
+
+    fn widest(&self) -> usize {
+        WIDE_ROWS
+    }
+
+    fn swallow(&mut self, tokens: &[u32]) -> io::Result<()> {
+        let t = tokens.len();
+        assert!((1..=WIDE_ROWS).contains(&t));
+        let key = self.ready(t, false)?;
+        for (slots, pass) in [(&self.far, &self.far_pass), (&self.near, &self.near_pass)] {
+            if slots.window() > 0 {
+                pass.chain(self.text.len(), &(0..t).map(|i| slots.of(i)).collect::<Vec<_>>());
+            }
+        }
+        self.run(tokens, key)?;
+        self.commit(tokens, &(0..t).collect::<Vec<_>>());
+        Ok(())
     }
 
     fn list(&self, row: usize) -> &[Said] {
@@ -572,7 +615,7 @@ impl Model for Dense {
     }
 
     fn stamped(&self, t: usize, stamps: &mut Vec<&'static str>) -> io::Result<Cmd> {
-        self.record((t, self.reach_far(t)), Some(stamps))
+        self.record((t, t <= MAX_ROWS, self.reach_far(t)), Some(stamps))
     }
 }
 
@@ -766,6 +809,45 @@ mod tests {
         }
         shelf.free(&m.gpu);
         std::fs::remove_dir_all(&root).expect("the folder");
+    }
+
+    /// Reading a prompt asks only for the answer after its last token.  That
+    /// must leave the same caches as reading with all answers, which takes 64
+    /// rows at a time.  Needs a model: MAGIC_DENSE=<file> and `--ignored`, and
+    /// a drafter in MAGIC_DRAFTER for a model that has one.
+    #[test]
+    #[ignore]
+    fn a_prompt_read_without_answers_leaves_the_same() {
+        let path = std::path::PathBuf::from(std::env::var("MAGIC_DENSE").expect("the model file in MAGIC_DENSE"));
+        let drafter = std::env::var_os("MAGIC_DRAFTER").map(std::path::PathBuf::from);
+        let idx = crate::loader::gguf::scan_gguf(&path).expect("a model file");
+        let mut m = Dense::load(Plan { path, idx, ctx: 10_000, drafter, held: None, eyes: (0, 0) }).expect("a model");
+        let sm = Sampling::default();
+        let text: Vec<u32> = (0..9400).map(|i| 300 + ((i / 7 * 97 + i % 7 * 1013) % 40_000) as u32).collect();
+        let mut run = |all: bool| {
+            m.truncate(0).expect("empty");
+            // a wrong guess first, so that the slots are not simply in order
+            let rows = [text[0], 7, text[1]];
+            m.forward(&rows, &[ROOT, ROOT, 0], sm).expect("a tree");
+            m.commit(&rows, &[0, 2]);
+            let t = std::time::Instant::now();
+            let says = m.feed_while(&text[2..9000], sm, all, &|_| true).expect("read");
+            println!("all answers {all}: {:.0} tokens/s", 8998.0 / t.elapsed().as_secs_f64());
+            assert_eq!(says.len(), if all { 8998 } else { 1 });
+            let draft = m.draft(says[says.len() - 1], sm).expect("draft").map(|d| {
+                let Draft::Lattice(l) = d else { panic!("another kind of draft") };
+                l.steps.iter().map(|s| (s.ids, s.score.map(|r| r.map(f32::to_bits)))).collect::<Vec<_>>()
+            });
+            let next = m.feed(&text[9000..], sm).expect("read");
+            let lists: Vec<_> = (0..next.len() % MAX_ROWS).map(|r| m.list(r).iter().map(|s| (s.token, s.logit.to_bits())).collect::<Vec<_>>()).collect();
+            // what is left of the caches after going back as far as they allow
+            m.truncate(8900).expect("cut");
+            assert_eq!(m.text().len(), 8900);
+            (says[says.len() - 1], draft, next, lists, m.feed(&text[8900..9100], sm).expect("read"))
+        };
+        let (with, without) = (run(true), run(false));
+        assert!(with.3.len() > 10 && with.2.iter().collect::<std::collections::HashSet<_>>().len() > 10, "too little to compare");
+        assert!(with == without, "a prompt read in wide passes leaves something else");
     }
 
     /// Many texts in turn with room for three: the newest stay and the rest is

@@ -20,8 +20,8 @@ mod vk;
 pub use find::Finder;
 pub use mat::{Loader, Mat, Tall};
 pub use pass::{Pass, Slots};
-pub use pipes::{ADD, Acts, FIRST, Pipes, SECOND, STRETCH, WIDEST_HEAD, WRITE};
-pub use tape::{Answers, Far, Heads, Input, Quant, Steps, Tape, Turn, profile};
+pub use pipes::{ADD, Acts, FIRST, FIRST_OF_CROWD, Pipes, SECOND, SECOND_OF_CROWD, STRETCH, WIDEST_HEAD, WRITE};
+pub use tape::{Answers, Far, Heads, Input, PICKS, Quant, Steps, Tape, Turn, profile};
 pub use vk::{Buf, Cmd, Gpu, Pipe, Place};
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ use super::{Copied, Facts, Family, Model, Recorded, Saved, Shelf};
 use crate::gpu::{Answers, Buf, Cmd, Far, Gpu, Mat, Pass, Pipes, Place, Slots, Tall};
 use crate::guess::Draft;
 use crate::mem;
-use crate::rows::{MAX_ROWS, PLACES, ROOT, Said, Sampling, Start, chain, walk};
+use crate::rows::{MAX_ROWS, PLACES, ROOT, Said, Sampling, Start, WIDE_ROWS, chain, walk};
 use crate::vision::{Album, View};
 use crate::weights::{Raw, invalid};
 
@@ -258,6 +258,12 @@ impl Sizes {
         (self.experts + 1).next_multiple_of(64)
     }
 
+    /// Rows that the experts of a pass over a crowd take at most: in batches of
+    /// 16, of which one per expert may not be full.
+    fn crowd(&self) -> usize {
+        WIDE_ROWS * self.used + 16 * self.experts
+    }
+
     /// Columns of the matrix after a feed-forward: whole blocks of 256, zeros
     /// behind the real ones.
     fn wide(&self) -> usize {
@@ -331,11 +337,6 @@ impl Qwen4 {
     /// how much of the text they have to read, and says in how many stretches.
     fn reach_far(&self, past: usize, t: usize) -> usize {
         self.long.as_ref().map_or(0, |far| far.prepare(past, 0, t, (self.s.nh, self.s.nkv, self.s.hd)))
-    }
-
-    /// Slots no kept row needs any more.
-    fn spare(&self, n: usize) -> Vec<u32> {
-        (0..POOL as u32).filter(|s| !self.trail.contains(s)).take(n).collect()
     }
 
     /// Every buffer that keeps something per slot of the `POOL`.
@@ -543,20 +544,41 @@ impl Qwen4 {
 
     /// Writes down which rows of the last pass go into the state, and where
     /// each new row finds the ones before it.  Returns the rows' slots.
-    fn hand_on(&self, parents: &[usize], paths: &[Vec<u32>]) -> Vec<u32> {
-        let own = self.spare(parents.len());
-        assert!(own.len() == parents.len(), "a slot for every row");
-        let ps = self.w.past.slice::<u32>();
-        let new = &self.trail[self.trail.len() - (self.text.len() - self.folded)..];
-        ps[0] = new.len() as u32;
-        ps[KEEP..][..new.len()].copy_from_slice(new);
-        ps[OWN..][..own.len()].copy_from_slice(&own);
-        visits(ps, parents);
-        for (i, path) in paths.iter().enumerate() {
-            let before = path.iter().rev().map(|&r| r | ROW).chain(self.trail.iter().rev().copied()).chain(std::iter::repeat(NONE));
-            ps[BACKS + i * BACK..][..BACK].iter_mut().zip(before).for_each(|(to, from)| *to = from);
+    /// `stay`: the state takes the new rows too.  Then there may be several
+    /// blocks of them, each as a pass after the one before it.
+    fn hand_on(&self, parents: &[usize], paths: &[Vec<u32>], stay: bool) -> Vec<u32> {
+        assert!(stay || parents.len() <= MAX_ROWS, "only a chain that stays goes on over blocks");
+        let mut trail = self.trail.clone();
+        let mut new = self.text.len() - self.folded;
+        let mut all = Vec::with_capacity(parents.len());
+        for (b, (ps, paths)) in self.w.past.slice::<u32>().chunks_exact_mut(PAST_WORDS).zip(paths.chunks(MAX_ROWS)).enumerate() {
+            let own = spare(&trail, paths.len());
+            assert!(own.len() == paths.len(), "a slot for every row");
+            let first = b * MAX_ROWS;
+            let kept = &trail[trail.len() - new..];
+            ps[0] = kept.len() as u32;
+            ps[STAY] = stay as u32;
+            ps[KEEP..][..kept.len()].copy_from_slice(kept);
+            ps[OWN..][..own.len()].copy_from_slice(&own);
+            if b == 0 {
+                visits(ps, &parents[..own.len()]);
+            } else {
+                visits(ps, &chain(own.len()));
+            }
+            for (i, path) in paths.iter().enumerate() {
+                // of a longer chain, the rows of this block
+                let here = &path[first.min(path.len())..];
+                let before = here.iter().rev().map(|&r| (r - first as u32) | ROW).chain(trail.iter().rev().copied()).chain(std::iter::repeat(NONE));
+                ps[BACKS + i * BACK..][..BACK].iter_mut().zip(before).for_each(|(to, from)| *to = from);
+            }
+            all.extend(&own);
+            if stay {
+                trail.extend(own);
+                trail.drain(..trail.len().saturating_sub(BACK));
+                new = 0;
+            }
         }
-        own
+        all
     }
 
     /// What stands at `place`: the token, or its part of a picture.
@@ -610,7 +632,8 @@ impl Qwen4 {
     /// becomes text, so the state takes them too; the caller says so in `folded`.
     fn pass_over(&mut self, tokens: &[u32], parents: &[usize], sm: Option<Sampling>, stay: bool) -> io::Result<()> {
         let t = tokens.len();
-        assert!((1..=MAX_ROWS).contains(&t) && parents.len() == t);
+        let train = t > MAX_ROWS;
+        assert!((1..=WIDE_ROWS).contains(&t) && parents.len() == t && (stay && sm.is_none() || !train));
         let past = self.text.len();
         if past + t > self.ctx {
             return Err(io::Error::other("context is full"));
@@ -623,14 +646,17 @@ impl Qwen4 {
             self.guesser = Some(g);
             seen?;
         }
-        self.pass.write(past, sm.unwrap_or_default(), (1.0, 0.0), &self.slots.rows(parents));
+        if train {
+            self.pass.chain(past, &(0..t).map(|i| self.slots.of(i)).collect::<Vec<_>>());
+        } else {
+            self.pass.write(past, sm.unwrap_or_default(), (1.0, 0.0), &self.slots.rows(parents));
+        }
         // the rows before each one
         let mut paths: Vec<Vec<u32>> = Vec::with_capacity(t);
         for &p in parents {
             paths.push(if p == ROOT { Vec::new() } else { [&paths[p][..], &[p as u32]].concat() });
         }
-        let own = self.hand_on(parents, &paths);
-        self.w.past.slice::<u32>()[STAY] = stay as u32;
+        let own = self.hand_on(parents, &paths, stay);
         self.look_up(tokens, &paths)?;
         let key = (t, sm.is_some(), self.reach_far(past, t));
         if !self.cmds.contains_key(&key) {
@@ -650,7 +676,7 @@ impl Qwen4 {
         }
         // the state now holds the whole text; running the pass again must not
         // add the last rows twice
-        self.w.past.slice::<u32>()[..KEEP].fill(0);
+        self.w.past.slice::<u32>().chunks_exact_mut(PAST_WORDS).for_each(|ps| ps[..KEEP].fill(0));
         self.folded = past;
         self.forget_old();
         self.own = own;
@@ -679,6 +705,11 @@ impl Qwen4 {
         let meant = self.meant(at, before, &self.next, &paths).ok()?;
         Some(Ahead { at, before, tokens: self.next.clone(), meant })
     }
+}
+
+/// `n` slots for what rows leave to later ones, none of those in `trail`.
+fn spare(trail: &[u32], n: usize) -> Vec<u32> {
+    (0..POOL as u32).filter(|s| !trail.contains(s)).take(n).collect()
 }
 
 /// Writes into a `Past` in which order a delta net visits the rows.
@@ -720,6 +751,11 @@ impl Model for Qwen4 {
 
     fn list(&self, row: usize) -> &[Said] {
         self.answers.list(row)
+    }
+
+    fn widest(&self) -> usize {
+        // see `swallow`: such rows do not go into the state yet
+        if self.want_snap && self.folded < self.text.len() { MAX_ROWS } else { WIDE_ROWS }
     }
 
     fn swallow(&mut self, tokens: &[u32]) -> io::Result<()> {
@@ -908,6 +944,6 @@ impl Model for Qwen4 {
     }
 
     fn stamped(&self, t: usize, stamps: &mut Vec<&'static str>) -> io::Result<Cmd> {
-        self.record((t, true, self.reach_far(self.text.len(), t)), Some(stamps))
+        self.record((t, t <= MAX_ROWS, self.reach_far(self.text.len(), t)), Some(stamps))
     }
 }

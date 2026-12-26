@@ -17,12 +17,42 @@ const PAST: usize = ANC + MAX_ROWS * MAX_ROWS;
 /// The buffer every kernel reads the changing part of a pass from.
 pub struct Pass {
     buf: Buf,
+    /// words for every block of rows: each has a `Pass` of its own
+    each: usize,
 }
 
 impl Pass {
-    /// Bytes for a cache of that many slots.
+    /// For a cache of that many slots, and passes of `MAX_ROWS` rows.
     pub fn new(gpu: &Gpu, kv_slots: usize) -> io::Result<Pass> {
-        Ok(Pass { buf: gpu.buffer(((PAST + kv_slots) * 4) as u64, Place::VramMapped)? })
+        Pass::wide(gpu, kv_slots, MAX_ROWS)
+    }
+
+    /// The same for chains of up to `rows` rows.
+    pub fn wide(gpu: &Gpu, kv_slots: usize, rows: usize) -> io::Result<Pass> {
+        let each = PAST + kv_slots;
+        Ok(Pass { buf: gpu.buffer((rows.div_ceil(MAX_ROWS) * each * 4) as u64, Place::VramMapped)?, each })
+    }
+
+    /// Bytes from the `Pass` of one block of rows to that of the next.
+    pub fn next(&self) -> u64 {
+        self.each as u64 * 4
+    }
+
+    fn blocks(&self) -> impl Iterator<Item = &mut [u32]> {
+        self.buf.slice::<u32>().chunks_exact_mut(self.each)
+    }
+
+    /// A chain that stays, after `past` positions and in these slots.  Every
+    /// block sees those before it as text.
+    pub fn chain(&self, past: usize, slots: &[u32]) {
+        self.keep(past, slots);
+        for (b, (ps, slots)) in self.blocks().zip(slots.chunks(MAX_ROWS)).enumerate() {
+            let past = past + b * MAX_ROWS;
+            ps[0] = past as u32;
+            for (i, &slot) in slots.iter().enumerate() {
+                Self::put(ps, i, past + i, slot, &slots[..=i]);
+            }
+        }
     }
 
     pub fn addr(&self) -> u64 {
@@ -63,7 +93,10 @@ impl Pass {
     /// One row on its own terms: it writes to `slot` and sees the text and the
     /// slots `sees`.
     pub fn row(&self, i: usize, pos: usize, slot: u32, sees: &[u32]) {
-        let ps = self.buf.slice::<u32>();
+        Self::put(self.buf.slice::<u32>(), i, pos, slot, sees);
+    }
+
+    fn put(ps: &mut [u32], i: usize, pos: usize, slot: u32, sees: &[u32]) {
         ps[POS + i] = pos as u32;
         ps[SLOT + i] = slot;
         ps[NANC + i] = sees.len() as u32;
@@ -78,7 +111,7 @@ impl Pass {
 
     /// The text from position `at` on lies in these slots.
     pub fn keep(&self, at: usize, slots: &[u32]) {
-        self.buf.slice::<u32>()[PAST + at..][..slots.len()].copy_from_slice(slots);
+        self.blocks().for_each(|ps| ps[PAST + at..][..slots.len()].copy_from_slice(slots));
     }
 }
 
@@ -125,7 +158,8 @@ impl Slots {
         }
         // the lowest at the end, where the next ones are taken
         let free: VecDeque<u32> = (0..count as u32).rev().filter(|&s| !taken[s as usize]).collect();
-        (free.len() >= MAX_ROWS).then_some(Slots { used, free, from, keep: self.keep, window: self.window })
+        // every slot that no kept position needs is there for new rows
+        (free.len() >= MAX_ROWS.max(count.saturating_sub(self.keep))).then_some(Slots { used, free, from, keep: self.keep, window: self.window })
     }
 
     /// Slots in all.

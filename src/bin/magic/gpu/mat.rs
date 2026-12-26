@@ -9,6 +9,8 @@ use crate::weights::{Kind, LANES, Raw, f32_to_f16, interleave, interleave_rows, 
 const BUSY: usize = 2400;
 /// Weight rows per workgroup of matmul_f16.comp.
 const TEAM: usize = 16;
+/// Weights of a matrix that gains from large workgroups (measured).
+const LARGE: usize = 1 << 26;
 
 /// log2 of the subgroups that share the columns in each of `teams` workgroups:
 /// enough to keep the GPU busy, but every one gets `least` blocks and there are
@@ -40,6 +42,11 @@ impl Mat {
     /// Workgroups that `groups` of 64 weight rows make.
     pub fn teams(&self, groups: u32) -> u32 {
         if self.wide { groups * (LANES / TEAM) as u32 } else { groups }
+    }
+
+    /// Large enough for the large workgroups of a pass over many rows.
+    pub(super) fn large(&self) -> bool {
+        self.rows as usize * self.nb as usize * 32 >= LARGE
     }
 }
 

@@ -183,7 +183,7 @@ impl Flash {
         if before.len() != s.vocab * rank || after.len() != s.vocab * rank {
             return Err(invalid("the drafter has another vocabulary than the model"));
         }
-        let rows = MAX_ROWS as u64;
+        let rows = p.widest as u64;
         // shaders write whole batches of up to 16 rows
         let floats = |n: usize| (block.next_multiple_of(16) * n * 4) as u64;
         let v = |n: u64| gpu.buffer(n, Place::Vram);
@@ -248,7 +248,7 @@ impl Flash {
     }
 
     fn heads(&self, l: &Layer, nh: usize, desk: Desk, ps: u64) -> Heads {
-        Heads { nh, nkv: self.nkv, hd: self.hd, window: l.window, turn: Turn::Halves, qk_norm: l.norms.addr + 2 * self.d as u64 * 4, q: desk.q, att: desk.att, k: l.k.addr, v: l.v.addr, ps }
+        Heads { nh, nkv: self.nkv, hd: self.hd, window: l.window, turn: Turn::Halves, qk_norm: l.norms.addr + 2 * self.d as u64 * 4, q: desk.q, att: desk.att, k: l.k.addr, v: l.v.addr, ps, next: self.pass.next() }
     }
 
     /// Part of the exact pass: every row leaves its keys and values in the

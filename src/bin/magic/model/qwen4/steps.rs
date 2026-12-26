@@ -4,13 +4,16 @@ use std::io;
 
 use super::load::raw_width;
 use super::{BLOCK, Before, Body, DENSE, EXPERTS, Experts, Gates, HEAD, Held, Layer, Mix, Net, PAST_WORDS, Qwen4, S, SCOUT, SCOUTS, Sizes, USED};
-use crate::gpu::{Acts, Buf, Cmd, FIRST, Gpu, Heads, Input, Mat, Pipe, Pipes, Place, Quant, SECOND, Tape, Turn, WRITE, spv};
-use crate::rows::{MAX_ROWS, PLACES};
+use crate::gpu::{Acts, Buf, Cmd, FIRST, FIRST_OF_CROWD, Gpu, Heads, Input, Mat, PICKS, Pipe, Pipes, Place, Quant, SECOND, SECOND_OF_CROWD, Tape, Turn, WRITE, spv};
+use crate::rows::{MAX_ROWS, PLACES, WIDE_ROWS};
 
 /// Rows of x that matf.comp takes at a time.
 const LOOSE: u32 = 4;
 /// Size of the buffer in experts.glsl.
 const PLAN_WORDS: usize = 8 + EXPERTS + EXPERTS * MAX_ROWS + 3 * MAX_ROWS * USED + MAX_ROWS + 4 * EXPERTS;
+/// Size of the buffer in crowd.glsl, and the byte where its list of experts is.
+const CROWD_WORDS: usize = 8 + 2 * EXPERTS + 3 * WIDE_ROWS * USED + WIDE_ROWS;
+const CROWD_LIST: u64 = 32;
 /// Bytes that a workgroup of swap.comp moves each way.
 const PIECE: u32 = 16 << 10;
 /// Blocks that a workgroup of index.comp scores.
@@ -55,6 +58,9 @@ pub struct Extra {
     hold: Pipe,
     swap: Pipe,
     blend: [Pipe; 2],
+    /// the same for more than `MAX_ROWS` rows: crowd.comp, crowd_rows.comp
+    crowd: [Pipe; 2],
+    crowd_rows: [Pipe; 3],
     ngram: [Pipe; 2],
     loose: Pipe,
     loose_bf16: Pipe,
@@ -72,12 +78,13 @@ impl Extra {
         let (used, parts) = (s.used.max(1) as u32, (s.experts as u32 / 64).max(1));
         let pipe = |spv: &[u8], spec: &[u32]| gpu.pipeline(spv, 64, spec);
         let (streams, route, blend, index) = (spv!("streams"), spv!("route"), spv!("blend"), spv!("index"));
-        let (grams, loose) = (spv!("ngram"), spv!("matf"));
+        let (grams, loose, crowd, crowd_rows) = (spv!("ngram"), spv!("matf"), spv!("crowd"), spv!("crowd_rows"));
+        let low = WIDE_ROWS as u32;
         let most = most_blocks(ctx);
         Ok(Extra {
-            streams: [pipe(streams, &[0, 0, 0, 512])?, pipe(streams, &[0, 1, 0, 512])?],
-            middle: pipe(streams, &[1, 0, 0, 128])?,
-            mix: pipe(streams, &[2, 0, 0, 512])?,
+            streams: [pipe(streams, &[0, 0, low, 512])?, pipe(streams, &[0, 1, low, 512])?],
+            middle: pipe(streams, &[1, 0, low, 128])?,
+            mix: pipe(streams, &[2, 0, low, 512])?,
             conv: pipe(spv!("conv"), &[])?,
             delta: delta(gpu)?,
             gnorm: pipe(spv!("gnorm"), &[silu as u32])?,
@@ -85,6 +92,8 @@ impl Extra {
             hold: pipe(spv!("hold"), &[parts])?,
             swap: pipe(spv!("swap"), &[])?,
             blend: [pipe(blend, &[0, used, 0, 256])?, pipe(blend, &[1, used, 0, 512])?],
+            crowd: [pipe(crowd, &[0, used, parts])?, pipe(crowd, &[1, used, parts])?],
+            crowd_rows: [pipe(crowd_rows, &[0, used, 0, 512])?, pipe(crowd_rows, &[1, used, 0, 256])?, pipe(crowd_rows, &[2, used, 0, 512])?],
             ngram: [pipe(grams, &[0, 0, 0, 512])?, pipe(grams, &[1, 0, 0, 512])?],
             loose: pipe(loose, &[LOOSE, 0, 0, 1024])?,
             loose_bf16: pipe(loose, &[LOOSE, 1, 0, 1024])?,
@@ -140,6 +149,7 @@ pub struct Work {
     shared_h: Buf,
     shared_out: Buf,
     plan: Buf,
+    crowd: Buf,
     firsts: Buf,
     firsts_h: Buf,
     seconds: Buf,
@@ -158,14 +168,26 @@ pub struct Work {
 }
 
 impl Work {
+    /// Bytes that a pass wider than `MAX_ROWS` takes.
+    pub fn wide(s: &Sizes) -> u64 {
+        let (qd, kd, zd) = (s.nh * s.hd, s.nkv * s.hd, s.nv * HEAD);
+        let floats = 2 * s.d + (raw_width(s) + zd).max(2 * qd + 2 * kd) + (2 * s.nv).next_multiple_of(64) + qd.max(s.nk * HEAD) + qd.max(zd) + 2 * s.ffn;
+        let halves = s.d + qd.max(zd) + s.wide();
+        // normed streams three times, twice as f32, and the middle of the gate
+        let streams = if s.streams == 1 { 0 } else { S * (5 * s.d + s.low_stride()) * 4 + S * s.d * 2 + 3 * s.d * 4 + s.scores() * 4 + s.low.next_multiple_of(256) * 2 + (SCOUTS + 1) * SCOUT * 8 };
+        let seconds = s.crowd() * s.d * 4;
+        ((WIDE_ROWS - MAX_ROWS) * (floats * 4 + halves * 2 + streams) + seconds) as u64
+    }
+
     pub fn new(gpu: &Gpu, ctx: usize, s: &Sizes) -> io::Result<Work> {
-        let r = MAX_ROWS;
+        let r = WIDE_ROWS;
         // what only streams and experts need stays empty without them
         let (streams, moe) = (s.streams, (s.streams > 1) as usize);
         let floats = |n: usize| gpu.buffer((r * n * 4) as u64, Place::Vram);
         let halves = |n: usize| gpu.buffer((r * n * 2) as u64, Place::Vram);
         let mapped = |n: usize| gpu.buffer((n * 4) as u64, Place::VramMapped);
         let (qd, kd, zd) = (s.nh * s.hd, s.nkv * s.hd, s.nv * HEAD);
+        let chosen = s.crowd().max(MAX_ROWS * s.experts);
         Ok(Work {
             x: mapped(r * streams * s.d)?,
             normed: floats(moe * S * s.d)?,
@@ -187,20 +209,21 @@ impl Work {
             shared_h: halves(s.wide())?,
             shared_out: floats(moe * s.d)?,
             plan: gpu.buffer((moe * PLAN_WORDS * 4) as u64, Place::Vram)?,
+            crowd: gpu.buffer((moe * CROWD_WORDS * 4) as u64, Place::Vram)?,
             // every expert may be asked for, by all rows
-            firsts: floats(moe * s.experts * 2 * s.ffn)?,
-            firsts_h: halves(moe * s.experts * s.wide())?,
-            seconds: floats(moe * s.used * s.d)?,
+            firsts: gpu.buffer((moe * chosen * 2 * s.ffn * 4) as u64, Place::Vram)?,
+            firsts_h: gpu.buffer((moe * chosen * s.wide() * 2) as u64, Place::Vram)?,
+            seconds: gpu.buffer((moe * s.crowd().max(MAX_ROWS * s.used) * s.d * 4) as u64, Place::Vram)?,
             table: mapped(moe * r * s.d)?,
             key: floats(moe * S * s.d)?,
             value: floats(moe * s.d)?,
             wish: floats(moe * S)?,
-            past: mapped(PAST_WORDS)?,
+            past: mapped(r / MAX_ROWS * PAST_WORDS)?,
             left: gpu.buffer((PLACES * s.nv * HEAD * HEAD * 4) as u64, Place::Vram)?,
-            scout: floats((SCOUTS + 1) * SCOUT)?,
-            scout_q: floats(SCOUTS * SCOUT)?,
+            scout: floats(moe * (SCOUTS + 1) * SCOUT)?,
+            scout_q: floats(moe * SCOUTS * SCOUT)?,
             block_scores: gpu.buffer(moe as u64 * score_bytes(ctx), Place::Vram)?,
-            picks: floats(1 + DENSE / BLOCK)?,
+            picks: floats(moe * (1 + DENSE / BLOCK))?,
         })
     }
 }
@@ -246,6 +269,8 @@ impl Layer {
                 p.need_tall(gpu, &x.shared_first, WRITE)?;
                 p.need(gpu, &x.shared_second, WRITE)?;
                 p.need(gpu, &x.first, FIRST)?;
+                p.need(gpu, &x.first, FIRST_OF_CROWD)?;
+                p.need(gpu, &x.second, SECOND_OF_CROWD)?;
                 p.need(gpu, &x.second, SECOND)
             }
             Net::Dense { pair, down } => {
@@ -270,9 +295,14 @@ impl Qwen4 {
                 self.loose(&r, n.key.1, &n.key.0, &w.table, &w.key, (S * d, d), S * d);
                 self.loose(&r, n.value.1, &n.value.0, &w.table, &w.value, (d, d), d);
                 r.mark("n-grams");
-                for p in self.e.ngram {
-                    r.go(p, [x, w.key.addr, w.value.addr, n.weights.addr, n.slots.addr, w.wish.addr, w.past.addr], [d as u32, self.s.eps.to_bits()], [r.t, S as u32, 1]);
-                    r.mark("n-grams");
+                for (b, t) in r.blocks() {
+                    let row = |floats: usize| b * (MAX_ROWS * floats * 4) as u64;
+                    let (streams, past) = (row(S * d), w.past.addr + b * (PAST_WORDS * 4) as u64);
+                    let places = [x + streams, w.key.addr + streams, w.value.addr + row(d), n.weights.addr, n.slots.addr, w.wish.addr, past];
+                    for p in self.e.ngram {
+                        r.go(p, places, [d as u32, self.s.eps.to_bits()], [t, S as u32, 1]);
+                        r.mark("n-grams");
+                    }
                 }
             }
             let joined = i > 0 && self.ngram.as_ref().is_none_or(|n| n.layer != i);
@@ -335,7 +365,7 @@ impl Qwen4 {
         r.go(self.e.streams[joined as usize], to(&w.normed_h), sizes, [r.t, S as u32, 1]);
         r.mark("streams");
         for s in 0..S {
-            let rows = (MAX_ROWS * s) as u64;
+            let rows = (WIDE_ROWS * s) as u64;
             let from = Input { half: w.normed_h.addr + rows * n as u64 * 2, ..Default::default() };
             r.mul_part(WRITE, &m.down, s, from, w.low.addr + rows * stride as u64 * 4, stride, (r.t, m.down.groups));
         }
@@ -368,10 +398,16 @@ impl Qwen4 {
                     Gates::Loose(m) => self.loose(r, Loose::Half, m, &w.mixed_h, &w.gates, (2 * s.nv, s.d), narrow),
                 }
                 r.mark("memory matmul");
-                r.go(self.e.conv, [w.y.addr, raw.addr, filter.addr, w.gates.addr, w.q.addr, kv.addr, w.past.addr], [nk, nv, stride as u32, narrow as u32, eps], [t, 2 * nk + nv, 1]);
-                r.mark("memory filter");
-                r.go(self.e.delta, [self.state.addr + state, w.q.addr, kv.addr, w.att.addr, w.past.addr, w.left.addr], [nk, nv, t], [nv, HEAD as u32 / ROWS_EACH, 1]);
-                r.mark("memory");
+                // block after block: the next one finds the state and the
+                // history as this one leaves them
+                for (b, t) in r.blocks() {
+                    let row = |b: u64, floats: usize| b * (MAX_ROWS * floats * 4) as u64;
+                    let (q, past) = (w.q.addr + row(b, s.nk * HEAD), w.past.addr + b * (PAST_WORDS * 4) as u64);
+                    r.go(self.e.conv, [w.y.addr + row(b, stride), raw.addr, filter.addr, w.gates.addr + row(b, narrow), q, kv.addr, past], [nk, nv, stride as u32, narrow as u32, eps], [t, 2 * nk + nv, 1]);
+                    r.mark("memory filter");
+                    r.go(self.e.delta, [self.state.addr + state, q, kv.addr, w.att.addr + row(b, s.nv * HEAD), past, w.left.addr], [nk, nv, t], [nv, HEAD as u32 / ROWS_EACH, 1]);
+                    r.mark("memory");
+                }
                 r.go(self.e.gnorm, [w.att.addr, norm.addr, w.y.addr + (raw_width(s) * 4) as u64, w.att_h.addr], [nv, stride as u32, eps], [t, nv, 1]);
                 r.mark("memory norm");
                 r.mul(WRITE, out, Input::half(&w.att_h), w.result.addr, s.d);
@@ -380,7 +416,7 @@ impl Qwen4 {
             Body::Full { out, .. } => {
                 let (qd, kd) = (s.nh * s.hd, s.nkv * s.hd);
                 let stride = 2 * qd + 2 * kd;
-                let h = self.heads(r, b).expect("a full layer has heads");
+                let h = self.heads(r, b, true).expect("a full layer has heads");
                 match &self.long {
                     Some(far) if long > 0 => far.attn(r, h, long),
                     _ => r.attn(h, w.picks.addr),
@@ -395,8 +431,9 @@ impl Qwen4 {
     }
 
     /// Queries, keys and values of the rows in `mixed`: the keys and values go
-    /// where later rows look for them.  None for a layer without.
-    fn heads(&self, r: &mut Tape, b: &Body) -> Option<Heads> {
+    /// where later rows look for them.  `look`: these rows look at the text
+    /// themselves.  None for a layer without.
+    fn heads(&self, r: &mut Tape, b: &Body, look: bool) -> Option<Heads> {
         let Body::Full { qkvg, norms, k, v, index, .. } = b else { return None };
         let (w, s) = (&self.w, &self.s);
         let stride = 2 * (s.nh + s.nkv) * s.hd;
@@ -407,12 +444,26 @@ impl Qwen4 {
         r.mul_tall(WRITE, qkvg, Input::half(&w.mixed_h), w.y.addr, stride);
         r.mark("attention matmul");
         if let Some(i) = index {
-            for (pipe, runs) in self.e.index {
-                r.go(pipe, [w.scout.addr, i.norms.addr, self.turns.addr(), i.keys.addr, w.scout_q.addr, w.picks.addr, r.ps, w.block_scores.addr], [s.hd as u32 / 2, s.eps.to_bits()], [r.t, runs, 1]);
+            // a row looks for the keys of rows before it, so all are there first
+            let [keys, queries, scores, best] = self.e.index;
+            let step = |r: &Tape, (pipe, runs): (Pipe, u32), (b, t): (u64, u32)| {
+                let row = |floats: usize| b * (MAX_ROWS * floats * 4) as u64;
+                let places = [w.scout.addr + row((SCOUTS + 1) * SCOUT), i.norms.addr, self.turns.addr(), i.keys.addr, w.scout_q.addr + row(SCOUTS * SCOUT), w.picks.addr + b * PICKS, r.ps + b * self.pass.next(), w.block_scores.addr];
+                r.go(pipe, places, [s.hd as u32 / 2, s.eps.to_bits()], [t, runs, 1]);
+            };
+            for pipe in [keys, queries] {
+                r.blocks().for_each(|b| step(r, pipe, b));
                 r.mark("choice of blocks");
             }
+            // the blocks of rows share the room for scores
+            for b in r.blocks().filter(|_| look) {
+                for pipe in [scores, best] {
+                    step(r, pipe, b);
+                    r.mark("choice of blocks");
+                }
+            }
         }
-        let h = Heads { nh: s.nh, nkv: s.nkv, hd: s.hd, window: 0, turn: Turn::Front, qk_norm: norms.addr, q: w.q.addr, att: w.att.addr, k: k.addr, v: v.addr, ps: r.ps };
+        let h = Heads { nh: s.nh, nkv: s.nkv, hd: s.hd, window: 0, turn: Turn::Front, qk_norm: norms.addr, q: w.q.addr, att: w.att.addr, k: k.addr, v: v.addr, ps: r.ps, next: self.pass.next() };
         r.split(w.y.addr, stride, h);
         r.mark("split heads");
         Some(h)
@@ -422,7 +473,7 @@ impl Qwen4 {
     /// back at these: its own result is not made.
     pub fn show(&self, r: &mut Tape, x: u64, l: &Layer) {
         self.before(r, x, &l.before_body, false);
-        self.heads(r, &l.body);
+        self.heads(r, &l.body, false);
     }
 
     /// A small matrix that stays as it is in the file.
@@ -438,6 +489,7 @@ pub fn experts<'a>(e: &Extra, w: &'a Work, s: &Sizes, r: &mut Tape, l: &Experts,
     let (d, ffn, t) = (s.d, s.ffn, r.t);
     let batch = t.next_multiple_of(16);
     let (experts, scores, wide) = (s.experts, s.scores(), s.wide() as u32);
+    let crowd = t as usize > MAX_ROWS;
     let rows = Input::half(mixed_h);
     e.loose(r.g, r.c, Loose::F32, [&l.router, mixed, &w.router], t as usize, (experts + 1, d), scores);
     r.mark("router scores");
@@ -448,10 +500,20 @@ pub fn experts<'a>(e: &Extra, w: &'a Work, s: &Sizes, r: &mut Tape, l: &Experts,
     let each = [&l.first, &l.second].map(|m| m.each as u32);
     let route = [experts as u32, scores as u32, t, first, second, a, b, each[0], each[1]];
     let places = [w.router.addr, w.plan.addr, l.first.buf.addr, l.second.buf.addr];
-    r.go(e.route[0], places, route, [t, 1, 1]);
+    let many = [w.router.addr, w.crowd.addr, w.plan.addr, l.first.buf.addr, l.second.buf.addr];
+    let most = [experts as u32, scores as u32, t, first, second, each[0], each[1]];
+    if crowd {
+        r.go(e.crowd[0], many, most, [t, 1, 1]);
+    } else {
+        r.go(e.route[0], places, route, [t, 1, 1]);
+    }
     r.input(&l.shared_second, Acts::Silu, Quant { x: w.shared.addr, n: ffn, stride: 2 * ffn, ..Default::default() }, Input::half(&w.shared_h));
     r.mark("router best");
-    r.go(e.route[1], places, route, [1, 1, 1]);
+    if crowd {
+        r.go(e.crowd[1], many, most, [1, 1, 1]);
+    } else {
+        r.go(e.route[1], places, route, [1, 1, 1]);
+    }
     r.mark("router plan");
     if let Some(h) = &l.held {
         e.bring(r.g, r.c, &w.plan, h, [&l.first.buf, &l.second.buf], each, || r.stamp("experts held"));
@@ -460,6 +522,22 @@ pub fn experts<'a>(e: &Extra, w: &'a Work, s: &Sizes, r: &mut Tape, l: &Experts,
     r.mul(WRITE, &l.shared_second, Input::half(&w.shared_h), w.shared_out.addr, d);
     r.stamp("shared expert");
     r.g.barrier_args(r.c);
+    if crowd {
+        let step = |y: &Buf, x: &Buf, h: &Buf| [y.addr, w.shared_out.addr, w.crowd.addr, x.addr, h.addr, w.result.addr];
+        let plan = (&w.plan, &w.crowd, CROWD_LIST);
+        // the rows wait where the results of the second matrices will be
+        r.go(e.crowd_rows[0], step(&w.firsts, mixed_h, &w.seconds), [d as u32, 0], [t, 1, 1]);
+        r.mark("experts gather");
+        r.mul_crowd(FIRST_OF_CROWD, &l.first, Input::half(&w.seconds), w.firsts.addr, 2 * ffn, plan, 0);
+        r.mark("experts first");
+        r.go(e.crowd_rows[1], step(&w.firsts, mixed_h, &w.firsts_h), [ffn as u32, wide], [t, s.used as u32, 1]);
+        r.mark("experts blend");
+        r.mul_crowd(SECOND_OF_CROWD, &l.second, Input::half(&w.firsts_h), w.seconds.addr, d, plan, 16);
+        r.mark("experts second");
+        r.go(e.crowd_rows[2], step(&w.seconds, mixed_h, &w.firsts_h), [d as u32, 0], [t, 1, 1]);
+        r.mark("experts blend");
+        return &w.result;
+    }
     // the plan starts with how often each of the two has to run
     r.mul_planned(FIRST, &l.first, rows, w.firsts.addr, 2 * ffn, &w.plan, 0);
     r.mark("experts first");
