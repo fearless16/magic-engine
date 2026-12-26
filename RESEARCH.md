@@ -294,6 +294,7 @@ What limits it:
 | E61 | How likely a guess of the layer inside the file must be to be followed comes from what one more row costs, measured at the start (0.35 on dense models, 0.65 on Qwen4), instead of 0.35 everywhere; and the price of a pass is also measured one row past each block of 16 | Qwen4 free chat, one run each, greedy / T=.7 / T=1: 185 / 193 / 201 to 192 / 203 / 203 tok/s, tokens per pass 2.45 to 2.26; later runs of the same build 185 to 194 greedy. RVN 17 rows cost 32.2 ms where the old line said 30.9 | Works, in the engine, about 3% on Qwen4, nothing on dense models |
 | E62 | Attention where every row looks at its own list of blocks (Qwen4 with its index), on the matrix cores: the 8 heads that share keys and values read them once together instead of each alone (`attn_cm.comp`) | *Measured* on Qwen4, 10 layers of full attention, ms per pass, before and after. After 6,000 tokens: 1 row 0.59 / 0.75, 4 rows 0.60 / 0.72, 8 rows 1.03 / 0.71, 16 rows 2.33 / 0.71, 64 rows 9.15 / 1.63; the whole pass of 64 rows 38.9 / 30.8. What made it fast: all loads of a part at once (64 rows 4.6 to 2.0 ms), and no exchange over 32 lanes where a broadcast does. 16 or 32 subgroups per group instead of 8 are slower. Reading a text of 4,000 to 22,000 tokens 1377-1407 to 1640-1702 tok/s | Works, in the engine. Reading about 20% faster; a guessed pass of 1 to 4 rows loses 0.15 ms, one of 8 rows gains 0.3. Agreement with llama.cpp 1533 of 1600, long texts 289, 299 and 299 of 300 |
 | E63 | Where a 5x guesser could come from: half of the model itself, or a small model of the same or another family | See "What can guess well enough (E63)" in section 7. The middle of Glimmer does not know the end (0.26 the same next token at half depth, with a fitted map); a 4B model gives 2.6 to 4.6 tokens per pass; a low-bit copy as a middle step is worth nothing with today's guesser (*projected*) | **Closed** in these forms |
+| E64 | A guesser that learns on the CPU while chatting: small corrections to what the DFlash 2 drafter of Glimmer offers, learned from the text the model writes. Tested offline, the exact model unchanged | See "A guesser that learns from the chat (E64)" in section 7. *Measured* on the later turns of 6 chats, tokens per pass: today 3.37, best learner 3.38, copy alone 1.41. Picking the true token whenever it is among the drafter's first 16 gives 4.32, among its first 64 gives 5.59 | **Closed** on Glimmer for corrections of its offers (the bar was 4.5). Not tested: training the whole drafter, other models |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -557,6 +558,28 @@ Today without a copy: 80 and 79. The copy checks one path here; several would he
 
 **What follows.** A guesser that brings 10 tokens per exact pass needs no copy at all, so on the GPU a copy is not the missing part. Everything hangs on the first guesser. Glimmer needs about 7 tokens per pass at today's cycle, or 6 if guessing cost no GPU time.
 
+### A guesser that learns from the chat (E64)
+
+Glimmer 30B with its DFlash 2 drafter, temperature 1. Recorded: 12 chats of 5 turns and the 4 free texts of the bench, for every position the drafter's 64 best tokens in each of its 15 rows, and its states. The replay then counts tokens per pass for any changed offers. Controls: the text drawn again was the recorded one token for token, and the replay gives 3.05 on the bench prompts where the bench measured 3.02.
+
+Turns 3 to 5 of chats 7 to 12 (18 texts). Tokens per pass *measured* in the replay, tok/s calculated from measured pass times, without the time for learning:
+
+| Offers | Tokens per pass | tok/s | With all 63 guesses |
+|---|---|---|---|
+| Today | 3.37 | 92 | 3.64 |
+| Copy guesser alone | 1.41 | 41 | |
+| A few weights per row (scale, words and pairs seen in this chat), learned on chats 1 to 6 | 3.29 | 90 | 3.54 |
+| A map on the drafter's state (6656 x 256), learned after every turn, all earlier chats | 3.38 | 93 | 3.64 |
+| The same, learned from the same chat only | 3.36 | 92 | 3.60 |
+| Best case: the true token first whenever it is among the first 16 | 4.32 | 122 | 4.34 |
+| Best case: among the first 64 | 5.59 | 157 | 5.63 |
+
+- **It memorises, it does not carry over.** Learned on half of the chats (102,614 rows), the map lowers the loss there from 1.306 to 1.276, and on the other half it stays at 1.412. The rates were tried on these same chats, so the numbers above are kind to the learner.
+- **A lower loss is not more tokens.** The few weights lowered the held-out loss from 1.285 to 1.201 and lost tokens per pass.
+- **The offers are the ceiling.** The true token is among the first 64 in 96% of the first rows, 87% of the second, 67% of the fifth and 48% of the fifteenth. The goal needs about 7.3 at today's cycle, so on Glimmer no way of choosing among these offers is enough by itself. With perfect choosing the cycle would still have to be 1.2 times shorter.
+
+What blocks is the assumption that this drafter names all candidates. The cheapest test of it: add what other free sources name (the copy guesser, the model's own second choices of the pass before) to the recorded 64 and take the best case again.
+
 ---
 
 ## 8. Running it again
@@ -612,6 +635,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E46 | `target/research/e42/whole.py` | `whole.log` there |
 | E41 | `target/research/e38/kv.py` | Texts: `target/research/e36/texts2.json` |
 | E63 | `target/research/e63/depth.patch` (against `src/bin/magic/model/dense.rs`), `fit.py`, `score.py`, `ladder.py`, `sib/` | `target/research/e63/*.out`, `sib/*.json` |
+| E64 | `target/research/e64/`: `engine/` (copy with `magic record` and `magic replay`), `base.py`, `few.py`, `fit.py`, `learn2.py` | `rec/raw.bin` (6.6 GB, the drafter's 64 offers and states), `rec/*.log`, `rec/r1` to `r7` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |

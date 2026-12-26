@@ -324,8 +324,9 @@ The CPU-only plan needed about 15 here. With the GPU it is about 3.
 - [ ] Use the free width: 64 rows hold many alternatives per position, not only one chain
 - [ ] Guess from the copy's own second choices of the last pass
 - [x] A wider tree over DFlash: DDTree (arXiv 2604.12989) reports 6.6 tokens per pass instead of 4.3 on its own test, we have 3.5. Replayed on our chat texts, *measured*: 15 guesses 3.30, 31 3.59, 47 3.74, 63 3.83 tokens per pass; another scale of the scores changes nothing. Closed
-- [ ] **For the user to decide:** a guesser that learns on the idle CPU while chatting. Rule 3 says no training; this would be automatic and the exact model still checks every token
-- [ ] Budget for that decision (E63): the free guesser has to go from about 3.3 to about 7 tokens per pass on Glimmer; a copy, a 4B model and the first half of the model itself do not get there. Cheapest test, offline and outside the engine: record what the drafter offers and what the model wrote on a few long chats, let a small correction learn from the first part, and count tokens per pass on the later part. Under 4.5 on Glimmer closes it
+- [x] A guesser that learns on the idle CPU while chatting (the user agreed to the offline test on 2026-12-26). On Glimmer 3.38 tokens per pass against 3.37 today, *measured* offline (E64); the bar was 4.5. Closed for corrections of the drafter's offers
+- [x] Budget for that test (E63): the free guesser has to go from about 3.3 to about 7 tokens per pass on Glimmer; a copy, a 4B model and the first half of the model itself do not get there. Cheapest test, offline and outside the engine: record what the drafter offers and what the model wrote on a few long chats, let a small correction learn from the first part, and count tokens per pass on the later part. Under 4.5 on Glimmer closes it
+- [ ] Best case of all free sources together on Glimmer: the drafter's 64 offers, the copy guesser and the model's own second choices, on the recording of E64. The drafter alone ends at 5.59, the goal needs 7.3. Under 7.3 means that the pass itself has to become shorter too
 - [ ] A small one for temperature > 0: accept a guess by the best joint draw of both chances instead of the same noise (E35). Same chances for every text, but not the same text as without guessing, so rule 2 would need a new check. **For the user to decide**; gain not known
 - [ ] Shared memory of earlier answers across chats (already in the server), measured over a day of real use
 
@@ -365,7 +366,7 @@ The equation is in `RESEARCH.md`, "The two walls of the CPU": active GB per toke
 - [ ] a. One expert matrix and one stream matrix of Qwen4 on the CPU, 1, 4 and 8 rows. Check: at least 50 GB/s of weights at 4 rows, else the budget is void
 - [ ] b. One layer, then the whole model. Check: `magic check` like the GPU engine; plain at least 16 tok/s (llama.cpp 16.3)
 - [ ] c. The MTP layer guesses. Check: `identical text n/n`, code edit 50 tok/s
-- [ ] d. Free chat: E from 2.36 to 4.5. The guesser that learns on the idle CPU (section 3) is the only known candidate, and the user has to decide
+- [ ] d. Free chat: E from 2.36 to 4.5. The guesser that learns on the idle CPU brought nothing on Glimmer (E64), so there is no known candidate
 
 ## 5. Server
 
