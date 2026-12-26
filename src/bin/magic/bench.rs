@@ -240,7 +240,7 @@ impl std::fmt::Display for Spread {
 /// Which side goes first: plain guessed, guessed plain, plain guessed ..., so
 /// that neither always has the warmer GPU and the fuller file cache.
 fn order(round: usize) -> [usize; 2] {
-    if round % 2 == 0 { [0, 1] } else { [1, 0] }
+    if round.is_multiple_of(2) { [0, 1] } else { [1, 0] }
 }
 
 /// Whether `short`, an answer of at most `most` tokens, is how `long` starts.
