@@ -20,10 +20,11 @@ magic chat qwen3-0.6b
 magic run qwen3-0.6b "Why is the sky blue?"
 magic serve qwen3-0.6b --port 9000
 magic bench qwen3-0.6b
+magic bench qwen3-0.6b work
 magic bench qwen3-0.6b long book.txt
 ```
 
-The last one shows how reading and writing slow down as a chat gets longer.
+`work` gives the speed a coding agent such as opencode sees: 40,000 tokens of code to read, then long answers with much thinking. The last one shows how reading and writing slow down as a chat gets longer.
 
 In `magic chat` Enter sends, and Enter stops an answer that is being written. Several lines pasted at once are one message. `/new` starts over, `/bye` ends.
 

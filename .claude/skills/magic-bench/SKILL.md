@@ -10,6 +10,7 @@ Do these in order. A number from a run that skipped a step is not reported.
 1. **GPU free?** Look for `llama-server`, `llama-swap`, `magic`, games. Do not stop a program you did not start; ask. Never run two GPU jobs at once.
 2. **Fresh binary?** `cargo build --release --bin magic`. Do not set `CARGO_TARGET_DIR`. If the build fails because `magic.exe` is in use, a server is still running.
 3. **Measure:** `./target/release/magic bench <model>`. It runs greedy, T=0.7, and T=1 with top 20 and 0.95. Under a minute on the 0.6B, about a minute on Qwen4, several on Glimmer 30B, so run Glimmer in the background. `magic bench glimmer free` or `code` runs a part.
+   `magic bench <model> work` is what a user of opencode feels: 40,000 tokens of code, then long answers with much thinking. A single answer lies up to a fifth beside the average, so compare totals, never one answer.
 4. **Text gate:** it must end with `identical text ... n/n`. If not, there is no speed to report. Fix that first.
 5. **Quality gate**, after any change to shaders, weights or model code:
 

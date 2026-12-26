@@ -2,6 +2,18 @@
 
 Update this file when a step is finished: tick it and write the measured number.
 
+Where it stands, 2026-12-26, *measured*, free chat greedy / T=.7 / T=1, tok/s against the goal:
+
+| Model | Now | Goal |
+|---|---|---|
+| Glimmer 30B | 80 / 88 / 82 | 190 |
+| Qwen3.8-27B Q6_K | 79 / 80 / 77 | 133 |
+| Qwen4-35B-A3B | 189 / 203 / 207 | 599 |
+| Qwen3-0.6B | 739 / 721 / 669 | 3044 |
+| RVN Q4_K_M (27B, no goal set) | 97 / 94 / 86 | |
+
+`magic bench <model> work` against long answers in the real opencode: RVN 80 / 80.3, Qwen4 189 / 183.8, Qwen3.8 59 / 61.8 (two answers only; a third did not end within 560 s).
+
 ## Now: small chunks, in this order (skill `magic-plan`)
 
 The API hands over exactly what the model said, whatever the size. Chunks 1-4 were written in one go before this list existed, so each is reviewed and checked on its own:
@@ -73,7 +85,7 @@ Found by holding the makers' page of Qwen4 against the engine (2026-12-24), each
 
   Agreement with llama.cpp is 95.2% in both. In greedy free chat 9 to 12% more tokens per pass are eaten up by a longer pass (12.0 to 13.4 ms on the thinking prompts): `FOLLOW`, `STEPS` and `FAN` in `mtp.rs` were set for the old layer
 - [x] 20b. The engine finds such a file next to the model by itself, also one folder deeper, and does not list it as a model. *Measured* 2026-12-25 without any setting: found, agreement with llama.cpp 1530 of 1600, 202 tok/s on the 4 thinking prompts (2.71 tokens per pass)
-- [ ] 20c. `FOLLOW`, `STEPS` and `FAN` measured again with the new layer. Check: free chat faster in three runs, old and new values in turn
+- [x] 20c. `FOLLOW` measured again with the new layer: it now comes from the measured price of a row (E61), about 3% on Qwen4. `STEPS` and `FAN` stay
 - [x] 20d. The DFlash 2 drafter for Qwen4 (0.24 GB): 178 to 186 tok/s against 185 to 206 with the newer layer, *measured* (E57). Not used
 - [x] 20e. An answer is not read again because of guesses after its end (`generate` in `decode.rs`). Guesses that came true after the stop token went into the text of the model; when the chat went on differently, RVN and Qwen4 fell back to the snapshot before the answer. *Measured* on live RVN chats with the old build: 2 of the first 5 follow-up turns in opencode read an answer of 3,345 and 2,683 tokens again, and in a test chat 10 of 15 turns had 1 to 4 tokens after the end (all right there). With a stand-in model 17 of 25 answers were read again before, 0 after. With RVN in the new build, 2026-12-26: 11 of 11 answers of a 44 s tool chat came back whole and nothing after their end was kept (measured)
 
@@ -116,7 +128,7 @@ With the newer guessing layer (20b) Qwen4 likes a higher limit, *measured* 2026-
 | 0.5 | 188 | 201 | 198 |
 | 0.65 | **191** | **203** | 196 |
 
-- [ ] 20d. A limit from measured times instead of a constant, because RVN loses 6% at 0.65. A guess with chance `p` is worth a step if `p * q > s * (d + r)`: `q` how often the layer is right, `s` tokens per ms now, `d` ms of the step, `r` ms of one more row in the check. Worth about 3% on Qwen4 (*projected*). Check: Qwen4 at least 188 greedy, RVN not below 84
+- [x] 20d2. Done with E61 (0.35 on dense models, 0.65 on Qwen4). A limit from measured times instead of a constant, because RVN loses 6% at 0.65. A guess with chance `p` is worth a step if `p * q > s * (d + r)`: `q` how often the layer is right, `s` tokens per ms now, `d` ms of the step, `r` ms of one more row in the check. Worth about 3% on Qwen4 (*projected*). Check: Qwen4 at least 188 greedy, RVN not below 84
 
 Later, by the user's wish: model speed (index shader).
 

@@ -29,7 +29,7 @@ The GPU reads its memory at 630 GB/s, and llama.cpp already uses about 95% of th
 4. **Rust only.** GPU kernels are GLSL compiled to committed `.spv` files, because the GPU needs them. No Python, no llama.cpp at run time. llama.cpp is only the yardstick.
 5. **Numbers before code.** Write the budget first (skill `magic-idea`). Say *measured* or *projected* next to every number.
 6. **Never answer "not possible".** Name the assumption that blocks the goal and the cheapest test that would break it. Equally, never present a projection as a result.
-7. **Read `RESEARCH.md` and the closed ideas in `TODO.md` before proposing an idea.** 61 experiments are done; do not repeat a closed one in the same form.
+7. **Read `RESEARCH.md` and the closed ideas in `TODO.md` before proposing an idea.** 62 experiments are done; do not repeat a closed one in the same form.
 8. **Easy to use.** `magic` with no arguments must start a working server. A new option needs a good default.
 9. `archive/` holds older programs the engine does not use. Nothing in the engine may depend on it, and new work does not go there. Some of its files are test text for old experiments, so do not edit them casually.
 10. Never run `cargo clean`: `target/` holds trained files, logs and code that exist nowhere else.
