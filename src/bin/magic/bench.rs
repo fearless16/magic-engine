@@ -234,6 +234,18 @@ impl Gate {
             println!("  DIFFERENT text: {what:.60}");
         }
     }
+
+    /// A gate that compared nothing has failed, like one that found another
+    /// text.
+    fn verdict(&self) -> io::Result<()> {
+        if self.n == 0 {
+            return Err(io::Error::other("no text was compared"));
+        }
+        if self.same != self.n {
+            return Err(io::Error::other("guessing changed the text"));
+        }
+        Ok(())
+    }
 }
 
 /// Where the time of a cycle went, and what the price model expected of it.
@@ -340,17 +352,17 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
     println!("same next token overall: {same}/{all} ({:.1}%)", 100.0 * same as f64 / all.max(1) as f64);
     // the yardstick's own prompts and lengths, so the speeds can be compared
     let mut sum = [Stats::default(); 2];
-    let mut changed = 0;
+    let mut gate = Gate::default();
     let mut moved = Default::default();
     for c in &cases {
         let (out, each) = both_ways(&mut s, &c.start, [c.ids.len(); 2], [0, 1], Sampling::default(), &mut sum, &mut moved)?;
         for (st, name) in each.iter().zip(["plain", "guessed"]) {
             println!("  {} tokens after {}: {:.1} tok/s {name}", st.new, st.prompt, st.speed());
         }
-        changed += (out[0] != out[1]) as usize;
+        gate.count(agree(&out[0], &out[1], c.ids.len()), &c.prompt);
     }
     experts(&moved);
-    println!("writing on from the same prompts: {:.1} tok/s, plain {:.1}, {:.2} tokens per pass, texts changed by guessing: {changed}", sum[1].speed(), sum[0].speed(), sum[1].per_pass());
+    println!("writing on from the same prompts: {:.1} tok/s, plain {:.1}, {:.2} tokens per pass, texts changed by guessing: {}", sum[1].speed(), sum[0].speed(), sum[1].per_pass(), gate.n - gate.same);
     println!("after {} tokens:", s.dec.model.text().len());
     for rows in [1usize, 2, 4, 8, 16, 32, 48, 64] {
         println!("  {rows:>2} rows {:>6.2} ms", s.dec.pass_ms(rows)?);
@@ -360,10 +372,7 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
         println!("where a {rows}-row pass goes:");
         steps(&s, rows)?;
     }
-    if changed > 0 {
-        return Err(io::Error::other("guessing changed the text"));
-    }
-    Ok(())
+    gate.verdict()
 }
 
 /// `magic bench <model> work`: what a coding agent such as opencode sees.  Long
@@ -582,6 +591,9 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
         return Ok(());
     }
     let sets: Vec<Set> = cases(&s)?.into_iter().filter(|c| c.name.contains(only)).collect();
+    if sets.is_empty() {
+        return Err(io::Error::other(format!("no prompt is called '{only}': nothing was compared")));
+    }
     let mut gate = Gate::default();
     println!("\ntok/s as the middle of several rounds (lowest to highest), at most {PLAIN} tokens of a plain answer, {} guesses per pass", s.dec.guesses);
     let usual = s.usual.sampling;
@@ -632,12 +644,7 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
         experts(&moved);
     }
     println!("\nidentical text with and without guessing: {}/{}", gate.same, gate.n);
-    if gate.n == 0 {
-        return Err(io::Error::other(format!("no prompt is called '{only}': nothing was compared")));
-    }
-    if gate.same != gate.n {
-        return Err(io::Error::other("guessing changed the text"));
-    }
+    gate.verdict()?;
     if only.is_empty() {
         println!("long answers over long files, as a coding agent asks for them: magic bench <model> work");
     }
@@ -661,6 +668,13 @@ mod tests {
         // writing alone, at 80 tok/s guessed and 38 plain; reading comes on top
         let s: f64 = sets.iter().map(|s| (s.rounds * s.prompts.len()) as f64 * (s.new as f64 / 80.0 + PLAIN as f64 / 38.0)).sum();
         assert!((100.0..125.0).contains(&s), "{s}");
+    }
+
+    #[test]
+    fn a_gate_fails_on_nothing_and_on_another_text() {
+        assert!(Gate { same: 0, n: 0 }.verdict().is_err());
+        assert!(Gate { same: 2, n: 3 }.verdict().is_err());
+        assert!(Gate { same: 3, n: 3 }.verdict().is_ok());
     }
 
     #[test]

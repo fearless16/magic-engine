@@ -20,7 +20,7 @@ Where it stands, 2026-12-26, *measured*, free chat greedy / T=.7 / T=1, tok/s ag
 
 - [x] B1. `Stats` splits a cycle into exact pass, guessing and rest, and sums what the price model expected. Check: unit test with a slow fake model
 - [x] B2. Rounds in alternating order; median, lowest, highest; "noise". Check: pure functions with known numbers
-- [ ] B3. Gates fail when nothing was compared. Check: 0/0 and 2/3 fail, 3/3 passes
+- [x] B3. Gates fail when nothing was compared. Check: 0/0 and 2/3 fail, 3/3 passes
 - [ ] B4. Goal line for the four models of AGENTS.md. Check: known numbers; other names get none; zero passes
 - [x] B5. Free chat like real use, a long context, copying on its own lines, about 3 minutes by default. Check: unit tests; the time needs a run with the GPU
 
