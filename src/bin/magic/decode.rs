@@ -114,6 +114,18 @@ pub struct Stats {
     pub passes: usize,
     pub prompt_s: f64,
     pub decode_s: f64,
+    /// Of `decode_s`: the exact passes.
+    pub exact_s: f64,
+    /// Of `decode_s`: the drafter and the guess tree.  The rest is sampling
+    /// and bookkeeping.
+    pub guess_s: f64,
+    /// Rows of the passes that came true: the tokens they gave, with those
+    /// after the end of an answer.
+    pub came: usize,
+    /// What the price model expected `came` to be.
+    pub want_tokens: f64,
+    /// What the price model expected `exact_s` to be.
+    pub want_pass_s: f64,
     /// Answers this is the sum of.
     answers: usize,
     /// Stopped by the token or context limit, not by the model.
@@ -134,6 +146,11 @@ impl Stats {
         self.passes += o.passes;
         self.prompt_s += o.prompt_s;
         self.decode_s += o.decode_s;
+        self.exact_s += o.exact_s;
+        self.guess_s += o.guess_s;
+        self.came += o.came;
+        self.want_tokens += o.want_tokens;
+        self.want_pass_s += o.want_pass_s;
         self.answers += o.answers;
         self.cut |= o.cut;
     }
@@ -144,6 +161,11 @@ impl Stats {
 
     pub fn per_pass(&self) -> f64 {
         self.made() / self.passes.max(1) as f64
+    }
+
+    /// Of `decode_s`: neither an exact pass nor guessing.
+    pub fn rest_s(&self) -> f64 {
+        self.decode_s - self.exact_s - self.guess_s
     }
 }
 
@@ -387,21 +409,29 @@ impl Decoder {
                 break;
             }
             let room = (ctx - text.len()).min(max_new - st.new);
+            let t = Instant::now();
             let tree = self.guess(&text, self.guesses.min(room), sm)?;
+            st.guess_s += t.elapsed().as_secs_f64();
             // row 0 is the token the model has not seen yet, the guesses follow
             let row = |guess: usize| if guess == ROOT { 0 } else { guess + 1 };
             let (mut toks, mut parents) = (vec![text[text.len() - 1]], vec![ROOT]);
             toks.extend(tree.nodes.iter().map(|g| g.1));
             parents.extend(tree.nodes.iter().map(|g| row(g.0)));
+            // before the price learns from this very pass
+            st.want_tokens += 1.0 + tree.p.iter().map(|&p| p as f64).sum::<f64>();
+            st.want_pass_s += (self.price.ms(toks.len()) - self.price.draft_ms()) / 1e3;
             let t = Instant::now();
             let next = self.model.forward(&toks, &parents, sm)?;
+            let took = t.elapsed().as_secs_f64();
+            st.exact_s += took;
             if fetches {
-                self.price.seen(toks.len(), t.elapsed().as_secs_f64() * 1e3);
+                self.price.seen(toks.len(), took * 1e3);
             }
             st.passes += 1;
             st.decode_s = t1.elapsed().as_secs_f64();
             let right = tree.follow(|g| Some(next[row(g)]));
             let keep: Vec<usize> = [0].into_iter().chain(right.iter().map(|&g| row(g))).collect();
+            st.came += keep.len();
             // what the model said after each row that came true
             fresh = keep.iter().map(|&r| next[r]).collect();
             came = (toks, keep);
@@ -557,6 +587,8 @@ mod tests {
         dice: Option<u64>,
         /// the rows of the last pass
         rows: Vec<(u32, usize)>,
+        /// a pass takes 5 ms and a draft 2
+        slow: bool,
         /// for the disk only
         gpu: Option<Gpu>,
         /// taking up a kept chat fails
@@ -577,7 +609,7 @@ mod tests {
 
     impl Default for Fake {
         fn default() -> Fake {
-            Fake { step: 64, text: Vec::new(), album: Album::default(), copies: Vec::new(), calls: Default::default(), made: Default::default(), full: false, ctx: 100_000, dice: None, rows: Vec::new(), gpu: None, broken: false, held: Default::default() }
+            Fake { step: 64, text: Vec::new(), album: Album::default(), copies: Vec::new(), calls: Default::default(), made: Default::default(), full: false, ctx: 100_000, dice: None, rows: Vec::new(), slow: false, gpu: None, broken: false, held: Default::default() }
         }
     }
 
@@ -614,6 +646,9 @@ mod tests {
         fn forward(&mut self, tokens: &[u32], parents: &[usize], _: Sampling) -> io::Result<Vec<u32>> {
             assert!((1..=MAX_ROWS).contains(&tokens.len()) && self.text.len() + tokens.len() <= self.ctx, "a pass that does not fit");
             self.rows = tokens.iter().copied().zip(parents.iter().copied()).collect();
+            if self.slow {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let next = |i: usize| {
                 let mut path = vec![i];
                 while self.rows[path[path.len() - 1]].1 != ROOT {
@@ -632,6 +667,9 @@ mod tests {
         }
         fn draft(&mut self, pending: u32, _: Sampling) -> io::Result<Option<Draft>> {
             let Some(dice) = &mut self.dice else { return Ok(None) };
+            if self.slow {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             let mut text = [&self.text[self.text.len().saturating_sub(2)..], &[pending]].concat();
             let (mut tree, mut at) = (Tree::default(), ROOT);
             for i in 0..roll(dice, 12) {
@@ -723,6 +761,42 @@ mod tests {
 
     fn decoder(fake: Fake) -> Decoder {
         Decoder { model: Box::new(fake), eyes: None, mem: Memory::default(), price: Price::new(vec![(1, 1.0)], 0.0, 1), guesses: 0, stop: Vec::new(), shelf: None }
+    }
+
+    /// The time of the passes and of guessing is measured apart, and what was
+    /// expected of each pass is summed beside what it gave.
+    #[test]
+    fn a_cycle_is_split_and_compared_with_the_price() {
+        let ask = |dice: Option<u64>, guesses: usize, new: usize| {
+            let mut d = decoder(Fake { slow: true, dice, ..Default::default() });
+            d.price = Price::new(vec![(1, 1.0), (64, 1.0)], 0.0, 1);
+            d.guesses = guesses;
+            d.generate(&vec![1, 2, 3].into(), new, Sampling::default(), &|_| true, |_, _| true).expect("an answer")
+        };
+        // one pass of one row: 1 ms, before the price learns from the pass
+        let one = ask(None, 0, 2);
+        assert!((one.want_pass_s - 0.001).abs() < 1e-9 && one.want_tokens == 1.0, "{one:?}");
+        let plain = ask(None, 0, 40);
+        let n = plain.passes as f64;
+        assert_eq!((plain.new, plain.passes, plain.came), (40, 39, 39));
+        assert!(plain.exact_s >= 0.005 * n && plain.guess_s < 0.001 * n, "{plain:?}");
+        // this model says it fetches, so the price learns that it is slow
+        assert!(plain.want_tokens == n && plain.want_pass_s > 0.001 * n && plain.want_pass_s < plain.exact_s, "{plain:?}");
+
+        let guessed = ask(Some(5), MAX_ROWS - 1, 40);
+        let n = guessed.passes as f64;
+        // the drafter is certain: more than one token a pass, expected and real
+        assert!(guessed.passes < 39 && guessed.came > guessed.passes && guessed.want_tokens > n, "{guessed:?}");
+        assert!(guessed.came + 1 >= guessed.new, "{guessed:?}");
+        assert!(guessed.exact_s >= 0.005 * n && guessed.guess_s >= 0.002 * n, "{guessed:?}");
+        assert!(guessed.rest_s() >= 0.0 && (guessed.exact_s + guessed.guess_s + guessed.rest_s() - guessed.decode_s).abs() < 1e-9, "{guessed:?}");
+
+        let mut both = plain;
+        both.add(&guessed);
+        assert_eq!(both.came, plain.came + guessed.came);
+        for part in [|s: &Stats| s.exact_s, |s: &Stats| s.guess_s, |s: &Stats| s.want_tokens, |s: &Stats| s.want_pass_s] {
+            assert!((part(&both) - part(&plain) - part(&guessed)).abs() < 1e-9);
+        }
     }
 
     /// The text is read as far as somebody waits, and answered as without
