@@ -9,7 +9,7 @@ Where it stands, 2026-12-26, *measured*, free chat greedy / T=.7 / T=1, tok/s ag
 | Glimmer 30B | 80 / 88 / 82 | 190 |
 | Qwen3.8-27B Q6_K | 79 / 80 / 77 | 133 |
 | Qwen4-35B-A3B | 189 / 203 / 207 | 599 |
-| Qwen3-0.6B | 739 / 721 / 669 | 3044 |
+| Qwen3-0.6B | 803 / 772 / 707 | 3044 |
 | RVN Q4_K_M (27B, no goal set) | 97 / 94 / 86 | |
 
 `magic bench <model> work` against long answers in the real opencode: RVN 80 / 80.3, Qwen4 189 / 183.8, Qwen3.8 59 / 61.8 (two answers only; a third did not end within 560 s).

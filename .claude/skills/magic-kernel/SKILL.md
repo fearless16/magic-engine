@@ -63,6 +63,7 @@ Order of work:
 | Round with `v + 1536 - 1536` in an expression that is not `precise` to its last step | The driver leaves the rounding out. The kernel was fast and IQ4 weights were off by one step |
 | Assume a small slow kernel waits for loads | The delta nets do not: loading 8 rows ahead made 16 rows go from 1.75 to 3.04 ms. Their cost is 16 `subgroupAdd` per row. Take out the loads, then the sums, and time both before rewriting |
 | Give a kernel that lives from many groups at once 20 KB of shared memory, or many more registers | Fewer groups fit on a compute unit. The same states of the delta nets, 32 rows of a chain: in shared memory +5.4 ms per pass, in registers +2.8, in GPU memory +0.3 (E58) |
+| Set a limit from the large models only | An attention path that gained on RVN cost the 0.6B 7%, because its passes have one row and last 1.5 ms. Run the 0.6B, old against new, after every change to a kernel it uses |
 | Load in small steps because the registers might run out | Waiting is most of the time of small passes. All values of 16 positions asked for at once: 4.6 to 2.0 ms (E62). Try the largest step first, then smaller ones |
 | Spread a sum over 64 lanes when the row fits on four | Two sums over all lanes per token and row were half the time of a delta net (E60). One lane per row is too few: 256 registers, slower than before |
 | Trust the pass time that `tune` measures for guessed passes | It knows no text and no tree. Stamp or time real passes by their number of rows: 30.4 ms became 31.7 |

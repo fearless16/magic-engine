@@ -11,7 +11,7 @@ use crate::rows::MAX_ROWS;
 /// As in far.glsl: positions per workgroup of far_sum.comp, and how many a
 /// row has to see before it is worth it.
 const SEG: usize = 8192;
-const LEAST: usize = 128;
+const LEAST: usize = 512;
 
 /// Where rows wait for a matrix: as f16 for the matrix cores, or as int8 with
 /// scales.
