@@ -24,6 +24,8 @@ magic bench qwen3-0.6b work
 magic bench qwen3-0.6b long book.txt
 ```
 
+`magic bench` compares plain and guessed answers in several rounds, on free chat, on prompts with thinking, on a long context and on text that copies (`magic bench <model> free`, `thinking`, `long`, `code` or `picture` runs one of them). For the four models of the goal table it ends with how far free chat is from the goal.
+
 `work` gives the speed a coding agent such as opencode sees: 40,000 tokens of code to read, then long answers with much thinking. The last one shows how reading and writing slow down as a chat gets longer.
 
 In `magic chat` Enter sends, and Enter stops an answer that is being written. Several lines pasted at once are one message. `/new` starts over, `/bye` ends.

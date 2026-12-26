@@ -9,7 +9,7 @@ Do these in order. A number from a run that skipped a step is not reported.
 
 1. **GPU free?** Look for `llama-server`, `llama-swap`, `magic`, games. Do not stop a program you did not start; ask. Never run two GPU jobs at once.
 2. **Fresh binary?** `cargo build --release --bin magic`. Do not set `CARGO_TARGET_DIR`. If the build fails because `magic.exe` is in use, a server is still running.
-3. **Measure:** `./target/release/magic bench <model>`. It runs greedy, T=0.7, and T=1 with top 20 and 0.95. Under a minute on the 0.6B, about a minute on Qwen4, several on Glimmer 30B, so run Glimmer in the background. `magic bench glimmer free` or `code` runs a part.
+3. **Measure:** `./target/release/magic bench <model>`. It checks the text greedy, at T=0.7, at T=1 with top 20 and 0.95 and on one whole answer, then measures free chat (the four prompts every number since 2026-12-23 was measured on, thinking off; only these count for the goal), thinking (three other prompts, thinking on), a long context, code edit and pictures in rounds, plain and guessed in turns. It prints the middle of the rounds with the lowest and highest; `noise` means the difference is smaller than the spread. About 3 minutes after loading on a 30B model (*projected*), so run it in the background. `magic bench glimmer free`, `thinking`, `long`, `code` or `picture` runs a part.
    `magic bench <model> work` is what a user of opencode feels: 40,000 tokens of code, then long answers with much thinking. A single answer lies up to a fifth beside the average, so compare totals, never one answer.
 4. **Text gate:** it must end with `identical text ... n/n`. If not, there is no speed to report. Fix that first.
 5. **Quality gate**, after any change to shaders, weights or model code:
@@ -37,7 +37,8 @@ Do these in order. A number from a run that skipped a step is not reported.
 
 # Reporting
 
-- Gain means: against the fixed table in `AGENTS.md`. The `gain` column of `magic bench` compares with our own plain mode, which is slower than llama.cpp. Never quote it as progress.
+- Gain means: against the fixed table in `AGENTS.md`. The `x` number of `magic bench` compares with our own plain mode, which is slower than llama.cpp. Never quote it as progress.
+- The last line of `magic bench` sets free chat against the goal.
 - Free chat and code edit go on separate lines. Only free chat counts for the goal.
 - Say whether guessing was on, and whether the other engine had it too.
 - Total throughput over many chats is not the speed of one chat. Never mix them.
