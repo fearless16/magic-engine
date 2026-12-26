@@ -51,6 +51,7 @@ Whoever writes code (a person or an agent) reads this list first; whoever review
 | `matf.comp` shared the columns among its subgroups correctly only for the width of the one Qwen4 file here. Other widths that the loader allows were read twice or left out, and every gate was green | What the loader lets through is what a kernel is tested with: every size at the edges, against plain arithmetic. Or the loader refuses it (heads over 512 values) |
 | The first test of that kernel worked out its own push constants, so it could agree with a mistake | A kernel test starts the kernel through the engine's own function (`Extra::loose`) |
 | A temperature of 1e-45 passed `> 0`, 1/T became infinite, and the token with the lowest number won | A limit for "none" is one named place (`Sampling::draws`, `sharpness`), not a `> 0.0` at every use |
+| `Tape::mark` was taken out of a pass as if it only took the time. It is a barrier too: the pass ran without an error and wrote nonsense | Every step that reads what the step before wrote ends the one before with a `mark` or a barrier. An experiment has a control whose result is known (here: 1.000) |
 
 ## Memory: no silent out-of-bounds
 
@@ -98,6 +99,7 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | Three `--ignored` tests that load a model ran in one process. The second and third died with "out of GPU memory" | GPU memory comes back only when the process ends. One such test per process, by name |
 | `cargo build` ran in the wrong checkout, because an earlier command had left the shell in another folder | One absolute path per command when there is a worktree; check `pwd` before a build |
 | A new kernel gave garbage; an hour went into the kernel. The test's own `f32_to_f16` turned every negative number into 65504 | Print inputs, parts and result next to the reference before you touch the kernel. A helper with a "only used for ..." comment gets fixed before it gets a second user |
+| The new `magic bench` said 105 tok/s for Glimmer where 80 was known. The engine was the same; its new free-chat prompts (maths, a program, thinking on) are easier to guess | A speed belongs to its text. When the prompts change, run the old ones on the same day too, and keep the goal on the old ones |
 
 ## Code
 

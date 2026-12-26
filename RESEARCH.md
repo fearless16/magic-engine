@@ -293,6 +293,7 @@ What limits it:
 | E60 | A delta net keeps each row of its state on four lanes instead of all 64, so most sums need no other lane; and the answer of a row comes from the state before it, so a guess that nothing follows changes nothing and needs no copy of the state | *Projected* 5x for one lane per row, *measured* slower: 64 rows 52.9 to 55.8 ms, too many registers. Four lanes, RVN, old, new, old, new: 16 rows 32.0 / 30.3 ms, 32 rows 36.5 / 34.3, 64 rows 52.9 / 48.7; the kernel alone about half the time from 8 rows on. A real pass of 16 guessed rows gained only 0.4 ms from both (32.1 / 31.7): it also reads a text and branches | Works, in the engine. Reading 9 to 14% faster on RVN; a guessed cycle about 3% |
 | E61 | How likely a guess of the layer inside the file must be to be followed comes from what one more row costs, measured at the start (0.35 on dense models, 0.65 on Qwen4), instead of 0.35 everywhere; and the price of a pass is also measured one row past each block of 16 | Qwen4 free chat, one run each, greedy / T=.7 / T=1: 185 / 193 / 201 to 192 / 203 / 203 tok/s, tokens per pass 2.45 to 2.26; later runs of the same build 185 to 194 greedy. RVN 17 rows cost 32.2 ms where the old line said 30.9 | Works, in the engine, about 3% on Qwen4, nothing on dense models |
 | E62 | Attention where every row looks at its own list of blocks (Qwen4 with its index), on the matrix cores: the 8 heads that share keys and values read them once together instead of each alone (`attn_cm.comp`) | *Measured* on Qwen4, 10 layers of full attention, ms per pass, before and after. After 6,000 tokens: 1 row 0.59 / 0.75, 4 rows 0.60 / 0.72, 8 rows 1.03 / 0.71, 16 rows 2.33 / 0.71, 64 rows 9.15 / 1.63; the whole pass of 64 rows 38.9 / 30.8. What made it fast: all loads of a part at once (64 rows 4.6 to 2.0 ms), and no exchange over 32 lanes where a broadcast does. 16 or 32 subgroups per group instead of 8 are slower. Reading a text of 4,000 to 22,000 tokens 1377-1407 to 1640-1702 tok/s | Works, in the engine. Reading about 20% faster; a guessed pass of 1 to 4 rows loses 0.15 ms, one of 8 rows gains 0.3. Agreement with llama.cpp 1533 of 1600, long texts 289, 299 and 299 of 300 |
+| E63 | Where a 5x guesser could come from: half of the model itself, or a small model of the same or another family | See "What can guess well enough (E63)" in section 7. The middle of Glimmer does not know the end (0.26 the same next token at half depth, with a fitted map); a 4B model gives 2.6 to 4.6 tokens per pass; a low-bit copy as a middle step is worth nothing with today's guesser (*projected*) | **Closed** in these forms |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -508,13 +509,53 @@ Thought through again on 2026-12-25, on paper only, all speeds *projected*:
 
 Not measured yet:
 
-- how deep into a 27–30B model the final token is already settled
+- how deep into a 27B model with state-space layers the final token is already settled (Glimmer: E63)
 - skipping rows instead of columns
 - E21 with 3–7 top bits
 - decoding speed of an entropy code (only estimated)
 - the E1–E6 ideas on a 27–30B model; they were closed on 0.6B only
 
 The GPU engine runs the Qwen3.8-27B since 2026-12-25 (`TODO.md`, 21e); the archived CPU engine does not.
+
+### What can guess well enough (E63)
+
+Three sources, all *measured* greedy on recorded answers unless it says otherwise.
+
+**1. The model's own first layers.** Glimmer 30B, 4 answers of 400 tokens, share of the same next token as the full pass (control: the true end states through the same path give 1.000):
+
+| State taken after | As it is | With a fitted linear map | One path, up to 15 guesses |
+|---|---|---|---|
+| 13 of 52 layers | 0.002 | 0.260 | 1.35 |
+| 26 | 0.005 | 0.260 | 1.35 |
+| 39 | 0.131 | 0.396 | 1.65 |
+| 49 | 0.435 | not fitted | 1.8 (as it is) |
+
+The map was fitted on 15,088 states of answers to other questions; with half of them the share was at most 0.009 lower, so more text of this kind would hardly help. Leaving out every eighth layer between 8 and 43 costs more (0.779) than the 2-bit copy of E32 (0.845). Not tested: a map that is not linear or that sees earlier tokens.
+
+**2. A small model of its own**, 4B at Q4_K_M. Agreement of the first choice, and tokens per pass of the best tree, calculated from the measured chances (12 answers, 197 to 400 tokens each):
+
+| Small model | For | First choice | One path | 16 rows | 32 rows | 64 rows |
+|---|---|---|---|---|---|---|
+| Qwen3.5-4B (same family) | RVN | 0.622 | 3.0 | 4.0 | 4.6 | 5.2 |
+| | Qwen4 | 0.566 | 2.8 | 3.7 | 4.1 | 4.5 |
+| Gemma 4 E4B (another family) | RVN | 0.561 | 2.6 | 3.4 | 3.7 | |
+| | Qwen4 | 0.469 | 2.2 | 2.7 | 3.0 | |
+| | Glimmer | 0.455 | 2.0 | 2.6 | 2.8 | |
+
+For RVN the layer inside the file reaches about the same (3.6 to 4.1) for far fewer bytes. For Qwen4 the small model of the same family knows more than the layer (2.2 to 2.7), but one guessed token reads its 2.7 GB, about 4.4 ms at full memory speed (*projected*), where the goal is 1.67 ms per token.
+
+**3. A low-bit copy as a step between the free guesser and the exact model.** With `g` tokens per pass from the guesser, a copy that costs the share `s` of an exact pass, and even if the copy were always right, the gain over guessing for the exact model directly is at most `1/s`. *Projected* tok/s from the pass times and the agreements of E32 and E52b (the ones of the 27B taken for Glimmer too), best number of copy passes per check:
+
+| Copy | g = 3.3 (today) | g = 6 | g = 10 | g = 15 |
+|---|---|---|---|---|
+| Glimmer, 0.904 at 57% of the bytes | 73 | 99 | 129 | 165 |
+| Glimmer, 0.942 at 70% | 76 | 112 | 145 | 198 |
+| Qwen3.8-27B, 0.904 at 48% | 60 | 82 | 104 | 131 |
+| Qwen3.8-27B, 0.942 at 59% | 63 | 92 | 119 | 157 |
+
+Today without a copy: 80 and 79. The copy checks one path here; several would help it a little.
+
+**What follows.** A guesser that brings 10 tokens per exact pass needs no copy at all, so on the GPU a copy is not the missing part. Everything hangs on the first guesser. Glimmer needs about 7 tokens per pass at today's cycle, or 6 if guessing cost no GPU time.
 
 ---
 
@@ -570,6 +611,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E47 | `target/research/e47/stack.py <step>` (about 7 minutes with three at once), `law.py` (the equation) | Logs there; needs `target/research/e33/fwd.pt` |
 | E46 | `target/research/e42/whole.py` | `whole.log` there |
 | E41 | `target/research/e38/kv.py` | Texts: `target/research/e36/texts2.json` |
+| E63 | `target/research/e63/depth.patch` (against `src/bin/magic/model/dense.rs`), `fit.py`, `score.py`, `ladder.py`, `sib/` | `target/research/e63/*.out`, `sib/*.json` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
@@ -609,4 +651,5 @@ Disk use is about 71 GB:
 - **A yardstick that always answers the same proves nothing.** Count the different answers before you count the equal ones (E50).
 - **The time of one step in a profile can belong to its neighbour.** On the 27B "norm" showed 8.0 of 39.7 ms. Made faster it showed 0.1 ms, a matmul 6 ms more, and the pass 39.3. Only the whole pass counts (E50).
 - **A stand-in file proves only what its author thought of.** The real 125B failed twice at loading: a missing list and two packed matrices (E51). Read the header of the real file first; it is the first few MB of the download.
+- **`Tape::mark` is a barrier too, not only a time stamp.** Taken out as "only for the profile", it left a pass that ran without an error and wrote nonsense. The control, 0.0 instead of about 1, showed it (E63).
 - **Time on an idle machine.** A game running in the background doubled the pass time in E17.

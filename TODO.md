@@ -316,6 +316,8 @@ The CPU-only plan needed about 15 here. With the GPU it is about 3.
 - [ ] Guess from the copy's own second choices of the last pass
 - [x] A wider tree over DFlash: DDTree (arXiv 2604.12989) reports 6.6 tokens per pass instead of 4.3 on its own test, we have 3.5. Replayed on our chat texts, *measured*: 15 guesses 3.30, 31 3.59, 47 3.74, 63 3.83 tokens per pass; another scale of the scores changes nothing. Closed
 - [ ] **For the user to decide:** a guesser that learns on the idle CPU while chatting. Rule 3 says no training; this would be automatic and the exact model still checks every token
+- [ ] Budget for that decision (E63): the free guesser has to go from about 3.3 to about 7 tokens per pass on Glimmer; a copy, a 4B model and the first half of the model itself do not get there. Cheapest test, offline and outside the engine: record what the drafter offers and what the model wrote on a few long chats, let a small correction learn from the first part, and count tokens per pass on the later part. Under 4.5 on Glimmer closes it
+- [ ] A small one for temperature > 0: accept a guess by the best joint draw of both chances instead of the same noise (E35). Same chances for every text, but not the same text as without guessing, so rule 2 would need a new check. **For the user to decide**; gain not known
 - [ ] Shared memory of earlier answers across chats (already in the server), measured over a day of real use
 
 ## 4. Every model
