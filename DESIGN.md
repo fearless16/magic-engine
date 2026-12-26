@@ -19,7 +19,7 @@ A module only uses the ones above it in this table. The order is the order of th
 | `gpu/` | Driver (`vk`), matrices (`mat`), finding the best rows of a tall one without reading all of it (`find`), kernels (`pipes`), rows and cache slots of a pass (`pass`), recording a pass (`tape`) | Any model |
 | `image/` | Picture files: bytes to pixels, resizing | Models, GPU |
 | `vision/` | Pixels to vectors: what a vision file says (`lens`), one encoder for all of them on the GPU (`steps`), which picture stands where in a text (`album`) | Text models, chats |
-| `guess/` | What may follow and how likely it is (`memory`, `lattice`), the best tree of it (`grow`), how much of it to check (`price`) | GPU, models |
+| `guess/` | What may follow and how likely it is (`memory`, `lattice`), whom to believe (`choose`), the best tree of it (`grow`), how much of it to check (`price`) | GPU, models |
 | `model/` | One file or folder per family: `dense` with its drafter `dflash`, `qwen4/` | Text, chats, decoding |
 | `decode` | The loop: guess, check, keep | Which model it is, what a token means |
 | `chat`, `voice`, `session` | Chat formats, tool calls, text from tokens | GPU |
@@ -31,6 +31,8 @@ A module only uses the ones above it in this table. The order is the order of th
 **`Model`** (`model/mod.rs`): `forward` tries a tree of rows and keeps nothing, `commit` says which rows become text, `truncate` goes back. What a row answers never depends on the other rows of its pass. This is all a decoder needs to guess without changing the text. `facts()` answers questions about a model, so nobody has to ask which one it is. `park` sets a copy of the text aside in system memory (`model/park.rs`), `resume` takes one up again and leaves the copy there. `keep` and `recall` do the same with the disk (below). Not every model can cut a text at any place: Qwen4 goes back to a snapshot of its state, layers with a window only as far as they still have the rows. `left` says what a cut would leave. `expect` says which tokens probably come next, so that a model can prepare them while the GPU still works; it may never change a result. `swallow` takes rows of a prompt as text without saying what follows them, for models that can leave work out then; afterwards everything has to be as after `forward` and `commit`. `hold` names the places where this text parts from others that are known: a model that needs snapshots to go back drops those last.
 
 **`Guesser`** (`guess/mod.rs`): `after(guess)` says what may follow it, with chances. A drafter, a lattice, a finished tree and the memory of earlier text all fit. `grow` takes a list of them: where the first knows nothing more, the next goes on.
+
+**`Chooser`** (`guess/choose.rs`): the guesser that asks all others. The drafter, the memory of earlier text and the 16 likeliest tokens of earlier rows of the exact model (`Model::list`) each say how likely a token is, and a weight for each of them turns that into one chance. The weights belong to the model, so none is written into the code: every pass tells which token was right, and `fit` works them out at the end of an answer, each time half as much again is known. It learns apart for greedy and for drawn answers. Until 150 tokens are known, the drafter and the memory guess one after the other as before. So that this is not the case for long, `Session::practise` answers up to six questions of its own, each in both ways, the first time a model is loaded, for at most 12 s. The weights lie in `~/.magic/guessing`, one small file for each model and build of magic, and hold no text. `magic bench`, `guess` and `check` neither read nor write them. Wrong weights cost time, never the text.
 
 **`Tape`** (`gpu/tape.rs`): the only place that knows how a shared shader takes its arguments. A model writes its layers with `input`, `mul`, `split`, `attn`; kernels that only one model has go through `go`.
 
@@ -76,7 +78,7 @@ The measured times are in [TODO.md](TODO.md), section 6; what else was learned a
 |---|---|---|
 | Model family | A file in `model/` with `FAMILY`, implements `Model` | One line in `FAMILIES` |
 | Vision file | A `Rule` in `vision/lens.rs` | Only what no earlier file needed: a step in `vision/steps.rs`. A text model that can see says so with `sees` in its `FAMILY` |
-| Way to guess | Implements `Guesser` | One entry in the list `Decoder::guess` hands to `grow` |
+| Way to guess | A source in `guess/choose.rs`: what it says about each candidate, in `Seen::step` | `SOURCES` and `INPUTS` there. If it also has to guess before the chooser knows enough: `Guesser`, and an entry in the list of `Decoder::guess` |
 | Shared kernel | Shader, a pipeline in `gpu/pipes.rs`, a method on `Tape` | Nothing in the models that do not use it |
 | Weight type | If a `Kind` we have can hold its values exactly: a line in `Form::of` in `weights.rs`. Else a new `Kind`, and how to unpack it in `matmul_f16.comp` | A test against plain arithmetic in `weights.rs` or `gpu/tests.rs` |
 | Chat format | `Style` in `chat.rs` | Nothing |

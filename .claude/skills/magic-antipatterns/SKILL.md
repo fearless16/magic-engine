@@ -103,6 +103,9 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | A correction of the drafter lowered its loss on unseen chats by 7% and gave fewer tokens per pass (3.29 for 3.37) | Loss is a hint only. Judge a guesser by tokens per pass in a replay, next to the best case its offers allow |
 | A new research script was written over an old one of the same name that `RESEARCH.md` cites. `target/` is not in git; only the session log still had the text | Look whether the name is free before you write a file under `target/research/` |
 | The research scripts of E64 to E67 used the scores of Glimmer as the output head gives them. The model multiplies them by 0.196 and caps them at 20 first, so every chance in the scripts was wrong. Nobody saw it, because each number was compared with others made the same way | Before recorded scores are used, draw the token again from them with the recorded noise. It has to be the token of the text (97 to 98% here, 77 to 82% with the raw scores). Read `logit_scale` and `final_logit_softcapping` from the file |
+| The bench asks the same questions several times, and the chooser learned from them: 84.7 to 86.1 tok/s on Glimmer where 81.7 is right | What learns while it runs is put back to the same state before every run of a measurement, and a measurement neither reads nor writes what is kept on the disk |
+| The practice questions held nothing to copy, so code edits fell from 273 to 253 tok/s while free chat rose. Free chat alone would have hidden it | After a change to guessing run all four sets of `magic bench`, not only the one that should gain |
+| The chooser waited for 400 known steps. Without a drafter Glimmer got 215 in the time allowed, so the new code never ran and gave the old speed to the digit | Exactly the old number means: first prove that the new code ran. Try the slowest case, not only the fast test model |
 
 ## Code
 

@@ -32,7 +32,7 @@ const SOME: f32 = 1e-3;
 /// Guesses less likely than this are not followed.
 const HOPELESS: f32 = 1e-4;
 /// Steps whose right token is known, before weights are worked out at all.
-const ENOUGH: usize = 400;
+const ENOUGH: usize = 150;
 /// Steps kept to learn from; the oldest go first.
 const STEPS: usize = 8000;
 /// Rows kept of an answer; the oldest go first.
@@ -84,9 +84,9 @@ struct Lesson {
 }
 
 impl Lesson {
-    /// Each time it knows twice as much, and later whenever all is new.
+    /// Each time it knows half as much again.
     fn due(&self) -> bool {
-        self.new >= self.from.clamp(ENOUGH, STEPS)
+        self.new >= (self.from / 2).max(ENOUGH)
     }
 }
 
@@ -711,10 +711,10 @@ mod tests {
         assert!(d.resume(&bytes));
         assert_eq!((d.lessons[1].weights, d.lessons[1].from), (c.lessons[1].weights, 1234));
         assert!(d.lessons[0].weights.is_none());
-        // it learns on, but not before it knows as much again
-        d.lessons[1].new = 1233;
+        // it learns on, but not before it knows half as much again
+        d.lessons[1].new = 616;
         assert!(!d.lessons[1].due());
-        d.lessons[1].new = 1234;
+        d.lessons[1].new = 617;
         assert!(d.lessons[1].due());
     }
 }

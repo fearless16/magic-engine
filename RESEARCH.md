@@ -1,4 +1,4 @@
-# CPU / SSD research log (E1–E69)
+# CPU / SSD research log (E1–E70)
 
 **Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
@@ -300,6 +300,7 @@ What limits it:
 | E67 | Choosing by meaning on Glimmer, without a drafter: the scorer of E66 also gets the exact model's last state, through linear maps solved in closed form | See "Choosing by meaning, without a drafter (E67)" in section 7. *Counted* offline on recorded live rows, no live run: 2.02 tokens per pass against 1.93, 68 tok/s calculated against 64 (goal 190); about 66 with the *projected* cost of the maps | **Closed** as the way to 5x: a real gain, but 5% where 180% is missing |
 | E68 | A meter on every weight (Qwen3-0.6B, Glimmer 30B): how much each one moves the final token, how few bits are enough if they are placed by that, and how much of every input is already known from earlier rows | See "What every weight does to the final token (E68)" in section 7. *Measured* offline: impacts cancel to 0.017% of their size and are spread over all weights; same winner with an ideal code: 3 bits .943, 2 bits .877, 1 bit .757; the last 64 rows save 0.4 to 0.5 bits. *Projected*: a copy reaches 62 tok/s alone, 103 with the drafter (goal 190) | **Closed** as the way to 5x: skipping weights, a low-bit copy with bits by impact, and the known span |
 | E69 | A judge that learns from the exact passes of the running chat (Glimmer 30B, offline): a net with 5.8 million weights that gets the last exact state and says what the model will say 1 to 8 places ahead | See "A judge that learns from the running chat (E69)" in section 7. Tokens per pass on recorded live rows, without the drafter: no judge 2.090, standing still 2.140, learning 2.177 (72.3 tok/s *calculated*, without the time of the judge; needed about 5.4). With the drafter 3.566 becomes 3.586 (104.3). Four times the text for its start adds 0.02. Also corrects the scores of E64 to E67 | **Closed** as the way to 5x: what it learns is real but small |
+| E70 | The chooser of E66 in the engine, fitted by itself on any model: linear weights, learned from the engine's own passes, first from six built-in questions when a model is loaded | See "The chooser in the engine (E70)" in section 7. *Measured* live, free chat, tok/s before and after: Glimmer 78.5 / 81.7, Glimmer without its drafter 38.5 / **56.3**, Qwen3-0.6B 806 / **940**, RVN 87.0 / 90.4, Qwen4 208.7 / 211.2, Qwen3.8-27B 76.5 / 77.4. Same text everywhere | **Works, in the engine.** Large without a drafter, small with a good one |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -798,6 +799,53 @@ Four times the text brings 0.02 tokens per pass; 3.2 are missing.
 
 With the right scores the last state adds only 1.3% over the control. The verdicts of E64 to E67 do not change.
 
+### The chooser in the engine (E70)
+
+E66 chose better on Glimmer with weights fitted by hand on Glimmer. Rule 3 forbids that for the engine, so the question was: can every model find its own weights, how fast, and does it help on all of them?
+
+**What is learned.** Six sources speak about each candidate: the drafter, the memory of earlier text, and four kinds of rows of the exact model (the row of the last pass at the same place after the same token, the last row after the same two tokens, after the same token, and the best any row of the last pass gave the token there). 23 inputs per candidate, linear, softmax over the candidates and "none of them", solved by Newton's method. The right token of every step comes free with every pass.
+
+**How much text it needs** (Glimmer, recorded rows, *counted* offline, tok/s *calculated*):
+
+| Text to learn from | With the drafter | Without |
+|---|---|---|
+| None (the rule before) | 90.3 | 48.0 |
+| 1 chat, about 400 steps | 97.3 | 64.0 |
+| 3 chats, about 1,190 steps | 99.6 | 65.0 |
+| 10 chats, about 3,550 steps | 100.5 | 66.3 |
+
+Lists of 8, 16, 32 or 64 tokens per row give the same within 0.3 tok/s, so the GPU hands over 16. That costs 0.06 ms per pass on the 0.6B (1.45 to 1.51 ms for one row), *measured* old, new, old, new.
+
+**Live**, `magic bench <model> free`, the usual sampling of each model, the middle of several rounds of one start, the chooser fitted only on the built-in questions, tok/s *measured*:
+
+| Model | Drafter | Before | After | |
+|---|---|---|---|---|
+| Glimmer 30B, drafter file taken away | none | 38.5 | **56.3** | +46% |
+| Qwen3-0.6B | none | 806 | **940** | +17% |
+| Glimmer 30B | DFlash 2 | 78.5 | 81.7 | +4% |
+| RVN Q4_K_M | layer in the file | 87.0 | 90.4 | +4% |
+| Qwen4-35B-A3B | layer in the file | 208.7 | 211.2 | +1%, noise |
+| Qwen3.8-27B | layer in the file | 76.5 | 77.4 | +1%, noise |
+
+Other text, all four sets of the bench (long context is one prompt only):
+
+| Set | Glimmer, before | After | Qwen3-0.6B, before | After |
+|---|---|---|---|---|
+| Thinking | 124.6 | 128.1 | 912.8 | 1059.1 |
+| Long context | 118.8 | 146.1 | 535.0 | 636.0 |
+| Code edit | 273.0 | 276.7 | 1897.8 | 2514.8 |
+
+Plain passes of the 0.6B got slower, 691.8 to 662 tok/s, because every pass now hands over the lists. The same text with and without guessing in 48 of 48 comparisons on both models; `magic check glimmer` 98.9%, as before. Not tested: a model larger than the GPU.
+
+**The live gain with a drafter is smaller than the count said** (+4% instead of +8 to 11%): other texts, and the six questions are little to learn from. With 1,600 steps Glimmer reached 83.8, but that practice takes 30 s. In use the chooser goes on learning from real answers.
+
+**Three things that went wrong on the way**
+- The first live number was 84.7 to 86.1 on Glimmer. The chooser had learned from the bench's own questions, which come several times. Now each run of the bench starts from the same weights, and the bench neither reads nor writes the kept ones.
+- With questions that never copy anything, code edits on Glimmer fell from 273 to 253 tok/s, because the chooser had not seen that a copy can be trusted far. One of the six questions is now a small code edit.
+- Glimmer without a drafter gave exactly the old speed at first. At 36 tok/s the practice ended after 215 steps, and 400 were asked for. 150 are enough.
+
+**Verdict: works.** It gives most where it is needed most: models without a drafter. It is not the way to 5x by itself: Glimmer is at 43% of the goal.
+
 ---
 
 ## 8. Running it again
@@ -859,6 +907,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E67 | `target/research/e64/`: `maps.py`, `mapx.py`, `mean.py`, `ctl.py`, `more.py`, `newnames.py`, `curve.py`, `cost.py` | `mean.log`, `names.log` (state from another place), `names2.log`, `curve1.log`, `curve3.log`, `mapx.log`, `more.log` |
 | E68 | `target/research/e68/`: `impact.py`, `units.py`, `bits.py` (0.6B), `gl.py`, `glimmer.py`, `where.py`, `span.py`, `budget.py`, `judge.py` | `units.log`, `bits*.log`, `glimmer.log`, `where.log`, `span.log`, `g/*.pt` |
 | E69 | `target/research/e69/`: `judge.py` (net), `prior.py`, `prior_n.py` (its start), `fixed.py` (right scores), `online.py`, `full.py` (counts), `ridge.py`, `cost.py` | `p/full-*.txt`, `p/log-*.txt`, `p/prior*.pt` |
+| E70 | `src/bin/magic/guess/choose.rs`, `Session::practise`; the counts: `target/research/e69/plain2.py` | `target/research/e69/p/plain-*.txt`, `few-*.txt`, `e70-live/` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |

@@ -50,6 +50,8 @@ ctx    = max
 
 `keep` is how many GB of long chats the server keeps on the disk (`30`), so that a chat of yesterday goes on without being read again. They lie in `.magic\chats` in your home folder, **with their text in plain form, not encrypted**; the oldest go first when the room is used up. `keep = 0` keeps none and leaves those already there; delete the folder while magic is not running to be rid of them. Chats with pictures are not kept, and a new version of magic reads each chat once more.
 
+The first time a model is loaded, magic answers a few questions of its own (up to 12 seconds) to learn how to guess that model, and it goes on learning while you use it. What it learns are a few hundred numbers in `.magic\guessing` in your home folder, no text. They change the speed, never the answers. Delete the folder and it learns anew.
+
 ## Coding with it
 
 ```powershell

@@ -48,14 +48,15 @@ pub struct Usual {
     pub progress: bool,
 }
 
-/// What the model answers to find out how it is best guessed: all kinds of text.
+/// What the model answers to find out how it is best guessed: all kinds of
+/// text.  Copying comes early, because a copy can be trusted much further.
 const PRACTICE: [&str; 6] = [
     "Why is the sky blue? Explain it to a curious child.",
+    "Give me this back with a timeout of 30 seconds, and nothing else:\n\nimport json\nimport urllib.request\n\ndef fetch(url, tries=3):\n    for i in range(tries):\n        try:\n            with urllib.request.urlopen(url) as answer:\n                return json.load(answer)\n        except OSError as error:\n            print(f\"try {i + 1} of {tries} failed: {error}\")\n    return None\n\ndef names(url):\n    people = fetch(url) or []\n    return sorted(p[\"name\"] for p in people if p.get(\"active\"))\n",
     "Write a Python function that finds the longest word in a file, and explain it.",
     "Give me a recipe for lentil soup with a list of ingredients.",
     "Compare trains and planes for a trip of 800 km.",
     "Write an e-mail to a landlord about a broken heater.",
-    "What were the main causes of the French Revolution?",
 ];
 /// Tokens of each of those answers, at most.
 const SHORT: usize = 200;
@@ -123,7 +124,7 @@ impl Session {
         for (i, q) in PRACTICE.iter().enumerate() {
             let ask = self.words.chat(&[Message::user(q)], &[], Effort::Off)?;
             for sm in ways {
-                if waits() && !self.dec.chooser.ready(sm) {
+                if waits() {
                     self.dec.generate(&ask, SHORT, Sampling { seed: i as u32, ..sm }, &|_| waits(), |_, _| waits())?;
                 }
             }
