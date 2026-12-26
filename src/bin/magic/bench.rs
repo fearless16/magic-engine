@@ -12,6 +12,13 @@ use crate::rows::{MAX_ROWS, ROOT, Sampling};
 use crate::session::Session;
 
 const NEW: usize = 256;
+/// Times every set of prompts is measured.
+const ROUNDS: usize = 3;
+/// Tokens of a plain answer in a round: plain decoding is steady, so the time
+/// goes to the guessed side.
+const PLAIN: usize = 48;
+/// Tokens of the text checks with other ways of drawing.
+const CHECK: usize = 64;
 /// The same at every depth of a long text.
 const LONG_NEW: usize = 128;
 
@@ -143,28 +150,114 @@ fn read_cases(s: &Session, file: &str) -> io::Result<Vec<Case>> {
     list.iter().map(case).collect()
 }
 
-/// Writes on from the same prompt without and with guessing.  Adds up both and
-/// says whether the texts are the same.
-fn both_ways(s: &mut Session, prompt: &Prompt, max: usize, sm: Sampling, sum: &mut [Stats; 2]) -> io::Result<([Vec<u32>; 2], [Stats; 2])> {
+/// Middle, lowest and highest speed of several rounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spread {
+    median: f64,
+    low: f64,
+    high: f64,
+    rounds: usize,
+}
+
+impl Spread {
+    fn of(speeds: &[f64]) -> Option<Spread> {
+        let mut v = speeds.to_vec();
+        v.sort_by(f64::total_cmp);
+        let (&low, &high) = (v.first()?, v.last()?);
+        let rounds = v.len();
+        Some(Spread { median: (v[(rounds - 1) / 2] + v[rounds / 2]) / 2.0, low, high, rounds })
+    }
+
+    /// Whether the two lie further apart than the rounds of either do among
+    /// themselves.  One round shows no spread, so then nothing can be said.
+    fn differs(&self, o: &Spread) -> bool {
+        let spread = (self.high - self.low).max(o.high - o.low);
+        self.rounds > 1 && o.rounds > 1 && (self.median - o.median).abs() > spread
+    }
+}
+
+impl std::fmt::Display for Spread {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:.1} ({:.1} to {:.1})", self.median, self.low, self.high)
+    }
+}
+
+/// Which side goes first: plain guessed, guessed plain, plain guessed ..., so
+/// that neither always has the warmer GPU and the fuller file cache.
+fn order(round: usize) -> [usize; 2] {
+    if round % 2 == 0 { [0, 1] } else { [1, 0] }
+}
+
+/// Whether `short`, an answer of at most `most` tokens, is how `long` starts.
+/// None if neither has a token: then nothing was compared.
+fn agree(short: &[u32], long: &[u32], most: usize) -> Option<bool> {
+    let long = &long[..long.len().min(most)];
+    (!short.is_empty() || !long.is_empty()).then(|| short == long)
+}
+
+/// The text gate: how many comparisons found the same text.
+#[derive(Default)]
+struct Gate {
+    same: usize,
+    n: usize,
+}
+
+impl Gate {
+    fn count(&mut self, agreed: Option<bool>, what: &str) {
+        let Some(same) = agreed else { return };
+        self.n += 1;
+        self.same += same as usize;
+        if !same {
+            println!("  DIFFERENT text: {what:.60}");
+        }
+    }
+}
+
+/// Where the time of a cycle went, and what the price model expected of it.
+/// `draft_ms` is what guessing took when the model was tuned.
+fn cycle(st: &Stats, draft_ms: f64) -> Option<String> {
+    if st.passes == 0 {
+        return None;
+    }
+    let per = |v: f64| v / st.passes as f64;
+    let ms = |s: f64| 1e3 * per(s);
+    Some(format!(
+        "a cycle: exact pass {:.1} ms, guessing {:.1} ms (drafter tuned {draft_ms:.1}), rest {:.1} ms; expected {:.2} tokens and got {:.2}, expected a pass of {:.1} ms",
+        ms(st.exact_s), ms(st.guess_s), ms(st.rest_s()), per(st.want_tokens), per(st.came as f64), ms(st.want_pass_s)
+    ))
+}
+
+/// Writes on from the same prompt without and with guessing, at most `max` of
+/// [plain, guessed] tokens, in the `order` given.  Adds up both, and what of
+/// the experts was moved.
+fn both_ways(s: &mut Session, prompt: &Prompt, max: [usize; 2], order: [usize; 2], sm: Sampling, sum: &mut [Stats; 2], moved: &mut [[u64; 3]; 2]) -> io::Result<([Vec<u32>; 2], [Stats; 2])> {
     let most = s.dec.guesses;
     let (mut out, mut each) = ([Vec::new(), Vec::new()], [Stats::default(); 2]);
-    for mode in 0..2 {
+    for mode in order {
         s.dec.guesses = if mode == 0 { 0 } else { most };
         s.dec.mem = Memory::default(); // nothing carried over between runs
         s.dec.model.truncate(0)?;
-        let st = s.dec.generate(prompt, max, sm, &|_| true, |t, _| {
+        let st = s.dec.generate(prompt, max[mode], sm, &|_| true, |t, _| {
             out[mode].push(t);
             true
         });
         s.dec.guesses = most;
         each[mode] = st?;
         sum[mode].add(&each[mode]);
-        if let Some([asked, came, direct]) = s.dec.model.moved() {
-            let of = |n: u64| 100.0 * n as f64 / asked.max(1) as f64;
-            println!("  {}: {asked} experts needed, {:.1}% brought in, {:.1}% read from system memory", ["plain", "guessed"][mode], of(came), of(direct));
+        if let Some(now) = s.dec.model.moved() {
+            moved[mode].iter_mut().zip(now).for_each(|(a, b)| *a += b);
         }
     }
     Ok((out, each))
+}
+
+fn experts(moved: &[[u64; 3]; 2]) {
+    for ([asked, came, direct], name) in moved.iter().zip(["plain", "guessed"]) {
+        if *asked > 0 {
+            let of = |n: &u64| 100.0 * *n as f64 / *asked as f64;
+            println!("  {name}: {asked} experts needed, {:.1}% brought in, {:.1}% read from system memory", of(came), of(direct));
+        }
+    }
 }
 
 fn steps(s: &Session, rows: usize) -> io::Result<()> {
@@ -225,13 +318,15 @@ pub fn check_ids(mut s: Session, file: &str) -> io::Result<()> {
     // the yardstick's own prompts and lengths, so the speeds can be compared
     let mut sum = [Stats::default(); 2];
     let mut changed = 0;
+    let mut moved = Default::default();
     for c in &cases {
-        let (out, each) = both_ways(&mut s, &c.start, c.ids.len(), Sampling::default(), &mut sum)?;
+        let (out, each) = both_ways(&mut s, &c.start, [c.ids.len(); 2], [0, 1], Sampling::default(), &mut sum, &mut moved)?;
         for (st, name) in each.iter().zip(["plain", "guessed"]) {
             println!("  {} tokens after {}: {:.1} tok/s {name}", st.new, st.prompt, st.speed());
         }
         changed += (out[0] != out[1]) as usize;
     }
+    experts(&moved);
     println!("writing on from the same prompts: {:.1} tok/s, plain {:.1}, {:.2} tokens per pass, texts changed by guessing: {changed}", sum[1].speed(), sum[0].speed(), sum[1].per_pass());
     println!("after {} tokens:", s.dec.model.text().len());
     for rows in [1usize, 2, 4, 8, 16, 32, 48, 64] {
@@ -463,35 +558,110 @@ pub fn run(mut s: Session, only: &str) -> io::Result<()> {
     if std::env::args().any(|a| a == "profile") {
         return Ok(());
     }
-    let (mut same, mut n) = (0, 0);
-    println!("\nup to {NEW} tokens per prompt, {} guesses per pass", s.dec.guesses);
-    println!("{:<18}{:>9}{:>11}{:>9}{:>16}", "", "plain", "guessed", "gain", "tokens per pass");
-    // greedy, plain sampling, and the limits most files ask for
-    let limits = Sampling { temperature: 1.0, top_k: 20, top_p: 0.95, ..Default::default() };
-    for (tag, way) in [("", Sampling::default()), (" T=.7", Sampling { temperature: 0.7, ..Default::default() }), (" T=1 top", limits)] {
-        for (name, prompts) in cases(&s)?.into_iter().filter(|c| c.0.contains(only)) {
+    let sets: Vec<_> = cases(&s)?.into_iter().filter(|c| c.0.contains(only)).collect();
+    let mut gate = Gate::default();
+    println!("\ntok/s as the middle of {ROUNDS} rounds (lowest to highest), at most {NEW} tokens guessed and {PLAIN} plain per prompt, {} guesses per pass", s.dec.guesses);
+    let usual = s.usual.sampling;
+    if let Some(first) = sets.first().and_then(|c| c.1.first()) {
+        // greedy, plain sampling, and the limits most files ask for; then one
+        // whole answer, since the rounds compare only its start
+        let ids = s.words.chat(std::slice::from_ref(first), &[], Effort::Off)?;
+        let limits = Sampling { temperature: 1.0, top_k: 20, top_p: 0.95, ..Default::default() };
+        let ways = [(Sampling::default(), CHECK), (Sampling { temperature: 0.7, ..Default::default() }, CHECK), (limits, CHECK), (Sampling { seed: 7, ..usual }, NEW)];
+        for (way, max) in ways {
+            let (out, _) = both_ways(&mut s, &ids, [max; 2], [0, 1], way, &mut Default::default(), &mut Default::default())?;
+            gate.count(agree(&out[0], &out[1], max), &first.content);
+        }
+    }
+    for (name, prompts) in sets {
+        let (mut speeds, mut total, mut moved) = ([Vec::new(), Vec::new()], [Stats::default(); 2], Default::default());
+        let (mut answers, mut texts) = (Vec::new(), Vec::new());
+        for round in 0..ROUNDS {
             let mut sum = [Stats::default(); 2];
             for (i, p) in prompts.iter().enumerate() {
                 let ids = s.words.chat(std::slice::from_ref(p), &[], Effort::Off)?;
-                let (out, _) = both_ways(&mut s, &ids, NEW, Sampling { seed: 7 + i as u32, ..way }, &mut sum)?;
-                n += 1;
-                if out[0] == out[1] {
-                    same += 1;
+                let (out, each) = both_ways(&mut s, &ids, [PLAIN, NEW], order(round), Sampling { seed: 7 + i as u32, ..usual }, &mut sum, &mut moved)?;
+                gate.count(agree(&out[0], &out[1], PLAIN), &p.content);
+                answers.push(each[1].speed());
+                let [_, guessed] = out;
+                if round == 0 {
+                    texts.push(guessed);
                 } else {
-                    let at = out[0].iter().zip(&out[1]).take_while(|(a, b)| a == b).count();
-                    println!("  DIFFERENT text at token {at}: {:.50}", p.content);
+                    gate.count(agree(&texts[i], &guessed, usize::MAX), &p.content);
                 }
             }
-            let [plain, fast] = sum;
-            println!("{:<18}{:>6.0}t/s{:>8.0}t/s{:>8.2}x{:>14.2}", format!("{name}{tag}"), plain.speed(), fast.speed(), fast.speed() / plain.speed(), fast.per_pass());
+            for mode in 0..2 {
+                speeds[mode].push(sum[mode].speed());
+                total[mode].add(&sum[mode]);
+            }
         }
+        let [Some(plain), Some(fast)] = speeds.map(|v| Spread::of(&v)) else { continue };
+        let noise = if plain.differs(&fast) { "" } else { " noise" };
+        println!("{name:<14} plain {plain}   guessed {fast}   {:.2}x{noise}   {:.2} tokens per pass", fast.median / plain.median.max(1e-9), total[1].per_pass());
+        if let Some(one) = Spread::of(&answers) {
+            println!("  single guessed answers {:.1} to {:.1} tok/s", one.low, one.high);
+        }
+        if let Some(line) = cycle(&total[1], s.dec.price.draft_ms()) {
+            println!("  {line}");
+        }
+        experts(&moved);
     }
-    println!("\nidentical text with and without guessing: {same}/{n}");
-    if n == 0 {
+    println!("\nidentical text with and without guessing: {}/{}", gate.same, gate.n);
+    if gate.n == 0 {
         return Err(io::Error::other(format!("no prompt is called '{only}': nothing was compared")));
     }
-    if same != n {
+    if gate.same != gate.n {
         return Err(io::Error::other("guessing changed the text"));
     }
     if only.is_empty() { work(&mut s) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds_give_a_middle_and_its_ends() {
+        let of = |v: &[f64]| Spread::of(v).map(|s| (s.median, s.low, s.high, s.rounds));
+        assert_eq!(of(&[84.0, 80.0, 82.0]), Some((82.0, 80.0, 84.0, 3)));
+        assert_eq!(of(&[84.0, 80.0, 82.0, 90.0]), Some((83.0, 80.0, 90.0, 4)));
+        assert_eq!(of(&[5.0]), Some((5.0, 5.0, 5.0, 1)));
+        assert_eq!(of(&[]), None);
+        assert_eq!(Spread::of(&[84.0, 80.4, 82.1]).expect("rounds").to_string(), "82.1 (80.4 to 84.0)");
+    }
+
+    #[test]
+    fn a_difference_within_the_spread_is_noise() {
+        let s = |v: &[f64]| Spread::of(v).expect("rounds");
+        let base = s(&[80.0, 82.0, 84.0]);
+        assert!(!base.differs(&s(&[84.0, 86.0, 86.0])) && base.differs(&s(&[86.5, 87.0, 87.0])));
+        // the wider of the two counts
+        assert!(!s(&[99.0, 100.0, 101.0]).differs(&s(&[60.0, 90.0, 120.0])));
+        assert!(!s(&[10.0]).differs(&s(&[99.0, 99.0])));
+    }
+
+    #[test]
+    fn the_sides_take_turns_at_going_first() {
+        assert_eq!([0, 1, 2, 3].map(order), [[0, 1], [1, 0], [0, 1], [1, 0]]);
+    }
+
+    #[test]
+    fn texts_are_compared_as_far_as_the_short_one_may_go() {
+        assert_eq!(agree(&[1, 2], &[1, 2, 3], 2), Some(true));
+        assert_eq!(agree(&[1, 3], &[1, 2, 3], 2), Some(false));
+        // the plain answer ended by itself and the guessed one went on
+        assert_eq!(agree(&[1], &[1, 2], 48), Some(false));
+        assert_eq!(agree(&[1, 2], &[1], usize::MAX), Some(false));
+        assert_eq!(agree(&[], &[1], 48), Some(false));
+        assert_eq!(agree(&[], &[], 48), None);
+    }
+
+    #[test]
+    fn a_cycle_shows_its_parts_and_what_was_expected() {
+        let mut st = Stats::default();
+        assert_eq!(cycle(&st, 3.0), None);
+        (st.passes, st.came, st.want_tokens) = (10, 25, 31.0);
+        (st.decode_s, st.exact_s, st.guess_s, st.want_pass_s) = (0.3, 0.2, 0.05, 0.18);
+        assert_eq!(cycle(&st, 3.0).expect("passes"), "a cycle: exact pass 20.0 ms, guessing 5.0 ms (drafter tuned 3.0), rest 5.0 ms; expected 3.10 tokens and got 2.50, expected a pass of 18.0 ms");
+    }
 }
