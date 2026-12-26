@@ -70,6 +70,9 @@ fn drawing() -> Vec<u8> {
 
 /// The set whose speed counts for the goal.
 const FREE: &str = "free chat";
+/// Only there if the model can see.  No name of a set may hold the word that
+/// selects another.
+const PICTURE: &str = "picture";
 
 /// The yardstick of AGENTS.md: model file, tok/s it has to reach on free chat.
 /// Only printed; nothing in the engine reads it.
@@ -79,6 +82,11 @@ const GOALS: [(&str, f64); 4] = [
     ("Qwen4-35B-A3B-UD-Q4_K_M", 599.0),
     ("Qwen3-0.6B-Q8_0", 3044.0),
 ];
+
+/// The beginning of a prompt, on one line.
+fn head(text: &str) -> String {
+    text.chars().take(40).map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
 
 /// How far free chat is from the goal of this model file, and what would close
 /// it.  None for a model without a goal, or if nothing was measured.
@@ -112,10 +120,15 @@ struct Set {
 
 /// The sets of text.  Free text and text that copies are never in one set.
 fn sets() -> Vec<Set> {
-    // what people ask: to explain, to tell, to think, to write code, in Hinglish
+    // every number since 2026-12-23 was measured on these, so the goal stays on them
     let free = [
         "Explain how a refrigerator keeps food cold.",
+        "Plan a three-day trip to Jaipur on a student budget.",
+        "Why do onions make people cry?",
         "Write a short story about a chai seller who learns to code.",
+    ];
+    // to work out, to write code, in Hinglish: much thought, easier to guess
+    let thinking = [
         "A train leaves at 9:40 and covers 270 km at 60 km/h with two halts of 8 minutes. When does it arrive, and how fast must it go to arrive half an hour earlier?",
         "Write a Rust program that reads a text file and prints its ten most frequent words.",
         "Mujhe ghar par paneer banana sikhao, aur agar paneer sakht ho jaye to kya galti hui hogi?",
@@ -124,7 +137,8 @@ fn sets() -> Vec<Set> {
     let end = FILES.as_bytes()[..CONTEXT].iter().rposition(|&b| b == b'\n').unwrap_or(0);
     let long = format!("{}\n\nWhat are the weakest points of this design? Answer in your own words, without quoting code.", &FILES[..end]);
     vec![
-        Set { name: FREE, prompts: free.map(Message::user).to_vec(), effort: Effort::Most, new: 320, rounds: ROUNDS },
+        Set { name: FREE, prompts: free.map(Message::user).to_vec(), effort: Effort::Off, new: 256, rounds: ROUNDS },
+        Set { name: "thinking", prompts: thinking.map(Message::user).to_vec(), effort: Effort::Most, new: 320, rounds: 2 },
         Set { name: "long context", prompts: vec![Message::user(&long)], effort: Effort::Most, new: 192, rounds: ROUNDS },
         Set { name: "code edit", prompts: code.map(|ask| Message::user(&format!("{ask} and return the full code:\n\n{CODE}"))).to_vec(), effort: Effort::Off, new: 192, rounds: ROUNDS },
     ]
@@ -137,7 +151,7 @@ fn cases(s: &Session) -> io::Result<Vec<Set>> {
         let picture = shelf.open(&drawing())?;
         let ask = |text: &str| Message { pictures: vec![(0, picture.clone())], ..Message::user(text) };
         let prompts = ["Describe this picture in detail.", "Write a short story about this picture."].map(ask).to_vec();
-        v.push(Set { name: "picture", prompts, effort: Effort::Off, new: 128, rounds: 2 });
+        v.push(Set { name: PICTURE, prompts, effort: Effort::Off, new: 128, rounds: 2 });
     }
     Ok(v)
 }
@@ -642,14 +656,15 @@ pub fn run(mut s: Session, model: &str, only: &str) -> io::Result<()> {
     }
     for Set { name, prompts, effort, new, rounds } in sets {
         let (mut speeds, mut total, mut moved) = ([Vec::new(), Vec::new()], [Stats::default(); 2], Default::default());
-        let (mut answers, mut texts) = (Vec::new(), Vec::new());
+        let (mut one, mut texts) = (vec![(Vec::new(), Stats::default()); prompts.len()], Vec::new());
         for round in 0..rounds {
             let mut sum = [Stats::default(); 2];
             for (i, p) in prompts.iter().enumerate() {
                 let ids = s.words.chat(std::slice::from_ref(p), &[], effort)?;
                 let (out, each) = both_ways(&mut s, &ids, [PLAIN, new], order(round), Sampling { seed: 7 + i as u32, ..usual }, &mut sum, &mut moved)?;
                 gate.count(agree(&out[0], &out[1], PLAIN), &p.content);
-                answers.push(each[1].speed());
+                one[i].0.push(each[1].speed());
+                one[i].1.add(&each[1]);
                 let [_, guessed] = out;
                 if round == 0 {
                     texts.push(guessed);
@@ -667,8 +682,10 @@ pub fn run(mut s: Session, model: &str, only: &str) -> io::Result<()> {
         let how = if effort == Effort::Off { "no thinking" } else { "thinking" };
         println!("{name} ({how}, {} prompts, at most {new} tokens)", prompts.len());
         println!("  plain {plain}   guessed {fast}   {:.2}x{noise}   {:.2} tokens per pass", fast.median / plain.median.max(1e-9), total[1].per_pass());
-        if let Some(one) = Spread::of(&answers) {
-            println!("  single guessed answers {:.1} to {:.1} tok/s", one.low, one.high);
+        for (p, (speeds, st)) in prompts.iter().zip(&one) {
+            if let Some(speed) = Spread::of(speeds) {
+                println!("  {:>7.1} tok/s guessed, {:>5.2} tokens per pass: {}", speed.median, st.per_pass(), head(&p.content));
+            }
         }
         if let Some(line) = cycle(&total[1], s.dec.price.draft_ms()) {
             println!("  {line}");
@@ -697,15 +714,39 @@ mod tests {
     fn free_text_is_like_real_use_and_fits_the_time() {
         let sets = sets();
         let names: Vec<_> = sets.iter().map(|s| s.name).collect();
-        assert_eq!(names, ["free chat", "long context", "code edit"]);
-        let [free, long, code] = &sets[..] else { panic!("three sets") };
-        assert!(free.prompts.len() == 5 && free.new > 256 && free.effort == Effort::Most && code.effort == Effort::Off);
+        assert_eq!(names, ["free chat", "thinking", "long context", "code edit"]);
+        let [free, thinking, long, code] = &sets[..] else { panic!("four sets") };
+        let asked: Vec<&str> = free.prompts.iter().map(|p| p.content.as_str()).collect();
+        assert_eq!(asked, [
+            "Explain how a refrigerator keeps food cold.",
+            "Plan a three-day trip to Jaipur on a student budget.",
+            "Why do onions make people cry?",
+            "Write a short story about a chai seller who learns to code.",
+        ]);
+        assert!(free.effort == Effort::Off && free.new == 256 && free.rounds == ROUNDS && code.effort == Effort::Off);
+        assert!(thinking.effort == Effort::Most && thinking.new == 320 && thinking.rounds == 2 && thinking.prompts.len() == 3);
         assert!(free.prompts.iter().all(|p| !p.content.contains(CODE)) && code.prompts.iter().all(|p| p.content.contains(CODE)));
         let n = long.prompts[0].content.len();
         assert!((CONTEXT - 200..CONTEXT + 200).contains(&n), "{n}");
         // writing alone, at 80 tok/s guessed and 38 plain; reading comes on top
         let s: f64 = sets.iter().map(|s| (s.rounds * s.prompts.len()) as f64 * (s.new as f64 / 80.0 + PLAIN as f64 / 38.0)).sum();
         assert!((100.0..125.0).contains(&s), "{s}");
+    }
+
+    #[test]
+    fn a_word_selects_one_set() {
+        let names: Vec<&str> = sets().iter().map(|s| s.name).chain([PICTURE]).collect();
+        for word in ["free", "thinking", "long", "code", "picture"] {
+            assert_eq!(names.iter().filter(|n| n.contains(word)).count(), 1, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_is_cut_by_characters() {
+        assert_eq!(head("short"), "short");
+        assert_eq!(head(&"é".repeat(50)), "é".repeat(40));
+        assert_eq!(head(&"नमस्ते\n".repeat(20)).chars().count(), 40);
+        assert!(!head("a\nb").contains('\n'));
     }
 
     #[test]

@@ -56,8 +56,8 @@ magic - CPU + GPU inference engine
   magic run <model> <text>   answer once in the terminal
   magic serve [model]        OpenAI-compatible server
   magic bench [model] [name] plain against guessed decoding, with a check;
-                             name: only the prompts called so (free, long,
-                             code, picture)
+                             name: only the prompts called so (free, thinking,
+                             long, code, picture)
   magic bench <model> work   the speed a coding agent such as opencode sees:
                              long text, much thinking, the usual sampling
   magic bench <model> long <file>
