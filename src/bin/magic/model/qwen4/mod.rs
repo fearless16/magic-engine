@@ -672,6 +672,10 @@ impl Qwen4 {
             // goes on from it
             self.folded = past;
             let _ = self.truncate(0);
+            if past == 0 {
+                // without a text there was nothing to cut
+                let _ = self.restore(None);
+            }
             return Err(e);
         }
         // the state now holds the whole text; running the pass again must not

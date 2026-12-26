@@ -909,6 +909,7 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
     use crate::weights::{Kind, Raw, interleave_words};
     let gpu = Gpu::open().expect("a GPU");
     if !Loader::new(&gpu).expect("loader").wide {
+        assert!(!gpu.matrix_cores, "this GPU has matrix cores, but spreads matrices in an unknown way");
         return;
     }
     let mut state = 23u32;
@@ -950,11 +951,12 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
         // what each row got in the narrow pass
         let mut narrow: Vec<u32> = Vec::new();
         p.need_quant(&gpu, crate::gpu::Acts::Silu, ffn, true).expect("pipeline");
-        for t in [1usize, 17, MAX_ROWS, MAX_ROWS + 1, 200, WIDE_ROWS] {
+        let run = |x: &[f32]| -> Vec<f32> {
+            let t = x.len() / d;
             // whole passes: some shaders take several rows at once
             let (mixed, half, out) = (gpu.buffer((WIDE_ROWS * d * 4) as u64, Place::VramMapped).expect("buffer"), gpu.buffer((WIDE_ROWS * d * 2) as u64, Place::VramMapped).expect("buffer"), gpu.buffer((t * d * 4) as u64, Place::Readback).expect("buffer"));
-            mixed.slice::<f32>()[..t * d].copy_from_slice(&x[..t * d]);
-            for (i, v) in x[..t * d].iter().enumerate() {
+            mixed.slice::<f32>()[..t * d].copy_from_slice(x);
+            for (i, v) in x.iter().enumerate() {
                 let (r, c) = (i / d, i % d);
                 half.slice::<u16>()[(r / 16 * (d / 16) + c / 16) * 256 + r % 16 * 16 + c % 16] = f32_to_f16(*v);
             }
@@ -966,6 +968,19 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
             gpu.end(&c).expect("end");
             gpu.run(&c).expect("run");
             let got = out.slice::<f32>()[..t * d].to_vec();
+            [mixed, half, out].into_iter().for_each(|b| gpu.free(b));
+            got
+        };
+        // the numbers of one row got out of hand: that is nobody else's trouble
+        for t in [17, MAX_ROWS, MAX_ROWS + 1, 200] {
+            let (bad, whole) = (t / 2, run(&x[..t * d]));
+            let mut ill = x[..t * d].to_vec();
+            ill[bad * d..][..d].fill(f32::NAN);
+            let other: Vec<usize> = run(&ill).chunks_exact(d).zip(whole.chunks_exact(d)).enumerate().filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.to_bits() != b.to_bits())).map(|r| r.0).collect();
+            assert_eq!(other, [bad], "{count} experts, {kind:?}, {t} rows: these changed");
+        }
+        for t in [1usize, 17, MAX_ROWS, MAX_ROWS + 1, 200, WIDE_ROWS] {
+            let got = run(&x[..t * d]);
             // a row gets the same bits, whichever way the pass goes
             let bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
             if t <= MAX_ROWS {
@@ -995,7 +1010,6 @@ fn experts_of_other_sizes_match_plain_arithmetic() {
             let off = (off / size).sqrt();
             println!("{count} experts, {used} used, {ffn} wide, {kind:?}, {t} rows: off by {off:.2e}");
             assert!(off < 3e-3, "{count} experts, {kind:?}, {t} rows: off by {off}");
-            [mixed, half, out].into_iter().for_each(|b| gpu.free(b));
         }
     }
 }

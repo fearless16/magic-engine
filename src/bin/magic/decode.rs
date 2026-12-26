@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use crate::guess::{Chooser, Draft, Guesser, Memory, Price, Tree, grow};
 use crate::model::{Facts, Model, Saved, Shelf};
-use crate::rows::{MAX_ROWS, ROOT, Sampling, chain, median_ms};
+use crate::rows::{MAX_ROWS, NOBODY, ROOT, Sampling, chain, median_ms};
 use crate::vision::{Eyes, Picture};
 
 /// What the model goes on from.
@@ -426,6 +426,11 @@ impl Decoder {
         let Some(&first) = next.last() else {
             return Ok(st); // nobody waits for the answer any more
         };
+        // numbers that got out of hand: an error with a name, never a token
+        let lost = |n: usize| Err(io::Error::other(format!("the model named no token after {n} tokens")));
+        if first == NOBODY {
+            return lost(text.len());
+        }
         self.chooser.start();
         let mut fresh = vec![first];
         st.prompt_s = t0.elapsed().as_secs_f64();
@@ -476,15 +481,29 @@ impl Decoder {
             st.want_tokens += 1.0 + tree.p.iter().map(|&p| p as f64).sum::<f64>();
             st.want_pass_s += (self.price.ms(toks.len()) - self.price.draft_ms()) / 1e3;
             let t = Instant::now();
-            let next = self.model.forward(&toks, &parents, sm)?;
+            let mut next = self.model.forward(&toks, &parents, sm)?;
             let took = t.elapsed().as_secs_f64();
-            st.exact_s += took;
             if fetches {
                 self.price.seen(toks.len(), took * 1e3);
             }
             st.passes += 1;
+            if next[0] == NOBODY && toks.len() > 1 {
+                // a guess may have spoiled it: once more without them
+                toks.truncate(1);
+                parents.truncate(1);
+                next = self.model.forward(&toks, &parents, sm)?;
+                st.passes += 1;
+            }
+            st.exact_s += t.elapsed().as_secs_f64();
             st.decode_s = t1.elapsed().as_secs_f64();
-            let right = tree.follow(|g| Some(next[row(g)]));
+            if next[0] == NOBODY {
+                return lost(text.len());
+            }
+            let mut right = tree.follow(|g| next.get(row(g)).copied());
+            // a guess whose row says nothing is right all the same, but it is
+            // read again as the first row of the next pass
+            let heard = right.iter().take_while(|&&g| next.get(row(g)).is_some_and(|&n| n != NOBODY)).count();
+            right.truncate(heard);
             let keep: Vec<usize> = [0].into_iter().chain(right.iter().map(|&g| row(g))).collect();
             st.came += keep.len();
             // what the model said after each row that came true
@@ -654,6 +673,11 @@ mod tests {
         said: Vec<[Said; 2]>,
         /// a pass takes 5 ms and a draft 2
         slow: bool,
+        /// some rows of its passes come to nothing, drawn from this; row 0 too,
+        /// but never when it is alone
+        ill: Option<u64>,
+        /// no row comes to anything from this length of the text on
+        lost: usize,
         /// for the disk only
         gpu: Option<Gpu>,
         /// taking up a kept chat fails
@@ -674,7 +698,7 @@ mod tests {
 
     impl Default for Fake {
         fn default() -> Fake {
-            Fake { step: 64, text: Vec::new(), album: Album::default(), copies: Vec::new(), calls: Default::default(), made: Default::default(), full: false, ctx: 100_000, dice: None, rows: Vec::new(), said: Vec::new(), slow: false, gpu: None, broken: false, held: Default::default() }
+            Fake { step: 64, text: Vec::new(), album: Album::default(), copies: Vec::new(), calls: Default::default(), made: Default::default(), full: false, ctx: 100_000, dice: None, rows: Vec::new(), said: Vec::new(), slow: false, ill: None, lost: usize::MAX, gpu: None, broken: false, held: Default::default() }
         }
     }
 
@@ -722,9 +746,15 @@ mod tests {
                 let last = self.text[self.text.len().saturating_sub(2)..].iter().copied();
                 says(last.chain(path.into_iter().rev().map(|i| self.rows[i].0)).collect::<Vec<_>>().into_iter())
             };
-            let next: Vec<u32> = (0..tokens.len()).map(next).collect();
+            let mut next: Vec<u32> = (0..tokens.len()).map(next).collect();
+            if let Some(dice) = self.ill.as_mut().filter(|_| tokens.len() > 1) {
+                next.iter_mut().for_each(|n| if roll(dice, 6) == 0 { *n = NOBODY });
+            }
+            if self.text.len() >= self.lost {
+                next.fill(NOBODY);
+            }
             // the right one and its neighbour, which is as wrong as the drafter's
-            let two = |&t: &u32| [Said { token: t, logit: 2.0 }, Said { token: t + 1, logit: 1.0 }];
+            let two = |&t: &u32| [Said { token: t, logit: 2.0 }, Said { token: t.saturating_add(1), logit: 1.0 }];
             self.said = next.iter().map(two).collect();
             Ok(next)
         }
@@ -773,7 +803,7 @@ mod tests {
             let from = self.text.len();
             self.text.extend(&tokens[..fed]);
             let first = if all { from } else if fed == tokens.len() { self.text.len() - 1 } else { self.text.len() };
-            Ok((first..self.text.len()).map(|i| says(self.text[i.saturating_sub(1)..=i].iter().copied())).collect())
+            Ok((first..self.text.len()).map(|i| if self.lost == 0 { NOBODY } else { says(self.text[i.saturating_sub(1)..=i].iter().copied()) }).collect())
         }
         fn hold(&mut self, places: Vec<usize>) {
             *self.held.lock().expect("held") = places;
@@ -978,6 +1008,37 @@ mod tests {
         println!("{ends} answers with a stop token");
         assert!(ends > 20, "only {ends} answers ended by themselves");
         assert!(again.is_empty(), "seed, end of the answer, known of it: {again:?}");
+    }
+
+    /// A row whose numbers got out of hand names no token.  That is never an
+    /// answer: the text stays the same, or there is an error.
+    #[test]
+    fn a_row_that_names_no_token_is_not_believed() {
+        let ask = |ill: Option<u64>, lost: usize| {
+            let mut d = Decoder { price: Price::new(vec![(1, 1.0), (64, 2.0)], 0.0, 1), guesses: MAX_ROWS - 1, ..decoder(Fake { dice: Some(5), ill, lost, ..Default::default() }) };
+            let mut got = Vec::new();
+            let st = d.generate(&chat(0, 1, 500).into(), 300, Sampling::default(), &|_| true, |t, _| {
+                got.push(t);
+                true
+            });
+            (got, st.map(|st| st.passes), d.model.text().to_vec())
+        };
+        let (want, passes, _) = ask(None, usize::MAX);
+        let few = passes.expect("an answer");
+        let mut more = 0;
+        for seed in 0..40 {
+            let (got, passes, _) = ask(Some(seed), usize::MAX);
+            assert_eq!(got, want, "seed {seed}");
+            more += usize::from(passes.expect("an answer") > few);
+        }
+        assert!(want.len() == 300 && more > 30, "only {more} answers met such a row");
+        // it does not get better: what was said until then stands
+        let (got, st, text) = ask(None, 600);
+        assert!(st.expect_err("an error").to_string().contains("no token"));
+        assert!((100..300).contains(&got.len()) && got[..] == want[..got.len()], "{} tokens", got.len());
+        assert!(!text.contains(&NOBODY));
+        // or already after the prompt
+        assert!(ask(None, 0).1.is_err() && ask(None, 0).0.is_empty());
     }
 
     /// How sure the memory is of what follows the first `n` tokens.

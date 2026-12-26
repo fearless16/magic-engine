@@ -12,7 +12,10 @@ void choice(uint t) {
         m = subgroupMax(m);
         uint mine = 0xffffffffu;
         [[unroll]] for (int i = int(PARTS) - 1; i >= 0; i--) if (v[i] == m) mine = lane + i * 64;
-        const uint id = subgroupMin(mine);
+        // a score that is not a number equals nothing; its row is lost, but an
+        // id past the end would count for the row of another
+        const uint best = subgroupMin(mine);
+        const uint id = best < p.n ? best : k;
         if (id % 64 == lane) v[id / 64] = -3.4e38;
         if (lane == 0) p.plan.id[t * K + k] = id;
         top[k] = m;

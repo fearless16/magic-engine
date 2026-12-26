@@ -353,39 +353,74 @@ impl Flash {
     /// token `pending`.
     pub fn steps(&self, pending: u32) -> Vec<Step> {
         let (top, gate) = (self.top.slice::<[u32; 2]>(), self.gate.slice::<f32>());
-        let table = |t: &[u16], id: u32, out: &mut [f32]| {
-            for (o, &h) in out.iter_mut().zip(&t[id as usize * self.rank..]) {
-                *o = bf16_to_f32(h);
-            }
-        };
-        let mut out: Vec<Step> = Vec::with_capacity(self.block - 1);
-        let mut p = vec![0f32; self.rank];
-        let mut a = vec![0f32; self.rank * TOP];
-        for i in 1..self.block {
-            let row = &top[i * TOP..][..TOP];
-            let ids: [u32; TOP] = std::array::from_fn(|c| row[c][1]);
-            let g = &gate[i * self.rank..][..self.rank];
-            for (c, a) in a.chunks_exact_mut(self.rank).enumerate() {
-                table(&self.after, ids[c], a);
-                a.iter_mut().zip(g).for_each(|(a, g)| *a *= g);
-            }
-            let mut score = [[0f32; TOP]; TOP];
-            let from = out.last().map_or(vec![pending], |s| s.ids.to_vec());
-            for (s, id) in score.iter_mut().zip(from) {
-                table(&self.before, id, &mut p);
-                for (c, a) in a.chunks_exact(self.rank).enumerate() {
-                    // eight sums side by side, so the compiler can use wide registers
-                    let mut sum = [0f32; 8];
-                    for (a, p) in a.chunks_exact(8).zip(p.chunks_exact(8)) {
-                        for k in 0..8 {
-                            sum[k] += a[k] * p[k];
-                        }
-                    }
-                    s[c] = f32::from_bits(row[c][0]) + sum.iter().sum::<f32>();
-                }
-            }
-            out.push(Step { ids, score, plain: std::array::from_fn(|c| f32::from_bits(row[c][0])) });
+        lattice(&top[..self.block * TOP], gate, (&self.before, &self.after), self.rank, pending)
+    }
+}
+
+/// A step for each row but the first, from its best tokens in `top` and its
+/// `gate`; the tables have a line of `rank` numbers per token.
+fn lattice(top: &[[u32; 2]], gate: &[f32], (before, after): (&[u16], &[u16]), rank: usize, pending: u32) -> Vec<Step> {
+    let table = |t: &[u16], id: u32, out: &mut [f32]| {
+        for (o, &h) in out.iter_mut().zip(&t[id as usize * rank..]) {
+            *o = bf16_to_f32(h);
         }
-        out
+    };
+    let mut out: Vec<Step> = Vec::with_capacity(top.len() / TOP - 1);
+    let mut p = vec![0f32; rank];
+    let mut a = vec![0f32; rank * TOP];
+    for i in 1..top.len() / TOP {
+        let row = &top[i * TOP..][..TOP];
+        let ids: [u32; TOP] = std::array::from_fn(|c| row[c][1]);
+        if ids.iter().any(|&id| id as usize >= after.len() / rank) {
+            break; // numbers out of hand name no token, and nothing follows from them
+        }
+        let g = &gate[i * rank..][..rank];
+        for (c, a) in a.chunks_exact_mut(rank).enumerate() {
+            table(after, ids[c], a);
+            a.iter_mut().zip(g).for_each(|(a, g)| *a *= g);
+        }
+        let mut score = [[0f32; TOP]; TOP];
+        let from = out.last().map_or(vec![pending], |s| s.ids.to_vec());
+        for (s, id) in score.iter_mut().zip(from) {
+            table(before, id, &mut p);
+            for (c, a) in a.chunks_exact(rank).enumerate() {
+                // eight sums side by side, so the compiler can use wide registers
+                let mut sum = [0f32; 8];
+                for (a, p) in a.chunks_exact(8).zip(p.chunks_exact(8)) {
+                    for k in 0..8 {
+                        sum[k] += a[k] * p[k];
+                    }
+                }
+                s[c] = f32::from_bits(row[c][0]) + sum.iter().sum::<f32>();
+            }
+        }
+        out.push(Step { ids, score, plain: std::array::from_fn(|c| f32::from_bits(row[c][0])) });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rows::NOBODY;
+
+    /// Where the numbers of the drafter got out of hand, no token is the best.
+    #[test]
+    fn a_step_without_tokens_ends_the_lattice() {
+        const VOCAB: usize = 40;
+        let table = vec![0x3f80u16; VOCAB * 8]; // ones
+        let gate = vec![1f32; 4 * 8];
+        let steps = |bad: Option<(usize, usize)>| {
+            let mut top: Vec<[u32; 2]> = (0..4 * TOP).map(|i| [2f32.to_bits(), (i % TOP) as u32]).collect();
+            if let Some((row, place)) = bad {
+                top[row * TOP + place..(row + 1) * TOP].fill([(-3.4e38f32).to_bits(), NOBODY]);
+            }
+            lattice(&top, &gate, (&table, &table), 8, VOCAB as u32 - 1)
+        };
+        let whole = steps(None);
+        // eight products of ones, and the score of the token itself
+        assert!(whole.len() == 3 && whole[0].score[0] == [10.0; TOP] && whole[1..].iter().all(|s| s.score == [[10.0; TOP]; TOP]) && whole.iter().all(|s| s.plain == [2.0; TOP]));
+        // the first row is the pending token, nobody looks at it
+        assert_eq!([(0, 0), (1, 0), (2, 0), (3, 0), (3, TOP - 1)].map(|bad| steps(Some(bad)).len()), [3, 0, 1, 2, 2]);
     }
 }

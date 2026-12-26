@@ -61,6 +61,7 @@ Whoever writes code (a person or an agent) reads this list first; whoever review
 | `xh` was allocated for gated models only, but the drafter wrote to it as well | When a kernel gets a new user, check every buffer it writes, for every model type |
 | Drafter block size and layer numbers were used straight from the file | Check every number from a file before it becomes a size or an index |
 | `magic probe` ran a Q5_K kernel on a buffer of Q4_K size, read past its end and hung | A test tool sizes its buffers from the same type as the engine |
+| `NOBODY` (0xffffffff) means "no token". A row whose numbers had got out of hand said it, and it was believed: the decoder wrote it as a token, the drafter used it as a line of a table, and in `choice.glsl` a missing expert became an index, so that row changed another one in passes of more than 64 rows | A value that means "nothing" is checked where it is first used as a number of something. The test fills one row with NaN and wants every other row unchanged, bit for bit |
 | The ready line added up our own estimates | Report `vram_used()`, which counts real allocations |
 
 The GPU does not report these writes. Tests passed with the first two bugs in place, so read the sizes; do not rely on a green run.
