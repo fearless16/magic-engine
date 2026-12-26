@@ -1,4 +1,4 @@
-# CPU / SSD research log (E1–E67)
+# CPU / SSD research log (E1–E68)
 
 **Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
@@ -298,6 +298,7 @@ What limits it:
 | E65 | Best case of all free sources together on Glimmer: the drafter's 64 offers, the copy guesser and the model's own second choices of the pass before, with perfect choosing | See "All free sources together (E65)" in section 7. Tokens per pass, best case: drafter 5.59, with the copy guesser 6.24, with the first 4 choices of every row of the last pass 6.98 (204 tok/s calculated), with all 64 choices 9.85 (286). The same number of extra names from the drafter's own longer list gives nearly as much | Naming is **not** the limit, choosing is. Open: a chooser that gets part of this without knowing the truth |
 | E66 | A better chooser on Glimmer: a small scorer over what the drafter, the copy guesser and the model's own last pass say about each candidate, fitted on 6 chats and run live on 6 others. The same without the drafter, and a budget of ways to 5x besides the drafter | See "Choosing better (E66)" in section 7. *Measured* live: 3.55 tokens per pass against 3.37, 101 tok/s calculated against 92 (goal 190). Without the drafter 1.93 and about 64 tok/s (1 ms of guessing assumed) | **Open** as a small gain (+10%), **closed** as the way to 5x in this form |
 | E67 | Choosing by meaning on Glimmer, without a drafter: the scorer of E66 also gets the exact model's last state, through linear maps solved in closed form | See "Choosing by meaning, without a drafter (E67)" in section 7. *Counted* offline on recorded live rows, no live run: 2.02 tokens per pass against 1.93, 68 tok/s calculated against 64 (goal 190); about 66 with the *projected* cost of the maps | **Closed** as the way to 5x: a real gain, but 5% where 180% is missing |
+| E68 | A meter on every weight (Qwen3-0.6B, Glimmer 30B): how much each one moves the final token, how few bits are enough if they are placed by that, and how much of every input is already known from earlier rows | See "What every weight does to the final token (E68)" in section 7. *Measured* offline: impacts cancel to 0.017% of their size and are spread over all weights; same winner with an ideal code: 3 bits .943, 2 bits .877, 1 bit .757; the last 64 rows save 0.4 to 0.5 bits. *Projected*: a copy reaches 62 tok/s alone, 103 with the drafter (goal 190) | **Closed** as the way to 5x: skipping weights, a low-bit copy with bits by impact, and the known span |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -686,6 +687,66 @@ The same scorer without the drafter, on the same Glimmer texts, now also gets th
 
 What blocks now is the assumption that something small can judge what the text means. Counts cannot (E66), a linear look at the model's state cannot, and the trained drafter, which reads the same states, gets 3.4 to 3.6. The names are there (5.78), so what is missing is a judge that knows language about as well as the model.
 
+### What every weight does to the final token (E68)
+
+A meter on every weight, on Qwen3-0.6B and on Glimmer 30B (all 52 layers, 300 tokens in 3 chats). The impact of one weight is how much the lead of the winning token (its logit against all others together) moves if the weight is left out: `slope of the lead at the output × weight × input`. The question behind it: does every pass read weights it does not need?
+
+Controls pass: rows run alone give the winner of the whole text every time, 10 bits per weight give 99.7% the same winner, and the text's own tokens get the chance they should.
+
+**Impacts cancel.** Added up with their signs, all impacts come to 0.017% of the sum of their sizes on Glimmer (1.6% on the 0.6B, counted per neuron and head). Two things follow:
+
+- **Leaving weights out fails**, because it breaks the cancelling. On the 0.6B, with 40% of the weight bytes kept, chosen with perfect knowledge of the impact for each token, the winner is the same in 38% of the cases; with 10% kept, in 11%.
+- **Small random errors in all weights do little**, because they cancel too. So the honest use of an impact map is to give each weight as many bits as its impact asks for.
+
+**Where the impact sits (Glimmer).** It is spread out: no small set carries it.
+
+| Part | Share of the weights | Share of the impact |
+|---|---|---|
+| ffn_down | 27.5% | 33.3% |
+| ffn_up | 27.5% | 31.4% |
+| ffn_gate | 27.5% | 17.2% |
+| attn_output | 5.6% | 10.4% |
+| attn_q, attn_gate, attn_k, attn_v | 12.0% | 7.7% |
+| Layers 0 to 12 | 25% | 6.6% |
+| Layers 13 to 25 | 25% | 20.5% |
+| Layers 26 to 38 | 25% | 38.5% |
+| Layers 39 to 51 | 25% | 34.4% |
+
+**How few bits are enough.** An ideal code (no real format reaches it), body only, output head exact, exact memory, one step ahead. "By impact" gives the bits by an impact map taken from three other chats. Share of tokens with the same winner:
+
+| Bits per weight | 4 | 3 | 2 | 1.5 | 1 | 0.7 | 0.5 | 0.25 |
+|---|---|---|---|---|---|---|---|---|
+| Glimmer, the same bits everywhere | .920 | .893 | .803 | .747 | .563 | | | |
+| Glimmer, by impact | | .943 | .877 | .827 | .757 | .637 | .443 | .057 |
+
+The map saves about 0.5 to 1 bit per weight. At 1 bit 27% of the weights get none at all, mostly in the first 13 layers. On the 0.6B a map made for the very token being computed is no better than the fixed one, so there is nothing to gain from choosing weights per token.
+
+**What it is worth.** Speeds are *projected*: 5.25 ms per bit for reading the body, 1.5 ms *assumed* for head and fixed work, the exact pass checks everything.
+
+| Bits, by impact | Copy alone, tok/s | With the drafter in front (3.5 tokens per pass) |
+|---|---|---|
+| 3 | 46 | 98 |
+| 2 | 52 | 91 |
+| 1 | 57 | 80 |
+| 0.5 | 46 | 52 |
+
+The drafter alone is at about 92, with the chooser of E66 at 101. As a judge over the names of E65 the copy gets to 79 to 83 tok/s at best (3 bits, 64 to 96 rows); a judge that is always right and costs nothing would give 185 to 326. So the names are worth it and a judge made of the same weights is too dear: 3 bits still cost 17 ms.
+
+**The part of the input that is already known.** The ideal code above treats every input as independent. But if a matrix has already been computed exactly for K directions, the part of a new input that lies in their span needs no weights: its output is a mix of stored outputs. Only the rest needs bits. The directions are either the K strongest of three other chats, or the last K exact rows of the same chat (a row that is among its own K leaves a rest of 0: control). All 52 layers, bits needed for the same error, and energy left in the rest:
+
+| Known directions | Instead of 3 bits | Instead of 2 | Instead of 1 | Rest, attention inputs | Rest, attn_output | Rest, ffn_up and gate | Rest, ffn_down |
+|---|---|---|---|---|---|---|---|
+| 256 strongest, other chats | 2.85 | 1.86 | 0.89 | 40% | 29% | 65% | 76% |
+| Last 16 rows | 2.63 | 1.65 | 0.71 | 39% | 25% | 52% | 61% |
+| Last 64 rows | 2.52 | 1.55 | 0.64 | 31% | 19% | 43% | 53% |
+| Last 256 rows | 2.47 | 1.51 | 0.60 | 25% | 14% | 38% | 50% |
+
+The chat's own rows know far more than the strongest directions of other texts, but it is 0.4 to 0.5 bits where about 2.5 are needed. The stored rows have to be read too: *projected* 0.17 GB and 0.28 ms for 16, 2.64 GB and 4.4 ms for 256, so 16 to 64 is the best size. With them the *projected* speeds become at most 62 tok/s for the copy alone and 103 with the drafter.
+
+**Verdict: closed as the way to 5x.** Even an ideal code, bits placed by impact and the known part left out stay at 62 of 190 tok/s without a drafter (a factor of 3.1) and 103 with it (1.8). The numbers are kind to the idea: no real format reaches the ideal code, the memory is exact, and only one step ahead is counted. Not covered: the 0.6B map per token was not repeated on Glimmer, and the texts are short (about 370 tokens each).
+
+What blocks now is the assumption that the judge has to be made of the model's own weights. The names are there (E65) and 16 rows of the exact pass are nearly free, but every bit of these weights costs 5 ms and the answer is spread over most of them. A judge for 5x has to cost about 2 ms and still be right nearly as often as the model. What has not been tried is a judge that learns from the exact passes of the running chat, which give away the right answer for free.
+
 ---
 
 ## 8. Running it again
@@ -745,6 +806,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E65 | `target/research/e64/`: `joint.py`, `engine/src/bin/magic/e65.rs` (`magic joint`), `pools.py`, `names.py` | `live2.txt`, `live3.txt`, `rec/joint.off`, `rec/pools-63live-d64-copy.bin` |
 | E66 | `target/research/e64/`: `choose.py`, `fitc.py`, `live.py` with `engine/src/bin/magic/e66.rs` (`magic pipe`), `honest.py`, `keep.py`, `refit.py`, `refit_count.py`, `stale.py`, `ceil.py`, `budget.py` | `rec/live1.log`, `rec/live2.log`, `rec/own-*.pkl`, `rec/w-*.pkl` |
 | E67 | `target/research/e64/`: `maps.py`, `mapx.py`, `mean.py`, `ctl.py`, `more.py`, `newnames.py`, `curve.py`, `cost.py` | `mean.log`, `names.log` (state from another place), `names2.log`, `curve1.log`, `curve3.log`, `mapx.log`, `more.log` |
+| E68 | `target/research/e68/`: `impact.py`, `units.py`, `bits.py` (0.6B), `gl.py`, `glimmer.py`, `where.py`, `span.py`, `budget.py`, `judge.py` | `units.log`, `bits*.log`, `glimmer.log`, `where.log`, `span.log`, `g/*.pt` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
