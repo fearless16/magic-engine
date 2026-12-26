@@ -1,4 +1,4 @@
-# CPU / SSD research log (E1–E58)
+# CPU / SSD research log (E1–E66)
 
 **Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
@@ -296,6 +296,7 @@ What limits it:
 | E63 | Where a 5x guesser could come from: half of the model itself, or a small model of the same or another family | See "What can guess well enough (E63)" in section 7. The middle of Glimmer does not know the end (0.26 the same next token at half depth, with a fitted map); a 4B model gives 2.6 to 4.6 tokens per pass; a low-bit copy as a middle step is worth nothing with today's guesser (*projected*) | **Closed** in these forms |
 | E64 | A guesser that learns on the CPU while chatting: small corrections to what the DFlash 2 drafter of Glimmer offers, learned from the text the model writes. Tested offline, the exact model unchanged | See "A guesser that learns from the chat (E64)" in section 7. *Measured* on the later turns of 6 chats, tokens per pass: today 3.37, best learner 3.38, copy alone 1.41. Picking the true token whenever it is among the drafter's first 16 gives 4.32, among its first 64 gives 5.59 | **Closed** on Glimmer for corrections of its offers (the bar was 4.5). Not tested: training the whole drafter, other models |
 | E65 | Best case of all free sources together on Glimmer: the drafter's 64 offers, the copy guesser and the model's own second choices of the pass before, with perfect choosing | See "All free sources together (E65)" in section 7. Tokens per pass, best case: drafter 5.59, with the copy guesser 6.24, with the first 4 choices of every row of the last pass 6.98 (204 tok/s calculated), with all 64 choices 9.85 (286). The same number of extra names from the drafter's own longer list gives nearly as much | Naming is **not** the limit, choosing is. Open: a chooser that gets part of this without knowing the truth |
+| E66 | A better chooser on Glimmer: a small scorer over what the drafter, the copy guesser and the model's own last pass say about each candidate, fitted on 6 chats and run live on 6 others. The same without the drafter, and a budget of ways to 5x besides the drafter | See "Choosing better (E66)" in section 7. *Measured* live: 3.55 tokens per pass against 3.37, 101 tok/s calculated against 92 (goal 190). Without the drafter 1.93 and about 64 tok/s (1 ms of guessing assumed) | **Open** as a small gain (+10%), **closed** as the way to 5x in this form |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -613,6 +614,54 @@ Are the second choices special, or does any longer list do it? Passes of 64 rows
 
 What blocks now is the assumption that the drafter's score is the best way to choose. The cheapest test: on this recording, raise a candidate's score when the last pass named it (by its chance there and its distance), with a few weights fitted on chats 1 to 6, and count real tokens per pass on these 18 texts. The bar is 3.37.
 
+### Choosing better (E66)
+
+Glimmer 30B, the 18 late texts of E65. For every step of the tree the candidates of all sources go into one list, and a small scorer gives each a chance from 11 numbers: the drafter's score, the exact draw noise, the chance the last pass gave this token at the same place, after the same token (t1), after the same two tokens (t2), in any row, and what the copy guesser says. The weights are fitted on chats 1 to 6 (30 texts) and are not touched afterwards. The scorer is linear or a small net.
+
+**Live passes of the exact model, trees cut by price.** Tokens per pass *measured*; tok/s calculated from measured pass times plus 5 ms for the drafter, or an *assumed* 1 ms without it:
+
+| Chooser | Passes | Tokens per pass | Rows | tok/s |
+|---|---|---|---|---|
+| Today (control: 3.37 and 92 are known) | 1886 | 3.373 | 28 | 92.4 |
+| Drafter, copy and last pass, small net | 1792 | **3.550** | 22 | **101.4** |
+| The same without the drafter, linear | 3233 | 1.968 | 27 | 61.1 |
+| Without the drafter, small net fitted again on its own passes | 3301 | 1.927 | 18 | **64.0** |
+
+So +10% with the drafter. Without any drafter about 1.7 times llama.cpp's 38 tok/s, from the model's own last pass and the copy guesser alone. The goal is 190: 1.9 times more is missing.
+
+- **What each source adds** (counted on the passes of today's chooser, cut trees, small net): drafter and copy 3.55, with the last pass at the same place 3.58, with t1 and t2 3.73, everything 3.75. The table "after this token the model named" is the useful part. Control: the last pass of another text gives 3.71 instead of 3.75 with the drafter, 2.12 instead of 2.49 without.
+- **An honest chance does not help.** The scorers promise more than they get (3.83 against 3.55; 3.04 against 1.97). With a "none of these" answer the promise is right (3.36 against 3.48 with the drafter), but the speed on the same rows stays at 102 against 101 tok/s, and without the drafter 64.5 against 61.1.
+- **Keeping the tables for the whole chat** instead of one answer: 3.549 against 3.550, without the drafter 1.99 against 1.97. Nothing.
+- **Fitting again on the scorer's own live passes** (chats 1 to 6). With the drafter 3.48 tokens per pass and 102 tok/s against 101, *counted*, so no gain and no live run. Without it, run live, 1.93 tokens in 18 rows instead of 1.97 in 27: 64 tok/s against 61, and the promise is right (1.95).
+- **A drafter that works beside the pass and is one pass old**, 0 ms of waiting *assumed*: today's score 54 tok/s, a scorer fitted for it 87. It loses to the fresh drafter.
+
+**Best case without the drafter**, perfect choosing, up to 63 guesses, on the rows of the live run without it. Nobody can choose like this; it says what the names are worth:
+
+| Names from | Tokens per pass | tok/s |
+|---|---|---|
+| Copy guesser | 1.68 | 60 |
+| + last pass, same place | 3.28 | 116 |
+| + named after this token | 5.40 | 188 |
+| + named after these two tokens | 5.78 | 201 |
+| + any row of the last pass | 11.57 | 389 |
+
+So even without a drafter the names would do; the real chooser gets 1.9 to 2.0 of 5.78.
+
+**Budget of the ways besides the drafter.** Tokens counted offline, prices of all rows but the first *projected*; live is about 5% lower with the drafter:
+
+| tok/s if | Today's chooser | New chooser |
+|---|---|---|
+| as measured | 94 | 108 |
+| guessing costs 0 ms | 110 | 126 |
+| extra rows cost half | 99 | 113 |
+| extra rows are free up to 256 | 122 | 150 |
+| weights 1 bit smaller, lossless | 113 | 130 |
+| 0 ms, half price and smaller weights together | 145 | 165 |
+
+No line reaches 190. All three together with the new chooser come to 165 and would then need about 4.5 tokens per pass instead of 3.9.
+
+What blocks now is the assumption that counts (who named it, where, how often) are enough to choose. They know nothing about what the text means. With the drafter this is not a new door: it reads the exact model's states already, and corrections fitted on its state gave nothing (E64). Without the drafter it is open: the exact model's own last state exists after every pass. E9 to E11 used it on the 0.6B to invent the next tokens (2.33 per pass on new prompts, 9 rows), not to choose among names the model has already given, and not on a 30B. The cheapest test: add that state as one more number per candidate, fitted on chats 1 to 6, and count tokens per pass on these texts. The bar is 64 tok/s; a way to 5x needs about 5.4 tokens per pass. Such a fit belongs to one model, as did the drafter of E11, so a win counts under rule 3 only if the engine can make the fit by itself while loading or chatting.
+
 ---
 
 ## 8. Running it again
@@ -670,6 +719,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E63 | `target/research/e63/depth.patch` (against `src/bin/magic/model/dense.rs`), `fit.py`, `score.py`, `ladder.py`, `sib/` | `target/research/e63/*.out`, `sib/*.json` |
 | E64 | `target/research/e64/`: `engine/` (copy with `magic record` and `magic replay`), `base.py`, `few.py`, `fit.py`, `learn2.py` | `rec/raw.bin` (6.6 GB, the drafter's 64 offers and states), `rec/*.log`, `rec/r1` to `r7` |
 | E65 | `target/research/e64/`: `joint.py`, `engine/src/bin/magic/e65.rs` (`magic joint`), `pools.py`, `names.py` | `live2.txt`, `live3.txt`, `rec/joint.off`, `rec/pools-63live-d64-copy.bin` |
+| E66 | `target/research/e64/`: `choose.py`, `fitc.py`, `live.py` with `engine/src/bin/magic/e66.rs` (`magic pipe`), `honest.py`, `keep.py`, `refit.py`, `refit_count.py`, `stale.py`, `ceil.py`, `budget.py` | `rec/live1.log`, `rec/live2.log`, `rec/own-*.pkl`, `rec/w-*.pkl` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
@@ -709,5 +759,6 @@ Disk use is about 71 GB:
 - **A yardstick that always answers the same proves nothing.** Count the different answers before you count the equal ones (E50).
 - **The time of one step in a profile can belong to its neighbour.** On the 27B "norm" showed 8.0 of 39.7 ms. Made faster it showed 0.1 ms, a matmul 6 ms more, and the pass 39.3. Only the whole pass counts (E50).
 - **A stand-in file proves only what its author thought of.** The real 125B failed twice at loading: a missing list and two packed matrices (E51). Read the header of the real file first; it is the first few MB of the download.
+- **Count a chooser on the passes it makes itself.** On rows recorded with better trees the chooser without the drafter looked like 2.50 tokens per pass; run live it got 1.97 (E66).
 - **`Tape::mark` is a barrier too, not only a time stamp.** Taken out as "only for the profile", it left a pass that ran without an error and wrote nonsense. The control, 0.0 instead of about 1, showed it (E63).
 - **Time on an idle machine.** A game running in the background doubled the pass time in E17.
