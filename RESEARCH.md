@@ -1,4 +1,4 @@
-# CPU / SSD research log (E1–E68)
+# CPU / SSD research log (E1–E69)
 
 **Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
@@ -299,6 +299,7 @@ What limits it:
 | E66 | A better chooser on Glimmer: a small scorer over what the drafter, the copy guesser and the model's own last pass say about each candidate, fitted on 6 chats and run live on 6 others. The same without the drafter, and a budget of ways to 5x besides the drafter | See "Choosing better (E66)" in section 7. *Measured* live: 3.55 tokens per pass against 3.37, 101 tok/s calculated against 92 (goal 190). Without the drafter 1.93 and about 64 tok/s (1 ms of guessing assumed) | **Open** as a small gain (+10%), **closed** as the way to 5x in this form |
 | E67 | Choosing by meaning on Glimmer, without a drafter: the scorer of E66 also gets the exact model's last state, through linear maps solved in closed form | See "Choosing by meaning, without a drafter (E67)" in section 7. *Counted* offline on recorded live rows, no live run: 2.02 tokens per pass against 1.93, 68 tok/s calculated against 64 (goal 190); about 66 with the *projected* cost of the maps | **Closed** as the way to 5x: a real gain, but 5% where 180% is missing |
 | E68 | A meter on every weight (Qwen3-0.6B, Glimmer 30B): how much each one moves the final token, how few bits are enough if they are placed by that, and how much of every input is already known from earlier rows | See "What every weight does to the final token (E68)" in section 7. *Measured* offline: impacts cancel to 0.017% of their size and are spread over all weights; same winner with an ideal code: 3 bits .943, 2 bits .877, 1 bit .757; the last 64 rows save 0.4 to 0.5 bits. *Projected*: a copy reaches 62 tok/s alone, 103 with the drafter (goal 190) | **Closed** as the way to 5x: skipping weights, a low-bit copy with bits by impact, and the known span |
+| E69 | A judge that learns from the exact passes of the running chat (Glimmer 30B, offline): a net with 5.8 million weights that gets the last exact state and says what the model will say 1 to 8 places ahead | See "A judge that learns from the running chat (E69)" in section 7. Tokens per pass on recorded live rows, without the drafter: no judge 2.090, standing still 2.140, learning 2.177 (72.3 tok/s *calculated*, without the time of the judge; needed about 5.4). With the drafter 3.566 becomes 3.586 (104.3). Four times the text for its start adds 0.02. Also corrects the scores of E64 to E67 | **Closed** as the way to 5x: what it learns is real but small |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -747,6 +748,56 @@ The chat's own rows know far more than the strongest directions of other texts, 
 
 What blocks now is the assumption that the judge has to be made of the model's own weights. The names are there (E65) and 16 rows of the exact pass are nearly free, but every bit of these weights costs 5 ms and the answer is spread over most of them. A judge for 5x has to cost about 2 ms and still be right nearly as often as the model. What has not been tried is a judge that learns from the exact passes of the running chat, which give away the right answer for free.
 
+### A judge that learns from the running chat (E69)
+
+E68 left one kind of judge open: one that is not made of the model's weights and learns from the exact passes, which give away the right answers for free. The user allowed the test: offline, no engine code, Glimmer 30B.
+
+**Budget.** Without a drafter 5x needs about 5.4 right tokens per pass (*projected*, judge at 2 ms). E66 had 1.93. A pass takes 27 ms (*measured*), in which 7 cores can do about 10 GFLOP (*projected*), enough for 2 to 3 learning steps of a judge with 5 million weights. The one unknown: how close to the model such a judge gets from so little text.
+
+**The judge.** A net with 5.8 million weights. In: the last exact state of the model, the last four tokens, and how many places ahead the guess lies (1 to 8). Out: a direction; the score of a name is that direction times the name's row in the output head. It learns the model's 64 best scores at each place, not only the token that was drawn. Its start is trained on 43 documents and other chats of the same model in 40 s; rule 3 allows that only as an automatic step at load time. In the chat it takes 300 steps on the prompt and then 2 per pass. Its score is one more input of the chooser of E66, which is fitted on other chats.
+
+**Result**, 18 chats, recorded live rows of E66, the model's right scores (see the correction below), small net as chooser. The time of the judge itself is *not* in the tok/s, so they are upper bounds:
+
+| Judge | Tokens per pass | tok/s, *calculated* |
+|---|---|---|
+| None (E66) | 2.090 | 69.2 |
+| Does not learn in the chat | 2.140 | 71.4 |
+| Learns from the exact rows of the text | 2.163 | 71.9 |
+| Learns from all rows, wrong branches too | **2.177** | **72.3** |
+| Control: learns from another chat | 2.134 | 71.0 |
+| Control: learns from the same chat, answers shuffled | 2.102 | 69.7 |
+
+Learning in the chat is real but small: +0.036 tokens per pass over the judge that stands still (95% range 0.012 to 0.064 over the chats), better in 14 of 18 chats. It learns best where a chat repeats itself, and there copying already finds the same tokens: on four chats the learned judge names the model's best token about as often as a plain copy does (.11 to .51 against .08 to .57).
+
+**With the drafter** the judge adds next to nothing. No judge: 3.566 tokens per pass, 103.8 tok/s. Standing still: 3.542, 103.3. Learning from all rows: 3.586, 104.3 (against standing still +0.041, 95% range 0.003 to 0.107, better in 11 of 18 chats).
+
+**Cost**, *measured* on 7 threads: one learning step with 128 places takes 22 ms, scoring 63 rows 1.3 ms. So only one step fits into a pass, not the two used here.
+
+**More text does not close the gap.** The judge that stands still, with its start trained on a part of the text:
+
+| Text for the start | Tokens per pass | Loss of the chooser |
+|---|---|---|
+| A quarter (about 20,000 tokens) | 2.124 | 1.824 |
+| Half | 2.146 | 1.809 |
+| All (about 80,000) | 2.140 | 1.792 |
+
+Four times the text brings 0.02 tokens per pass; 3.2 are missing.
+
+**What 5x asks of a judge** (*calculated*, every step taken as equally hard). 2.18 tokens per pass means that a step is right with a chance of 54%; 5.4 needs 81%. Perfect choosing among the same names gives 5.78, or 83%, so the judge would have to be right in 98% of the steps in which the name is there. With names from any row (11.57, or 91%) it would be 89%. That is the quality of a 3-bit copy of the model (E68: 89 to 94%), not of a small net.
+
+**Verdict: closed as the way to 5x.** 72 tok/s at most without a drafter, goal 190, a factor of 2.6. Not covered: long chats (these have about 200 passes each), a much larger judge, and a live run in which the judge picks the rows itself; the rows here were picked by the older chooser.
+
+**A correction to E64 to E67.** The research scripts of these experiments used Glimmer's scores as the output head gives them. The model multiplies them by 0.196 and caps them softly at 20 before it draws (`logit_scale`, `final_logit_softcapping`), so the chances the scripts worked with were wrong. The engine does this correctly, and the order of the names is not touched, so the best cases with perfect choosing stand. The check that shows it: drawing again from the recorded scores with the recorded noise gives the token of the text in 97 to 98% of the places with scale and cap, in 77 to 82% without. Counted again on the same recorded rows (the wrong scores give the old numbers, control):
+
+| Chooser, small net | Tokens per pass, wrong scores | Right scores | tok/s, right scores |
+|---|---|---|---|
+| Without the drafter (E66) | 1.928 | 2.090 | 69.2 |
+| Without the drafter, with the last state (E67) | 2.022 | 2.149 | 71.7 |
+| The same with a state from another place (control) | 1.953 | 2.121 | 70.4 |
+| With the drafter (E66) | 3.473 | 3.566 | 103.8 |
+
+With the right scores the last state adds only 1.3% over the control. The verdicts of E64 to E67 do not change.
+
 ---
 
 ## 8. Running it again
@@ -807,6 +858,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E66 | `target/research/e64/`: `choose.py`, `fitc.py`, `live.py` with `engine/src/bin/magic/e66.rs` (`magic pipe`), `honest.py`, `keep.py`, `refit.py`, `refit_count.py`, `stale.py`, `ceil.py`, `budget.py` | `rec/live1.log`, `rec/live2.log`, `rec/own-*.pkl`, `rec/w-*.pkl` |
 | E67 | `target/research/e64/`: `maps.py`, `mapx.py`, `mean.py`, `ctl.py`, `more.py`, `newnames.py`, `curve.py`, `cost.py` | `mean.log`, `names.log` (state from another place), `names2.log`, `curve1.log`, `curve3.log`, `mapx.log`, `more.log` |
 | E68 | `target/research/e68/`: `impact.py`, `units.py`, `bits.py` (0.6B), `gl.py`, `glimmer.py`, `where.py`, `span.py`, `budget.py`, `judge.py` | `units.log`, `bits*.log`, `glimmer.log`, `where.log`, `span.log`, `g/*.pt` |
+| E69 | `target/research/e69/`: `judge.py` (net), `prior.py`, `prior_n.py` (its start), `fixed.py` (right scores), `online.py`, `full.py` (counts), `ridge.py`, `cost.py` | `p/full-*.txt`, `p/log-*.txt`, `p/prior*.pt` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |

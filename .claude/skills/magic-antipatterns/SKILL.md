@@ -102,6 +102,7 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | The new `magic bench` said 105 tok/s for Glimmer where 80 was known. The engine was the same; its new free-chat prompts (maths, a program, thinking on) are easier to guess | A speed belongs to its text. When the prompts change, run the old ones on the same day too, and keep the goal on the old ones |
 | A correction of the drafter lowered its loss on unseen chats by 7% and gave fewer tokens per pass (3.29 for 3.37) | Loss is a hint only. Judge a guesser by tokens per pass in a replay, next to the best case its offers allow |
 | A new research script was written over an old one of the same name that `RESEARCH.md` cites. `target/` is not in git; only the session log still had the text | Look whether the name is free before you write a file under `target/research/` |
+| The research scripts of E64 to E67 used the scores of Glimmer as the output head gives them. The model multiplies them by 0.196 and caps them at 20 first, so every chance in the scripts was wrong. Nobody saw it, because each number was compared with others made the same way | Before recorded scores are used, draw the token again from them with the recorded noise. It has to be the token of the text (97 to 98% here, 77 to 82% with the raw scores). Read `logit_scale` and `final_logit_softcapping` from the file |
 
 ## Code
 
