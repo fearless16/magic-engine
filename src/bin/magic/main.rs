@@ -128,8 +128,20 @@ fn load(set: &Settings, name: Option<&str>) -> io::Result<(String, Session)> {
     s.usual.max = set.max.unwrap_or(s.usual.max);
     s.usual.effort = set.think.unwrap_or(s.usual.effort);
     s.usual.progress = set.progress;
+    let files: Vec<&std::path::Path> = [Some(&*m.path), drafter.as_deref()].into_iter().flatten().collect();
+    let known = match (set.notes(), model::key(&files, 0)) {
+        (Some(root), Ok(key)) => s.dec.note_in(root.join(format!("{key:016x}"))),
+        _ => false,
+    };
+    if !known {
+        let t = std::time::Instant::now();
+        match s.practise() {
+            Ok(()) => eprintln!("answered a few questions of its own in {:.1} s to learn how to guess this model", t.elapsed().as_secs_f64()),
+            // it works without, and learns from real answers
+            Err(e) => eprintln!("could not learn how to guess this model yet: {e}"),
+        }
+    }
     if let Some(root) = set.chats() {
-        let files: Vec<&std::path::Path> = [Some(&*m.path), drafter.as_deref()].into_iter().flatten().collect();
         // it works without, only slower after the next start
         match s.dec.keep_in(&root, &files, set.keep) {
             Ok((n, bytes)) => eprintln!("long chats are kept in {}: {n} there, {:.1} GB", root.display(), bytes as f64 / 1e9),
@@ -163,6 +175,8 @@ fn real_main() -> io::Result<()> {
         // a server may be using them, and tests should not
         set.keep = 0;
     }
+    // a measurement neither depends on earlier use nor changes later use
+    set.learn = !matches!(w.as_slice(), ["bench" | "guess" | "check", ..]);
     let set = set;
     rayon::ThreadPoolBuilder::new().num_threads(mem::threads()).build_global().map_err(io::Error::other)?;
     let session = |name: Option<&str>| load(&set, name).map(|(_, s)| s);

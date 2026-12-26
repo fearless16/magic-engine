@@ -19,7 +19,6 @@ const ATTN_WAVES: u32 = 8;
 // matmul_f16.comp.  The last two are for the matrices of the chosen experts.
 pub const WRITE: u32 = 0;
 pub const ADD: u32 = 1;
-pub const PICK: u32 = 2;
 pub const FIRST: u32 = 3;
 pub const SECOND: u32 = 4;
 
@@ -61,7 +60,6 @@ pub struct Pipes {
     pub(super) attn: Pipe,
     /// the same for heads that share their keys, see `share_keys`
     pub(super) shared: Option<Pipe>,
-    pub(super) pick: Pipe,
     pub(super) choose: Pipe,
 }
 
@@ -85,7 +83,6 @@ impl Pipes {
             split: gpu.pipeline(spv!("split"), 64, &[])?,
             attn: attention(gpu, seen, picked, false)?,
             shared: None,
-            pick: gpu.pipeline(spv!("pick"), 64, &[])?,
             choose: gpu.pipeline(spv!("choose"), 64, &[0, 0, 0, 1024])?,
         })
     }

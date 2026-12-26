@@ -3,17 +3,15 @@
 // are exact int32, so a row's result does not depend on NT or on which rows
 // share the pass.  That is what makes tree checking lossless.
 layout(constant_id = 0) const uint NT = 1;
-layout(constant_id = 1) const uint MODE = 0; // 0 write, 1 add to y, 2 pick best row
+layout(constant_id = 1) const uint MODE = 0; // 0 write, 1 add to y
 
 layout(push_constant, scalar) uniform P {
-    U32 w; F16 ws; U32 xq; F32x2 xs; RwF32 y; Best best; Pass ps;
+    U32 w; F16 ws; U32 xq; F32x2 xs; RwF32 y;
     uint nb; uint rows; uint stride; uint groups;
 } p;
 
 // each subgroup sums its own stretch of columns
 shared float part[WAVES_N * 64 * NT];
-
-#include "noise.glsl"
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -77,16 +75,7 @@ void main() {
             [[unroll]] for (uint w = 1; w < WAVES_N; w++) acc[j] += part[(w * NT + j) * 64 + lane];
     }
     const uint r = g * 64 + lane;
-    if (MODE == 2) {
-        [[unroll]] for (uint j = 0; j < NT; j++) {
-            const uint t = t0 + j;
-            float v = noisy(p.ps, acc[j], t, r);
-            if (r >= p.rows) v = -3.4e38;
-            const float m = subgroupMax(v);
-            const uint id = subgroupMin(v == m ? r : 0xffffffffu);
-            if (subgroupElect()) p.best.v[t * p.groups + g] = vec2(m, uintBitsToFloat(id));
-        }
-    } else if (r < p.rows) {
+    if (r < p.rows) {
         [[unroll]] for (uint j = 0; j < NT; j++) {
             const uint o = (t0 + j) * p.stride + r;
             if (MODE == 1) p.y.v[o] += acc[j]; else p.y.v[o] = acc[j];

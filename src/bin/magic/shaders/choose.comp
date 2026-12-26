@@ -1,13 +1,16 @@
 #version 460
-// Draws the next token from the likeliest ones only (top_k, top_p, min_p, in
-// that order and before the temperature, as llama.cpp does).  The draw depends
-// on the position and the seed alone, see noise.glsl.  One workgroup per row.
+// Draws the next token of each row, from all of them or from the likeliest
+// ones only (top_k, top_p, min_p, in that order and before the temperature, as
+// llama.cpp does), and lists the likeliest ones for whoever guesses.  The draw
+// depends on the position and the seed alone, see noise.glsl.  One workgroup
+// per row.
 #extension GL_GOOGLE_include_directive : require
 #define WAVES
 #include "common.glsl"
 #include "noise.glsl"
-layout(push_constant, scalar) uniform P { F32 x; Pass ps; OutU32 o; uint n; uint stride; } p;
-const uint MOST = 64; // tokens to draw from, at most
+layout(push_constant, scalar) uniform P { F32 x; Pass ps; OutU32 o; Best list; uint n; uint stride; } p;
+const uint LISTED = 16; // tokens in the list, as in rows.rs
+const uint MOST = 64;   // tokens to draw from, at most, if there is a limit
 #include "best.glsl"
 shared vec2 best[MOST];
 shared float sums[WAVES_N];
@@ -15,10 +18,43 @@ shared float sums[WAVES_N];
 void main() {
     const uint t = gl_WorkGroupID.x, at = t * p.stride;
     const uint me = gl_SubgroupID * 64 + gl_SubgroupInvocationID;
-    const uint want = p.ps.top_k == 0 ? MOST : min(p.ps.top_k, MOST);
+    const bool greedy = p.ps.inv_temp <= 0.0, free = p.ps.top_k == 0 && p.ps.top_p <= 0.0 && p.ps.min_p <= 0.0;
+    const uint want = p.ps.top_k == 0 ? MOST : min(p.ps.top_k, MOST), take_n = greedy || free ? LISTED : max(want, LISTED);
     scan(at, me, true, NONE);
-    for (uint k = 0; k < want; k++) { const vec2 b = take(at, me); if (me == 0) best[k] = b; }
+    for (uint k = 0; k < take_n; k++) {
+        const vec2 b = take(at, me);
+        if (me != 0) continue;
+        best[k] = b;
+        if (k < LISTED) p.list.v[t * LISTED + k] = vec2(scaled(p.ps, b.x), b.y);
+    }
     barrier();
+    if (greedy) {
+        if (me == 0) p.o.v[t] = floatBitsToUint(best[0].y);
+        return;
+    }
+    if (free) {
+        vec2 b = NONE;
+        uint i = me;
+        for (; i + 7 * LANES_ALL < p.n; i += 8 * LANES_ALL) {
+            float v[8];
+            [[unroll]] for (uint j = 0; j < 8; j++) v[j] = p.x.v[at + i + j * LANES_ALL];
+            [[unroll]] for (uint j = 0; j < 8; j++) {
+                const uint r = i + j * LANES_ALL;
+                const vec2 w = vec2(noisy(p.ps, v[j], t, r), uintBitsToFloat(r));
+                if (before(w, b)) b = w;
+            }
+        }
+        for (; i < p.n; i += LANES_ALL) { const vec2 w = vec2(noisy(p.ps, p.x.v[at + i], t, i), uintBitsToFloat(i)); if (before(w, b)) b = w; }
+        const float win = subgroupMax(b.x);
+        const uint id = subgroupMin(b.x == win ? floatBitsToUint(b.y) : 0xffffffffu);
+        if (gl_SubgroupInvocationID == 0) top[gl_SubgroupID] = vec2(win, uintBitsToFloat(id));
+        barrier();
+        if (me != 0) return;
+        b = top[0];
+        [[unroll]] for (uint w = 1; w < WAVES_N; w++) if (before(top[w], b)) b = top[w];
+        p.o.v[t] = floatBitsToUint(b.y);
+        return;
+    }
     // what 100% is: the chosen ones, or everything
     precise float all = 0.0;
     if (p.ps.top_k == 0) {

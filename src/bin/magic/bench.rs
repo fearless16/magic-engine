@@ -313,10 +313,13 @@ fn cycle(st: &Stats, draft_ms: f64) -> Option<String> {
 /// the experts was moved.
 fn both_ways(s: &mut Session, prompt: &Prompt, max: [usize; 2], order: [usize; 2], sm: Sampling, sum: &mut [Stats; 2], moved: &mut [[u64; 3]; 2]) -> io::Result<([Vec<u32>; 2], [Stats; 2])> {
     let most = s.dec.guesses;
+    let known = s.dec.chooser.saved();
     let (mut out, mut each) = ([Vec::new(), Vec::new()], [Stats::default(); 2]);
     for mode in order {
         s.dec.guesses = if mode == 0 { 0 } else { most };
-        s.dec.mem = Memory::default(); // nothing carried over between runs
+        // nothing carried over between runs
+        s.dec.mem = Memory::default();
+        s.dec.chooser.resume(&known);
         s.dec.model.truncate(0)?;
         let st = s.dec.generate(prompt, max[mode], sm, &|_| true, |t, _| {
             out[mode].push(t);
@@ -329,6 +332,7 @@ fn both_ways(s: &mut Session, prompt: &Prompt, max: [usize; 2], order: [usize; 2
             moved[mode].iter_mut().zip(now).for_each(|(a, b)| *a += b);
         }
     }
+    s.dec.chooser.resume(&known);
     Ok((out, each))
 }
 

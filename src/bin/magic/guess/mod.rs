@@ -2,6 +2,7 @@
 //! says what may follow and how likely it is, `grow` makes the best tree of
 //! it, and `Price` says how much of that tree is worth checking.
 
+mod choose;
 mod lattice;
 mod memory;
 mod price;
@@ -10,6 +11,7 @@ use std::collections::BinaryHeap;
 
 use crate::rows::{ROOT, Sampling};
 
+pub use choose::{Chooser, From};
 pub use lattice::{Lattice, Step, TOP};
 pub use memory::Memory;
 pub use price::Price;
@@ -97,6 +99,26 @@ pub enum Draft {
     Lattice(Lattice),
     /// A finished tree.
     Tree(Tree),
+}
+
+impl Draft {
+    /// Who may be token number `depth` after the text, as (its name for it,
+    /// token, ln of its chance once the token before is there).
+    fn says(&self, from: From, depth: usize) -> Vec<(usize, u32, f32)> {
+        let mut kids = match (self, from) {
+            (Draft::Lattice(l), _) => l.says(from, depth),
+            (Draft::Tree(_), From::Other) => Vec::new(),
+            (Draft::Tree(t), From::Text) => t.after(None, 1.0, &[]),
+            (Draft::Tree(t), From::Own(n)) => {
+                let mut kids = t.after(Some(n), 1.0, &[]);
+                kids.iter_mut().for_each(|k| k.2 /= t.p[n].max(f32::MIN_POSITIVE));
+                kids
+            }
+        };
+        // a chance too small for a number is still not nothing
+        kids.iter_mut().for_each(|k| k.2 = k.2.clamp(f32::MIN_POSITIVE, 1.0).ln());
+        kids
+    }
 }
 
 impl Guesser for Draft {
@@ -236,7 +258,7 @@ mod tests {
         // candidate 3 of both steps is nearly certain
         let mut score = [[0f32; TOP]; TOP];
         score.iter_mut().for_each(|r| r[3] = 20.0);
-        let steps = (0..2).map(|s| Step { ids: std::array::from_fn(|c| (100 * (s + 1) + c) as u32), score }).collect();
+        let steps = (0..2).map(|s| Step { ids: std::array::from_fn(|c| (100 * (s + 1) + c) as u32), score, plain: [0.0; TOP] }).collect();
         let l = Lattice { steps, sharp: 1.0 };
         let t = grow(&[&l, &learned(&[103, 203, 7, 8])], &[1, 2], 4);
         assert_eq!(t.nodes, vec![(ROOT, 103), (0, 203), (1, 7), (2, 8)]);

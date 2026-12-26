@@ -16,7 +16,7 @@ const NB: u32 = 128; // 4096 columns
 fn pass(g: &Gpu, c: &Cmd, pipe: Pipe, nt: u32, t: u32, w: &Buf, aux: &Buf, groups: u32) -> io::Result<f64> {
     let a = aux.addr;
     // scales, activations and outputs live in one small buffer
-    let places = [w.addr, w.addr, a, a + (4 << 20), a + (8 << 20), a, a];
+    let places = [w.addr, w.addr, a, a + (4 << 20), a + (8 << 20)];
     let mut v = Vec::new();
     for _ in 0..5 {
         g.begin(c)?;
@@ -147,7 +147,7 @@ pub fn kernel(spv: &str, kind: Kind, parts: &[u32]) -> io::Result<()> {
                     g.stamp(&c, 0);
                     for i in 0..copies {
                         let at = w.addr + i * bytes;
-                        let places = [at, at, x.addr, x.addr, y.addr, y.addr, y.addr];
+                        let places = [at, at, x.addr, x.addr, y.addr];
                         g.dispatch(&c, p, places, [cols / 32, groups * 64, stride, groups, 0], [t.div_ceil(nt), groups * 4, 1]);
                         g.barrier(&c);
                     }

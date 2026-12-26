@@ -12,7 +12,7 @@ use crate::gpu::{ADD, Acts, Answers, Buf, Cmd, Far, Gpu, Heads, Input, Loader, M
 use crate::guess::{Draft, Lattice};
 use crate::loader::gguf::GgufFileIndex;
 use crate::mem;
-use crate::rows::{MAX_ROWS, Sampling};
+use crate::rows::{MAX_ROWS, Said, Sampling};
 use crate::weights::{Kind, Raw, Source, invalid};
 
 pub const FAMILY: Family = Family { names: &["qwen3", "muse-glimmer"], supports, sees: false, own_layer: false, load: |p| Ok(Box::new(Dense::load(p)?)) };
@@ -125,8 +125,8 @@ struct Dense {
     p: Pipes,
     w: Work,
     answers: Answers,
-    /// by rows, whether the draw is limited, and as `long` of `record`
-    cmds: Recorded<(usize, bool, usize)>,
+    /// by rows and `long` of `record`
+    cmds: Recorded<(usize, usize)>,
     long: Option<Far>,
     text: Vec<u32>,
     /// for layers that look at the whole text
@@ -292,10 +292,9 @@ impl Dense {
         })
     }
 
-    /// Records the whole pass for `t` rows.  `limited` as in `Answers::record`,
-    /// `long`: in how many stretches the matrix cores read the older part of
+    /// Records the whole pass for `t` rows.  `long`: in how many stretches the matrix cores read the older part of
     /// the text (`reach_far`).
-    fn record(&self, (t, limited, long): (usize, bool, usize), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
+    fn record(&self, (t, long): (usize, usize), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
         let (g, s, desk) = (&self.gpu, &self.shape, self.w.desk());
         let Desk { x: xs, y: ys, to, .. } = desk;
         let c = g.cmd()?;
@@ -362,7 +361,7 @@ impl Dense {
             r.input(&self.head, Acts::Normed, Quant { gain: self.out_norm.addr, ..x }, to);
             r.mark("quant");
         }
-        self.answers.record(&mut r, &self.head, to, limited);
+        self.answers.record(&mut r, &self.head, to);
         if let Some(f) = &self.flash {
             f.inject(&mut r, desk, if f.near { &self.near_pass } else { &self.far_pass }.addr());
         }
@@ -464,12 +463,16 @@ impl Model for Dense {
             }
             to.copy_from_slice(&row);
         }
-        let key = (t, sm.limited(), self.reach_far(t));
+        let key = (t, self.reach_far(t));
         if !self.cmds.contains_key(&key) {
             self.cmds.insert(key, self.record(key, None)?);
         }
         self.gpu.run(&self.cmds[&key])?;
         Ok(self.answers.read(t))
+    }
+
+    fn list(&self, row: usize) -> &[Said] {
+        self.answers.list(row)
     }
 
     fn commit(&mut self, tokens: &[u32], rows: &[usize]) {
@@ -569,7 +572,7 @@ impl Model for Dense {
     }
 
     fn stamped(&self, t: usize, stamps: &mut Vec<&'static str>) -> io::Result<Cmd> {
-        self.record((t, false, self.reach_far(t)), Some(stamps))
+        self.record((t, self.reach_far(t)), Some(stamps))
     }
 }
 

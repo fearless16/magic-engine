@@ -12,12 +12,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use kept::{Saved, Shelf};
+pub use kept::{Saved, Shelf, key};
 
 use crate::gpu::{Cmd, Gpu, Steps, profile};
 use crate::guess::Draft;
 use crate::loader::gguf::{GgufFileIndex, scan_gguf};
-use crate::rows::{MAX_ROWS, Sampling, chain};
+use crate::rows::{MAX_ROWS, Said, Sampling, chain};
 use crate::vision::{Album, View};
 use crate::weights::{Source, invalid};
 
@@ -61,6 +61,11 @@ pub trait Model: Send {
     /// Runs a tree of rows after the committed text and returns the model's
     /// next token after each row.  `parents[i]` is an earlier row or `ROOT`.
     fn forward(&mut self, tokens: &[u32], parents: &[usize], sm: Sampling) -> io::Result<Vec<u32>>;
+
+    /// The likeliest tokens after row `row` of the last `forward`, best first.
+    fn list(&self, _row: usize) -> &[Said] {
+        &[]
+    }
 
     /// Reads a chain that stays: `forward` and `commit` when nobody asks what
     /// the model says after these rows.

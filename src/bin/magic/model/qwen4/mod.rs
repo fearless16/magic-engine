@@ -32,7 +32,7 @@ use super::{Copied, Facts, Family, Model, Recorded, Saved, Shelf};
 use crate::gpu::{Answers, Buf, Cmd, Far, Gpu, Mat, Pass, Pipes, Place, Slots, Tall};
 use crate::guess::Draft;
 use crate::mem;
-use crate::rows::{MAX_ROWS, PLACES, ROOT, Sampling, Start, chain, walk};
+use crate::rows::{MAX_ROWS, PLACES, ROOT, Said, Sampling, Start, chain, walk};
 use crate::vision::{Album, View};
 use crate::weights::{Raw, invalid};
 
@@ -302,9 +302,9 @@ struct Qwen4 {
     snaps: Vec<Arc<Snap>>,
     /// other texts, the newest last
     parked: Vec<Parked<Aside>>,
-    /// by rows, whether the draw is limited (None: nobody asks what the model
-    /// says), and as `long` of `layer`
-    cmds: Recorded<(usize, Option<bool>, usize)>,
+    /// by rows, whether somebody asks what the model says, and as `long` of
+    /// `layer`
+    cmds: Recorded<(usize, bool, usize)>,
     /// one stream: the older part of a long text runs on the matrix cores
     long: Option<Far>,
     text: Vec<u32>,
@@ -632,7 +632,7 @@ impl Qwen4 {
         let own = self.hand_on(parents, &paths);
         self.w.past.slice::<u32>()[STAY] = stay as u32;
         self.look_up(tokens, &paths)?;
-        let key = (t, sm.map(|s| s.limited()), self.reach_far(past, t));
+        let key = (t, sm.is_some(), self.reach_far(past, t));
         if !self.cmds.contains_key(&key) {
             self.cmds.insert(key, self.record(key, None)?);
         }
@@ -716,6 +716,10 @@ impl Model for Qwen4 {
     fn forward(&mut self, tokens: &[u32], parents: &[usize], sm: Sampling) -> io::Result<Vec<u32>> {
         self.pass_over(tokens, parents, Some(sm), false)?;
         Ok(self.answers.read(tokens.len()))
+    }
+
+    fn list(&self, row: usize) -> &[Said] {
+        self.answers.list(row)
     }
 
     fn swallow(&mut self, tokens: &[u32]) -> io::Result<()> {
@@ -904,6 +908,6 @@ impl Model for Qwen4 {
     }
 
     fn stamped(&self, t: usize, stamps: &mut Vec<&'static str>) -> io::Result<Cmd> {
-        self.record((t, Some(false), self.reach_far(self.text.len(), t)), Some(stamps))
+        self.record((t, true, self.reach_far(self.text.len(), t)), Some(stamps))
     }
 }

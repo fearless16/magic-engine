@@ -29,11 +29,14 @@ pub struct Settings {
     pub progress: bool,
     /// Bytes on the disk for the chats of the server; 0: none are kept.
     pub keep: u64,
+    /// What was learned about guessing in earlier runs is used, and written
+    /// down again.
+    pub learn: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { model: None, models: Vec::new(), host: "127.0.0.1".into(), port: 8111, ctx: 0, experts: None, temp: None, max: None, think: None, progress: false, keep: 30 << 30 }
+        Settings { model: None, models: Vec::new(), host: "127.0.0.1".into(), port: 8111, ctx: 0, experts: None, temp: None, max: None, think: None, progress: false, keep: 30 << 30, learn: true }
     }
 }
 
@@ -198,6 +201,11 @@ impl Settings {
     /// The folder of the kept chats, if any are to be kept.
     pub fn chats(&self) -> Option<PathBuf> {
         home().filter(|_| self.keep > 0).map(|h| h.join(".magic").join("chats"))
+    }
+
+    /// The folder of what was learned about guessing, by model.
+    pub fn notes(&self) -> Option<PathBuf> {
+        home().filter(|_| self.learn).map(|h| h.join(".magic").join("guessing"))
     }
 
     /// Where to look for models, in this order.

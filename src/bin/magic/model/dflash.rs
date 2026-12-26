@@ -384,7 +384,7 @@ impl Flash {
                     s[c] = f32::from_bits(row[c][0]) + sum.iter().sum::<f32>();
                 }
             }
-            out.push(Step { ids, score });
+            out.push(Step { ids, score, plain: std::array::from_fn(|c| f32::from_bits(row[c][0])) });
         }
         out
     }

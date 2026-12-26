@@ -9,6 +9,21 @@ pub const MAX_ROWS: usize = 64;
 /// Parent of a row that follows the committed text directly.
 pub const ROOT: usize = usize::MAX;
 
+/// Tokens that a pass lists after every row; fixed in choose.comp.
+pub const LISTED: usize = 16;
+
+/// A token that may follow a row, with its logit as it is before the
+/// temperature.  A vocabulary with fewer of them fills up with `NOBODY`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Said {
+    pub logit: f32,
+    pub token: u32,
+}
+
+/// No token has this number.
+pub const NOBODY: u32 = u32::MAX;
+
 /// Parents of `n` rows that follow each other.
 pub fn chain(n: usize) -> Vec<usize> {
     (0..n).map(|i| if i == 0 { ROOT } else { i - 1 }).collect()
@@ -98,10 +113,6 @@ impl Sampling {
     /// What logits are multiplied by before the draw; 0 if there is none.
     pub fn sharpness(&self) -> f32 {
         if self.draws() { 1.0 / self.temperature } else { 0.0 }
-    }
-
-    pub fn limited(&self) -> bool {
-        self.draws() && (self.top_k > 0 || self.top_p > 0.0 && self.top_p < 1.0 || self.min_p > 0.0)
     }
 
     /// The noise that the exact model adds to token `r` at `pos`, as in
@@ -194,11 +205,11 @@ mod tests {
     fn a_temperature_next_to_nothing_is_none() {
         for temperature in [0.0, 1e-45, 1e-40, 1e-37, 1e-8] {
             let sm = Sampling { temperature, top_k: 20, ..Default::default() };
-            assert!(!sm.draws() && !sm.limited() && sm.sharpness() == 0.0, "{temperature}");
+            assert!(!sm.draws() && sm.sharpness() == 0.0, "{temperature}");
         }
         for temperature in [0.01, 0.7, 10.0] {
             let sm = Sampling { temperature, top_k: 20, ..Default::default() };
-            assert!(sm.draws() && sm.limited() && sm.sharpness() == 1.0 / temperature, "{temperature}");
+            assert!(sm.draws() && sm.sharpness() == 1.0 / temperature, "{temperature}");
         }
     }
 }

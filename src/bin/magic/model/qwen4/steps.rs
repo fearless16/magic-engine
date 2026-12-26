@@ -257,9 +257,9 @@ impl Layer {
 }
 
 impl Qwen4 {
-    /// The whole pass for `t` rows; `limited` as in `Answers::record`, `long`
-    /// as in `layer`.
-    pub fn record(&self, (t, limited, long): (usize, Option<bool>, usize), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
+    /// The whole pass for `t` rows; `says`: somebody asks what the model says
+    /// after them; `long` as in `layer`.
+    pub fn record(&self, (t, says, long): (usize, bool, usize), stamps: Option<&mut Vec<&'static str>>) -> io::Result<Cmd> {
         let (g, w, d, x) = (&self.gpu, &self.w, self.s.d, self.w.x.addr);
         let c = g.cmd()?;
         let mut r = Tape { g, c: &c, p: &self.p, rope: self.turns.addr(), ps: self.pass.addr(), t: t as u32, eps: self.s.eps, stamps };
@@ -280,8 +280,8 @@ impl Qwen4 {
         }
         // also adds the last result to the streams, where the guesser reads
         self.before(&mut r, x, &self.last, true);
-        if let Some(limited) = limited {
-            self.answers.record(&mut r, &self.head, Input::half(&w.mixed_h), limited);
+        if says {
+            self.answers.record(&mut r, &self.head, Input::half(&w.mixed_h));
         }
         g.end(&c)?;
         Ok(c)

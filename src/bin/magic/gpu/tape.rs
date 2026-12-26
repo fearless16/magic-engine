@@ -4,9 +4,9 @@
 use std::io;
 
 use super::mat::{Loader, Mat, Tall};
-use super::pipes::{Acts, PICK, Pipes, WIDEST_HEAD, WRITE, attention};
+use super::pipes::{Acts, Pipes, WIDEST_HEAD, WRITE, attention};
 use super::vk::{Buf, Cmd, Gpu, Pipe, Place};
-use crate::rows::MAX_ROWS;
+use crate::rows::{LISTED, MAX_ROWS, Said};
 
 /// As in far.glsl: positions per workgroup of far_sum.comp, and how many a
 /// row has to see before it is worth it.
@@ -140,21 +140,21 @@ impl Tape<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn mul_part(&self, mode: u32, m: &Mat, which: usize, from: Input, y: u64, stride: usize, (rows, groups): (u32, u32)) {
         let (pipe, runs) = self.p.mul(m, mode, rows, groups);
-        self.go(pipe, Self::places(m, which, from, y, 0, self.ps), self.sizes(m, stride), runs);
+        self.go(pipe, Self::places(m, which, from, y), self.sizes(m, stride), runs);
     }
 
     /// One matrix of every expert that `plan` lists; byte `at` of it says how
     /// many there are.
     #[allow(clippy::too_many_arguments)]
     pub fn mul_planned(&self, mode: u32, m: &Mat, from: Input, y: u64, stride: usize, plan: &Buf, at: u64) {
-        let mut places = Self::places(m, 0, from, y, 0, self.ps);
+        let mut places = Self::places(m, 0, from, y);
         places[1] = plan.addr;
         self.g.dispatch_from(self.c, self.p.mul(m, mode, self.t, m.groups).0, places, self.sizes(m, stride), plan, at);
     }
 
-    fn places(m: &Mat, which: usize, from: Input, y: u64, best: u64, ps: u64) -> [u64; 7] {
+    fn places(m: &Mat, which: usize, from: Input, y: u64) -> [u64; 5] {
         let (x, xs) = if m.wide { (from.half, 0) } else { (from.ints, from.scales) };
-        [m.buf.addr + m.each * which as u64, m.scales, x, xs, y, best, ps]
+        [m.buf.addr + m.each * which as u64, m.scales, x, xs, y]
     }
 
     fn sizes(&self, m: &Mat, stride: usize) -> [u32; 5] {
@@ -347,36 +347,38 @@ impl Far {
 
 /// The end of a pass: which token the exact model picks after every row.
 pub struct Answers {
-    best: Buf,
     logits: Buf,
     out: Buf,
+    /// the likeliest tokens after every row
+    list: Buf,
 }
 
 impl Answers {
     pub fn new(gpu: &Gpu, p: &mut Pipes, head: &Mat) -> io::Result<Answers> {
-        p.need(gpu, head, PICK)?;
         p.need(gpu, head, WRITE)?;
-        let (rows, teams, groups) = (MAX_ROWS as u64, head.teams(head.groups) as u64, head.groups as u64);
-        Ok(Answers { best: gpu.buffer(rows * teams * 8, Place::Vram)?, logits: gpu.buffer(rows * groups * 64 * 4, Place::Vram)?, out: gpu.buffer(MAX_ROWS as u64 * 4, Place::Readback)? })
+        let rows = MAX_ROWS as u64;
+        Ok(Answers {
+            logits: gpu.buffer(rows * head.groups as u64 * 64 * 4, Place::Vram)?,
+            out: gpu.buffer(rows * 4, Place::Readback)?,
+            list: gpu.buffer(rows * (LISTED * size_of::<Said>()) as u64, Place::Readback)?,
+        })
     }
 
-    /// `limited`: draws from the likeliest tokens only (`Sampling::limited`).
-    pub fn record(&self, r: &mut Tape, head: &Mat, from: Input, limited: bool) {
-        if limited {
-            let stride = head.groups * 64;
-            r.mul(WRITE, head, from, self.logits.addr, stride as usize);
-            r.mark("output head");
-            r.go(r.p.choose, [self.logits.addr, r.ps, self.out.addr], [head.rows, stride], [r.t, 1, 1]);
-        } else {
-            let (pipe, runs) = r.p.mul(head, PICK, r.t, head.groups);
-            r.go(pipe, Tape::places(head, 0, from, 0, self.best.addr, r.ps), r.sizes(head, 0), runs);
-            r.mark("output head");
-            r.go(r.p.pick, [self.best.addr, self.out.addr], [runs[1]], [r.t, 1, 1]);
-        }
+    pub fn record(&self, r: &mut Tape, head: &Mat, from: Input) {
+        let stride = head.groups * 64;
+        r.mul(WRITE, head, from, self.logits.addr, stride as usize);
+        r.mark("output head");
+        r.go(r.p.choose, [self.logits.addr, r.ps, self.out.addr, self.list.addr], [head.rows, stride], [r.t, 1, 1]);
+        r.mark("draw");
     }
 
     pub fn read(&self, t: usize) -> Vec<u32> {
         self.out.slice::<u32>()[..t].to_vec()
+    }
+
+    /// The likeliest tokens after row `row` of the last pass, best first.
+    pub fn list(&self, row: usize) -> &[Said] {
+        &self.list.slice::<Said>()[row * LISTED..][..LISTED]
     }
 }
 

@@ -51,21 +51,25 @@ impl Memory {
             }
         }
     }
+
+    /// How many of the last tokens of `text` it has seen together before, and
+    /// what came next then, with its chance.
+    pub fn seen(&self, text: &[u32]) -> Option<(usize, impl Iterator<Item = (u32, f32)>)> {
+        let (n, b) = (1..=LONGEST.min(text.len())).rev().find_map(|n| {
+            let k = key(&text[text.len() - n..]);
+            self.young.get(&k).or_else(|| self.old.get(&k)).map(|b| (n, b))
+        })?;
+        let total: u32 = b.iter().map(|e| e.1).sum();
+        // a long match is worth more than a short one
+        let trust = n as f32 / (n as f32 + 0.5);
+        Some((n, b.iter().map(move |&(t, c)| (t, trust * c as f32 / (total as f32 + 0.5)))))
+    }
 }
 
 /// It only looks at the text, so its guesses need no names.
 impl Guesser for Memory {
     fn after(&self, _: Option<usize>, p: f32, text: &[u32]) -> Vec<(usize, u32, f32)> {
-        for n in (1..=LONGEST.min(text.len())).rev() {
-            let k = key(&text[text.len() - n..]);
-            if let Some(b) = self.young.get(&k).or_else(|| self.old.get(&k)) {
-                let total: u32 = b.iter().map(|e| e.1).sum();
-                // a long match is worth more than a short one
-                let trust = n as f32 / (n as f32 + 0.5);
-                return b.iter().map(|&(t, c)| (0, t, p * (trust * c as f32 / (total as f32 + 0.5)))).collect();
-            }
-        }
-        Vec::new()
+        self.seen(text).map_or(Vec::new(), |(_, kids)| kids.map(|(t, q)| (0, t, p * q)).collect())
     }
 }
 

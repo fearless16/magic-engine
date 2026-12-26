@@ -16,7 +16,7 @@
 // The split is fixed per matrix, so a row's result does not depend on NT or
 // on which rows share the pass.
 layout(constant_id = 0) const uint NT = 16;  // 16, 32, 48 or 64
-// 0 write, 2 pick best row, 3 first and 4 second matrix of the chosen experts
+// 0 write, 3 first and 4 second matrix of the chosen experts
 layout(constant_id = 1) const uint MODE = 0;
 layout(constant_id = 4) const uint TYPE = 0; // see kinds.glsl
 
@@ -27,21 +27,19 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly b
     uint args[8]; uint experts[512]; uint rank[512 * 64]; uint more[3136]; uint64_t at[2 * 512];
 };
 layout(push_constant, scalar) uniform P {
-    U32x4 w; Plan plan; F16 x; U32 unused2; RwF32 y; Best best; Pass ps;
+    U32x4 w; Plan plan; F16 x; U32 unused2; RwF32 y;
     uint nb; uint rows; uint stride; uint groups;
     uint batch; // rows of x per expert, a multiple of 16
 } p;
 
 const uint BATCHES = NT / 16;
 const uint STRETCHES = LANES_ALL / 32; // of the columns, one per subgroup
-const bool SHARE = STRETCHES > 1 || MODE == 2 || MODE == 4;
+const bool SHARE = STRETCHES > 1 || MODE == 4;
 shared float part[SHARE ? STRETCHES * 16 * NT : 1];
 
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-
-#include "noise.glsl"
 
 #include "kinds.glsl"
 
@@ -125,19 +123,6 @@ void main() {
             const uint rank = p.plan.rank[z * 64 + t0 + j];
             if (rank > 254) continue;
             for (uint i = 0; i < 16; i++) p.y.v[((t0 + j) * used + rank) * p.stride + low + i] = total(j, i);
-        }
-        return;
-    }
-    if (MODE == 2) {
-        // every lane looks for the best of the 16 rows for its rows of x
-        for (uint j = stretch * 32 + lane; j < NT; j += LANES_ALL) {
-            const uint t = t0 + j;
-            vec2 best = vec2(-3.4e38, uintBitsToFloat(0xffffffffu));
-            for (uint r = low; r < min(low + 16, p.rows); r++) {
-                const float v = noisy(p.ps, total(j, r - low), t, r);
-                if (v > best.x) best = vec2(v, uintBitsToFloat(r));
-            }
-            p.best.v[t * p.groups * 4 + low / 16] = best;
         }
         return;
     }

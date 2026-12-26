@@ -5,7 +5,7 @@ use super::pipes::{Acts, FIRST, Pipes, SECOND, STRETCH, WRITE};
 use super::tape::{Far, Heads, Input, Quant, Tape, Turn};
 use super::vk::{Buf, Gpu, Place};
 use super::{Finder, Loader};
-use crate::rows::{Sampling, chain};
+use crate::rows::{LISTED, NOBODY, Said, Sampling, chain};
 use crate::weights::{Kind, Raw, f16_to_f32, f32_to_f16, interleave_wide, wide_bytes};
 
 /// `n` rows that follow each other, each in the slot `slot` gives it.
@@ -13,22 +13,31 @@ fn row_chain(n: usize, slot: impl Fn(usize) -> usize) -> Vec<(usize, u32)> {
     chain(n).into_iter().enumerate().map(|(i, p)| (p, slot(i) as u32)).collect()
 }
 
-/// Draws from the likeliest tokens only, against the same rule on the CPU.
+/// Draws from all tokens and from the likeliest ones only, and the list of the
+/// likeliest ones, against the same rules on the CPU.
 #[test]
-fn limited_draws_follow_the_rule() {
+fn draws_follow_the_rule() {
+    draws(5000, (1.0, 0.0));
+    // fewer tokens than the list holds, and logits that the model bends
+    draws(40, (0.2, 1.5));
+}
+
+fn draws(n: usize, (scale, cap): (f32, f32)) {
     let gpu = Gpu::open().expect("a GPU");
     let p = Pipes::new(&gpu, 64, false).expect("pipelines");
-    const N: usize = 5000;
     const T: usize = 7;
-    let (stride, seed) = (N.next_multiple_of(64), 99u32);
+    let (stride, seed) = (n.next_multiple_of(64), 99u32);
     let b = |n: usize| gpu.buffer(n as u64 * 4, Place::VramMapped).expect("buffer");
-    let (logits, out, pass) = (b(T * stride), b(T), Pass::new(&gpu, 64).expect("buffer"));
+    let (logits, out, list, pass) = (b(T * stride), b(T), b(T * LISTED * 2), Pass::new(&gpu, 64).expect("buffer"));
     let mut state = 5u32;
     // few different values, so there are many ties
     logits.slice::<f32>().iter_mut().for_each(|v| {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         *v = (state >> 13) as f32 % 97.0 / 6.0;
     });
+    // what the model says after bending; the padding of a row is not a token
+    let bent = |v: f32| if cap > 0.0 { cap as f64 * (v as f64 * scale as f64 / cap as f64).tanh() } else { v as f64 * scale as f64 };
+    (0..T).for_each(|t| logits.slice::<f32>()[t * stride + n..(t + 1) * stride].fill(99.0));
     let hash = |a: u32, b: u32, c: u32| {
         let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77) ^ c.wrapping_mul(0xC2B2_AE3D);
         h = (h ^ h >> 15).wrapping_mul(0x2C1B_3C6D);
@@ -37,27 +46,35 @@ fn limited_draws_follow_the_rule() {
     };
     let mut seen = std::collections::HashSet::new();
     // 0.33, not 0.3: 0.3 of 20 equal values is an exact tie at 6, where f32 and f64 round apart.
-    for (top_k, top_p, min_p) in [(1, 0.0, 0.0), (20, 0.95, 0.0), (20, 0.33, 0.0), (64, 0.0, 0.0), (0, 0.01, 0.0), (0, 0.0, 0.6), (40, 0.9, 0.9)] {
-        let sm = Sampling { temperature: 0.8, seed, top_k, top_p, min_p };
-        assert!(sm.limited());
-        pass.write(3, sm, (1.0, 0.0), &row_chain(T, |i| i));
+    let limits = [(1, 0.0, 0.0), (20, 0.95, 0.0), (20, 0.33, 0.0), (64, 0.0, 0.0), (0, 0.01, 0.0), (0, 0.0, 0.6), (40, 0.9, 0.9), (0, 0.0, 0.0), (0, 1.0, 0.0)];
+    for (temperature, (top_k, top_p, min_p)) in limits.into_iter().map(|l| (0.8f32, l)).chain([(0.0, (0, 0.0, 0.0)), (0.0, (20, 0.95, 0.0))]) {
+        let sm = Sampling { temperature, seed, top_k, top_p, min_p };
+        pass.write(3, sm, (scale, cap), &row_chain(T, |i| i));
         let c = gpu.cmd().expect("cmd");
         gpu.begin(&c).expect("begin");
-        gpu.dispatch(&c, p.choose, [logits.addr, pass.addr(), out.addr], [N as u32, stride as u32], [T as u32, 1, 1]);
+        gpu.dispatch(&c, p.choose, [logits.addr, pass.addr(), out.addr, list.addr], [n as u32, stride as u32], [T as u32, 1, 1]);
         gpu.end(&c).expect("end");
         gpu.run(&c).expect("run");
         for t in 0..T {
-            let l = &logits.slice::<f32>()[t * stride..][..N];
-            let mut order: Vec<usize> = (0..N).collect();
+            let l = &logits.slice::<f32>()[t * stride..][..n];
+            let mut order: Vec<usize> = (0..n).collect();
             order.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+            for (k, s) in list.slice::<Said>()[t * LISTED..][..LISTED].iter().enumerate() {
+                match order.get(k) {
+                    Some(&i) => assert!(s.token as usize == i && (s.logit as f64 - bent(l[i])).abs() < 1e-5, "row {t}, place {k}: {s:?}, not {i} with {}", bent(l[i])),
+                    None => assert_eq!(s.token, NOBODY, "row {t}, place {k}"),
+                }
+            }
             let best = l[order[0]];
-            let chance = |i: usize| ((l[i] - best) as f64).exp();
-            let all: f64 = if top_k == 0 { (0..N).map(chance).sum() } else { order[..top_k as usize].iter().map(|&i| chance(i)).sum() };
-            order.truncate(if top_k == 0 { 64 } else { top_k as usize });
+            let chance = |i: usize| (bent(l[i]) - bent(best)).exp();
+            let free = top_k == 0 && (top_p <= 0.0 || top_p >= 1.0) && min_p <= 0.0;
+            let first = order.len().min(if top_k == 0 { 64 } else { top_k as usize });
+            let all: f64 = if top_k == 0 { (0..n).map(chance).sum() } else { order[..first].iter().map(|&i| chance(i)).sum() };
+            order.truncate(if free { n } else { first });
             let mut mass = 0.0;
             let mut kept = Vec::new();
             for &i in &order {
-                if !kept.is_empty() && (chance(i) < min_p as f64 || top_p > 0.0 && mass >= top_p as f64 * all) {
+                if !kept.is_empty() && (chance(i) < min_p as f64 || top_p > 0.0 && top_p < 1.0 && mass >= top_p as f64 * all) {
                     break;
                 }
                 mass += chance(i);
@@ -65,10 +82,11 @@ fn limited_draws_follow_the_rule() {
             }
             let noisy = |i: usize| {
                 let u = ((hash(seed, 3 + t as u32, i as u32) >> 9) as f64 + 0.5) / 8_388_608.0;
-                l[i] as f64 / 0.8 - (-u.ln()).ln()
+                if temperature > 0.0 { bent(l[i]) / 0.8 - (-u.ln()).ln() } else { l[i] as f64 }
             };
-            let want = kept.iter().copied().max_by(|&a, &b| noisy(a).total_cmp(&noisy(b))).expect("one");
-            assert_eq!(out.slice::<u32>()[t] as usize, want, "row {t} of {top_k} {top_p} {min_p}");
+            // of equals the first
+            let want = kept.iter().copied().rev().max_by(|&a, &b| noisy(a).total_cmp(&noisy(b))).expect("one");
+            assert_eq!(out.slice::<u32>()[t] as usize, want, "row {t} of {n} at {temperature}: {top_k} {top_p} {min_p}");
             seen.insert(kept.len());
         }
     }
@@ -499,7 +517,7 @@ impl Cores {
         gpu.begin(&c).expect("begin");
         gpu.dispatch(&c, quant, [self.x.addr, 0, self.half.addr, 0, 0, 0], [n, n, 0, n / 32, 1e-6f32.to_bits()], [64, 1, 1]);
         gpu.barrier(&c);
-        gpu.dispatch(&c, pipe, [w.addr, self.plan.addr, self.half.addr, 0, self.y.addr, 0, 0], [n / 32, rows as u32, rows as u32, rows as u32 / 64, batch], [1, rows as u32 / 16, z]);
+        gpu.dispatch(&c, pipe, [w.addr, self.plan.addr, self.half.addr, 0, self.y.addr], [n / 32, rows as u32, rows as u32, rows as u32 / 64, batch], [1, rows as u32 / 16, z]);
         gpu.end(&c).expect("end");
         gpu.run(&c).expect("run");
         self.y.slice::<f32>()

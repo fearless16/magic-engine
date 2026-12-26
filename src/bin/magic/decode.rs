@@ -5,11 +5,11 @@
 //! Nothing here knows what kind of model it is or what a token means.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::guess::{Draft, Guesser, Memory, Price, Tree, grow};
+use crate::guess::{Chooser, Draft, Guesser, Memory, Price, Tree, grow};
 use crate::model::{Facts, Model, Saved, Shelf};
 use crate::rows::{MAX_ROWS, ROOT, Sampling, chain, median_ms};
 use crate::vision::{Eyes, Picture};
@@ -97,6 +97,8 @@ pub struct Decoder {
     /// Turns pictures into what the model reads, if there is a file for that.
     eyes: Option<Eyes>,
     pub mem: Memory,
+    /// Weighs the drafter, `mem` and what the model said before.
+    pub chooser: Chooser,
     pub price: Price,
     /// Most guesses per pass; 0 decodes plainly.
     pub guesses: usize,
@@ -104,6 +106,8 @@ pub struct Decoder {
     stop: Vec<u32>,
     /// The chats on the disk, if any are to be kept.
     shelf: Option<Shelf>,
+    /// Where the chooser's weights for this model are kept.
+    notes: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -173,7 +177,7 @@ impl Decoder {
     /// Measures what passes cost on this machine, so load nothing else meanwhile.
     pub fn new(model: Box<dyn Model>, eyes: Option<Eyes>, stop: Vec<u32>) -> io::Result<Decoder> {
         let price = Price::new(vec![(1, 1.0)], 0.0, model.facts().batch);
-        let mut d = Decoder { model, eyes, mem: Memory::default(), price, guesses: MAX_ROWS - 1, stop, shelf: None };
+        let mut d = Decoder { model, eyes, mem: Memory::default(), chooser: Chooser::default(), price, guesses: MAX_ROWS - 1, stop, shelf: None, notes: None };
         d.tune()?;
         d.model.warm()?;
         Ok(d)
@@ -206,17 +210,50 @@ impl Decoder {
     }
 
     /// Guesses for what follows `text`, whose last token the model has not
-    /// seen yet: as many as are worth it, at most `most`.
-    fn guess(&mut self, text: &[u32], most: usize, sm: Sampling) -> io::Result<Tree> {
+    /// seen yet: as many as are worth it, at most `most`.  Also what the
+    /// drafter of the model said, if there is one.
+    fn guess(&mut self, text: &[u32], most: usize, sm: Sampling) -> io::Result<(Tree, Option<Draft>)> {
         if most == 0 {
-            return Ok(Tree::default());
+            return Ok(Default::default());
         }
         let draft: Option<Draft> = self.model.draft(*text.last().expect("not empty"), sm)?;
-        let first = draft.as_ref().map(|d| d as &dyn Guesser);
-        let guessers: Vec<&dyn Guesser> = first.into_iter().chain([&self.mem as &dyn Guesser]).collect();
-        let mut tree = grow(&guessers, text, most);
+        let mut tree = if self.chooser.ready(sm) {
+            grow(&[&self.chooser.seen(draft.as_ref(), &self.mem, text.len(), sm)], text, most)
+        } else {
+            let first = draft.as_ref().map(|d| d as &dyn Guesser);
+            let guessers: Vec<&dyn Guesser> = first.into_iter().chain([&self.mem as &dyn Guesser]).collect();
+            grow(&guessers, text, most)
+        };
         tree.truncate(self.price.worth(&tree.p));
-        Ok(tree)
+        Ok((tree, draft))
+    }
+
+    /// Takes up what the chooser learned about this model in earlier runs, and
+    /// from now on writes down in `file` what it learns.  Returns whether
+    /// there was something to take up.
+    pub fn note_in(&mut self, file: PathBuf) -> bool {
+        // bytes that are no weights are as good as none: they are learned anew
+        let known = std::fs::read(&file).is_ok_and(|bytes| self.chooser.resume(&bytes));
+        self.notes = Some(file);
+        known
+    }
+
+    /// Works out better weights for the chooser, if there is enough new to
+    /// learn from.
+    fn ponder(&mut self) {
+        if self.chooser.fit() {
+            self.note();
+        }
+    }
+
+    /// Writes down what the chooser knows, if there is a place for it.
+    pub fn note(&self) {
+        let Some(file) = &self.notes else { return };
+        let new = file.with_extension(format!("{}.new", std::process::id()));
+        let wrote = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&new, self.chooser.saved())).and_then(|()| std::fs::rename(&new, file));
+        if let Err(e) = wrote {
+            crate::log(&format!("what was learned about guessing could not be written to {}: {e}", file.display()));
+        }
     }
 
     /// From now on long chats are kept in `root`, in `most` bytes together, and
@@ -372,6 +409,7 @@ impl Decoder {
         let Some(&first) = next.last() else {
             return Ok(st); // nobody waits for the answer any more
         };
+        self.chooser.start();
         let mut fresh = vec![first];
         st.prompt_s = t0.elapsed().as_secs_f64();
 
@@ -410,7 +448,7 @@ impl Decoder {
             }
             let room = (ctx - text.len()).min(max_new - st.new);
             let t = Instant::now();
-            let tree = self.guess(&text, self.guesses.min(room), sm)?;
+            let (tree, draft) = self.guess(&text, self.guesses.min(room), sm)?;
             st.guess_s += t.elapsed().as_secs_f64();
             // row 0 is the token the model has not seen yet, the guesses follow
             let row = |guess: usize| if guess == ROOT { 0 } else { guess + 1 };
@@ -434,9 +472,17 @@ impl Decoder {
             st.came += keep.len();
             // what the model said after each row that came true
             fresh = keep.iter().map(|&r| next[r]).collect();
+            if self.guesses > 0 {
+                let t = Instant::now();
+                self.chooser.learn(draft.as_ref(), &self.mem, &text, &fresh, sm);
+                let model = &self.model;
+                self.chooser.heard(&text, &toks, &parents, |row| model.list(row), sm);
+                st.guess_s += t.elapsed().as_secs_f64();
+            }
             came = (toks, keep);
         }
         st.decode_s = t1.elapsed().as_secs_f64();
+        self.ponder();
         Ok(st)
     }
 }
@@ -448,6 +494,7 @@ mod tests {
 
     use super::*;
     use crate::gpu::{Cmd, Gpu};
+    use crate::rows::Said;
 
     use crate::vision::{Album, View};
 
@@ -587,6 +634,7 @@ mod tests {
         dice: Option<u64>,
         /// the rows of the last pass
         rows: Vec<(u32, usize)>,
+        said: Vec<[Said; 2]>,
         /// a pass takes 5 ms and a draft 2
         slow: bool,
         /// for the disk only
@@ -609,7 +657,7 @@ mod tests {
 
     impl Default for Fake {
         fn default() -> Fake {
-            Fake { step: 64, text: Vec::new(), album: Album::default(), copies: Vec::new(), calls: Default::default(), made: Default::default(), full: false, ctx: 100_000, dice: None, rows: Vec::new(), slow: false, gpu: None, broken: false, held: Default::default() }
+            Fake { step: 64, text: Vec::new(), album: Album::default(), copies: Vec::new(), calls: Default::default(), made: Default::default(), full: false, ctx: 100_000, dice: None, rows: Vec::new(), said: Vec::new(), slow: false, gpu: None, broken: false, held: Default::default() }
         }
     }
 
@@ -657,7 +705,14 @@ mod tests {
                 let last = self.text[self.text.len().saturating_sub(2)..].iter().copied();
                 says(last.chain(path.into_iter().rev().map(|i| self.rows[i].0)).collect::<Vec<_>>().into_iter())
             };
-            Ok((0..tokens.len()).map(next).collect())
+            let next: Vec<u32> = (0..tokens.len()).map(next).collect();
+            // the right one and its neighbour, which is as wrong as the drafter's
+            let two = |&t: &u32| [Said { token: t, logit: 2.0 }, Said { token: t + 1, logit: 1.0 }];
+            self.said = next.iter().map(two).collect();
+            Ok(next)
+        }
+        fn list(&self, row: usize) -> &[Said] {
+            &self.said[row]
         }
         fn commit(&mut self, tokens: &[u32], rows: &[usize]) {
             for (i, &r) in rows.iter().enumerate() {
@@ -760,7 +815,7 @@ mod tests {
     }
 
     fn decoder(fake: Fake) -> Decoder {
-        Decoder { model: Box::new(fake), eyes: None, mem: Memory::default(), price: Price::new(vec![(1, 1.0)], 0.0, 1), guesses: 0, stop: Vec::new(), shelf: None }
+        Decoder { model: Box::new(fake), eyes: None, mem: Memory::default(), chooser: Chooser::default(), price: Price::new(vec![(1, 1.0)], 0.0, 1), guesses: 0, stop: Vec::new(), shelf: None, notes: None }
     }
 
     /// The time of the passes and of guessing is measured apart, and what was
@@ -806,7 +861,7 @@ mod tests {
         use std::cell::Cell;
         for (step, dice) in [(1, None), (64, Some(5)), (2048, Some(6)), (700, None)] {
             let fake = Fake { step, ctx: 4000, dice, ..Default::default() };
-            let mut d = Decoder { model: Box::new(fake), eyes: None, mem: Memory::default(), price: Price::new(vec![(1, 1.0), (64, 2.0)], 0.0, 1), guesses: MAX_ROWS - 1, stop: vec![22], shelf: None };
+            let mut d = Decoder { model: Box::new(fake), eyes: None, mem: Memory::default(), chooser: Chooser::default(), price: Price::new(vec![(1, 1.0), (64, 2.0)], 0.0, 1), guesses: MAX_ROWS - 1, stop: vec![22], shelf: None, notes: None };
             let mut state = 77u64;
             let mut draw = |n: usize| roll(&mut state, n);
             let mut chats: Vec<Vec<u32>> = (0..4).map(|c| (0..1500 + c).map(|i| if i < 1200 { i % 19 } else { (i * c + 1) % 21 }).collect()).collect();
@@ -873,6 +928,7 @@ mod tests {
                 fewer += usize::from(st.passes > 0 && st.passes + 1 < st.new);
                 chats[c] = want;
             }
+            assert!(d.chooser.ready(Sampling::default()), "the chooser took part");
             println!("step {step}: {given_up} given up, {full} full, {limited} at the limit, {stopped} stopped, {fewer} with guesses that came true");
             assert!(given_up > 100 && full > 10 && limited > 100 && stopped > 10 && fewer > 100);
         }

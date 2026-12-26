@@ -3,9 +3,11 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::chat::{Effort, Message, Style};
 use crate::decode::{Decoder, Prompt};
+use crate::guess::Memory;
 use crate::gpu::{Loader, Place};
 use crate::json::Value;
 use crate::loader::gguf::{GgufFileIndex, scan_gguf};
@@ -46,6 +48,20 @@ pub struct Usual {
     pub progress: bool,
 }
 
+/// What the model answers to find out how it is best guessed: all kinds of text.
+const PRACTICE: [&str; 6] = [
+    "Why is the sky blue? Explain it to a curious child.",
+    "Write a Python function that finds the longest word in a file, and explain it.",
+    "Give me a recipe for lentil soup with a list of ingredients.",
+    "Compare trains and planes for a trip of 800 km.",
+    "Write an e-mail to a landlord about a broken heater.",
+    "What were the main causes of the French Revolution?",
+];
+/// Tokens of each of those answers, at most.
+const SHORT: usize = 200;
+/// Practice ends after this time; the rest is learned from real answers.
+const PATIENCE: Duration = Duration::from_secs(12);
+
 /// What the file says about sampling; nothing said is the likeliest token.
 fn advice(idx: &GgufFileIndex) -> Sampling {
     let of = |k: &str| idx.metadata(&format!("general.sampling.{k}"));
@@ -80,6 +96,39 @@ impl Session {
         let dec = Decoder::new(model, eyes, stop)?;
         let style = Style::of(idx.architecture(), idx.metadata("tokenizer.chat_template").and_then(|t| t.as_str()));
         Ok(Session { dec, words: Words { tok: Arc::new(tok), style }, shelf: lens.map(|l| Arc::new(Shelf::new(l))), usual: Usual { sampling: advice(&idx), max: usize::MAX, effort: style.usual_effort(), progress: false } })
+    }
+}
+
+impl Session {
+    /// Answers a few questions of its own to find out how to guess this model.
+    pub fn practise(&mut self) -> io::Result<()> {
+        // as most clients ask, and as those do that want the likeliest text
+        let ways = [self.usual.sampling, Sampling::default()];
+        if self.dec.guesses == 0 {
+            return Ok(());
+        }
+        let done = self.answer(ways);
+        // none of it belongs to a chat, not even of a failed one
+        self.dec.model.truncate(0)?;
+        self.dec.mem = Memory::default();
+        // a model too slow for this is not asked again at every start: it
+        // learns the rest from real answers
+        self.dec.note();
+        done
+    }
+
+    fn answer(&mut self, ways: [Sampling; 2]) -> io::Result<()> {
+        let start = Instant::now();
+        let waits = || start.elapsed() < PATIENCE;
+        for (i, q) in PRACTICE.iter().enumerate() {
+            let ask = self.words.chat(&[Message::user(q)], &[], Effort::Off)?;
+            for sm in ways {
+                if waits() && !self.dec.chooser.ready(sm) {
+                    self.dec.generate(&ask, SHORT, Sampling { seed: i as u32, ..sm }, &|_| waits(), |_, _| waits())?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
