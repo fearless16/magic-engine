@@ -950,7 +950,7 @@ impl Drop for Note<'_> {
 /// the first token leaves a line for whoever watches in `lost`.
 fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Option<&Stats>), lost: &mut Option<String>) -> Result<Option<Made>, Fail> {
     let ask = &job.ask;
-    let mut voice = app.words.voice(job.chat, job.effort != Effort::Off);
+    let mut voice = app.words.voice(job.chat, job.effort != Effort::Off, !job.tools.is_empty());
     let mut stops = Stopper { stops: &ask.stop, held: String::new(), hit: false };
     let mut reader = voice.reader(job.tools.clone());
     let mut full = Answer::default();
@@ -984,7 +984,9 @@ fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Opt
         run.see(st);
         voice.push(&app.words.tok, t, &mut |said| {
             for p in read(&mut reader, said) {
-                stops.pass(p, &mut |p| tell(full.add(p), Some(st)));
+                if !(ask.one_call && !full.calls.is_empty()) {
+                    stops.pass(p, &mut |p| tell(full.add(p), Some(st)));
+                }
             }
         });
         thought += usize::from(reader.thinking());
@@ -1016,11 +1018,12 @@ fn make(app: &App, job: &Job, go_on: &dyn Fn() -> bool, tell: &dyn Fn(Value, Opt
     let mut tail = Vec::new();
     voice.finish(&mut |said| tail.extend(read(&mut reader, said)));
     tail.extend(reader.finish());
-    let mut add = |p| tell(full.add(p), None);
     for p in tail {
-        stops.pass(p, &mut add);
+        if !(ask.one_call && !full.calls.is_empty()) {
+            stops.pass(p, &mut |p| tell(full.add(p), None));
+        }
     }
-    stops.end(&mut add);
+    stops.end(&mut |p| tell(full.add(p), None));
     let end = match st.cut && !stops.hit {
         true => "length",
         false if !full.calls.is_empty() => "tool_calls",

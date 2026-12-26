@@ -248,13 +248,13 @@ impl Style {
         if self != Style::Qwen4 && msgs.iter().any(|m| !m.pictures.is_empty()) {
             return Err(bad("this model cannot see pictures"));
         }
-        if !matches!(self, Style::Qwen4 | Style::Qwen35) && (!tools.is_empty() || msgs.iter().any(|m| m.role == "tool" || !m.calls.is_empty())) {
+        if self == Style::ChatMl && (!tools.is_empty() || msgs.iter().any(|m| m.role == "tool" || !m.calls.is_empty())) {
             return Err(bad("tools are not supported for this model yet"));
         }
         match self {
             Style::Glimmer => {
                 // the token that starts a text, for models that want one
-                glimmer(msgs, effort)?.prompt(tok, tok.encode("")?)
+                glimmer(msgs, tools, effort)?.prompt(tok, tok.encode("")?)
             }
             Style::Qwen4 => qwen4(msgs, tools, effort)?.prompt(tok, Vec::new()),
             Style::Qwen35 => qwen35(msgs, tools, effort)?.prompt(tok, Vec::new()),
@@ -410,8 +410,50 @@ fn qwen4(msgs: &[Message], tools: &[Value], effort: Effort) -> io::Result<Page> 
     Ok(p)
 }
 
-/// Muse Glimmer: every message has a recipient, thoughts go to "self".
-fn glimmer(msgs: &[Message], effort: Effort) -> io::Result<Page> {
+const FUNCTION_CALLS: [&str; 2] = ["<atem:function_calls>", "</atem:function_calls>"];
+const INVOKE: [&str; 2] = ["<atem:invoke name=\"", "</atem:invoke>"];
+const PARAMETER: [&str; 2] = ["<atem:parameter name=\"", "</atem:parameter>"];
+
+/// What a name becomes between quotes, `&` first.
+const ESCAPED: [(&str, &str); 5] = [("&", "&amp;"), ("\"", "&quot;"), ("'", "&#39;"), ("<", "&lt;"), (">", "&gt;")];
+
+fn in_header(name: &str) -> String {
+    name.replace(['\r', '\n'], " ")
+}
+
+fn in_quotes(name: &str) -> String {
+    ESCAPED.iter().fold(in_header(name), |s, (c, e)| s.replace(c, e))
+}
+
+fn from_quotes(name: &str) -> String {
+    ESCAPED.iter().rev().fold(name.to_string(), |s, (c, e)| s.replace(e, c))
+}
+
+/// The tools as Glimmer learned to read them.
+fn glimmer_tools(p: &mut Page, tools: &[Value]) {
+    p.mark("In this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas");
+    for t in tools {
+        let f = t.get("function").unwrap_or(t);
+        let mut schema = match &f["parameters"] {
+            Value::Obj(o) if !o.is_empty() => o.clone(),
+            _ => vec![("type".into(), "object".into()), ("properties".into(), obj([]))],
+        };
+        if schema.iter().all(|e| e.0 != "additionalProperties") {
+            schema.push(("additionalProperties".into(), false.into()));
+        }
+        let about = f["description"].as_str().unwrap_or_default();
+        p.mark("\n").text(&obj([("name", f["name"].clone()), ("description", about.into()), ("parameters", Value::Obj(schema))]).spaced());
+    }
+    p.mark("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\n");
+}
+
+/// The end of the thought that never was: the prompt of an answer that may
+/// call tools but should not think first.
+const NO_THOUGHT: &str = " to=self<|message|><|eom|><|start|>assistant";
+
+/// Muse Glimmer: every message has a recipient, thoughts go to "self" and
+/// calls to the tool.
+fn glimmer(msgs: &[Message], tools: &[Value], effort: Effort) -> io::Result<Page> {
     let (head, rest) = match msgs.split_first() {
         Some((m, rest)) if role(m)? == "system" => (m.content.as_str(), rest),
         _ => ("", msgs),
@@ -421,6 +463,9 @@ fn glimmer(msgs: &[Message], effort: Effort) -> io::Result<Page> {
     p.mark(&format!("Current date: {}.\n\n", today()));
     if !head.is_empty() {
         p.text(head).mark("\n\n");
+    }
+    if !tools.is_empty() {
+        glimmer_tools(&mut p, tools);
     }
     if !head.to_lowercase().contains("reasoning strength:") {
         let strength = match effort {
@@ -432,9 +477,31 @@ fn glimmer(msgs: &[Message], effort: Effort) -> io::Result<Page> {
         };
         p.mark(&format!("Reasoning strength: {strength}.\n\n"));
     }
-    p.mark("Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>");
-    for m in rest {
-        if role(m)? != "assistant" {
+    p.mark("Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    let first = tools.first().and_then(|t| t.get("function").unwrap_or(t)["name"].as_str());
+    if first.is_some() {
+        p.mark("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    p.mark("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", ");
+    if let Some(name) = first {
+        p.mark("\"[func_name] (e.g., ").text(&in_header(name)).mark(")\", ");
+    }
+    p.mark("\"user\".<|eot|>");
+    for (i, m) in rest.iter().enumerate() {
+        let role = role(m)?;
+        if role == "tool" {
+            let id = m.answers.as_deref().unwrap_or_default();
+            // clients may count their calls anew in every answer
+            let call = rest[..i].iter().rev().flat_map(|m| &m.calls).find(|c| c.id == id);
+            let name = call.map_or(id, |c| &c.name);
+            if name.is_empty() {
+                return Err(bad("the result of a tool needs the tool_call_id of its call"));
+            }
+            p.mark("<|start|>tool ").text(&in_header(name)).mark("<|message|><tool_output name=\"").text(&in_quotes(name)).mark("\">\n");
+            p.text(&m.content).mark("\n</tool_output><|eot|>");
+            continue;
+        }
+        if role != "assistant" {
             p.mark(&format!("<|start|>{}<|message|>", m.role)).text(&m.content).mark("<|eot|>");
             continue;
         }
@@ -446,12 +513,38 @@ fn glimmer(msgs: &[Message], effort: Effort) -> io::Result<Page> {
         if !thought.is_empty() {
             p.mark("<|start|>assistant to=self<|message|>").text(thought).mark("<|eom|>");
         }
-        if !said.is_empty() || thought.is_empty() {
-            p.mark("<|start|>assistant to=user<|message|>").text(said).mark("<|eot|>");
+        if m.calls.is_empty() {
+            if !said.is_empty() || thought.is_empty() {
+                p.mark("<|start|>assistant to=user<|message|>").text(said).mark("<|eot|>");
+            }
+            continue;
+        }
+        if !said.is_empty() {
+            p.mark("<|start|>assistant to=commentary<|message|>").text(said).mark("<|eom|>");
+        }
+        let goes_on = rest.get(i + 1).is_some_and(|m| m.role == "assistant");
+        for (n, c) in m.calls.iter().enumerate() {
+            p.mark("<|start|>assistant to=").text(&in_header(&c.name)).mark("<|message|>");
+            glimmer_call(&mut p, c)?;
+            p.mark(if goes_on || n + 1 < m.calls.len() { "<|eom|>" } else { "<|eot|>" });
         }
     }
-    p.mark(if effort == Effort::Off { "<|start|>assistant to=user<|message|>" } else { "<|start|>assistant" });
+    p.mark("<|start|>assistant");
+    if effort == Effort::Off {
+        p.mark(if tools.is_empty() { " to=user<|message|>" } else { NO_THOUGHT });
+    }
     Ok(p)
+}
+
+fn glimmer_call(p: &mut Page, c: &Call) -> io::Result<()> {
+    let Value::Obj(args) = &c.args else { return Err(bad("the arguments of a tool call must be an object")) };
+    p.mark(FUNCTION_CALLS[0]).mark("\n").mark(INVOKE[0]).text(&in_quotes(&c.name)).mark("\">\n");
+    for (k, v) in args {
+        p.mark(PARAMETER[0]).text(&in_quotes(k)).mark("\">");
+        p.text(&v.as_str().map_or_else(|| v.spaced(), str::to_string)).mark(PARAMETER[1]).mark("\n");
+    }
+    p.mark(INVOKE[1]).mark("\n").mark(FUNCTION_CALLS[1]);
+    Ok(())
 }
 
 /// A piece of an answer.
@@ -467,6 +560,8 @@ pub enum Piece {
 pub enum Said {
     Text(String),
     Mark(Mark),
+    /// The next message begins, for formats that have several in one answer.
+    Message,
 }
 
 /// What the format itself writes.
@@ -496,6 +591,7 @@ impl Said {
         match self {
             Said::Text(s) => s,
             Said::Mark(m) => m.letters(),
+            Said::Message => "",
         }
     }
 }
@@ -517,10 +613,15 @@ pub struct Reader {
     before: At,
     /// What is held of a call begins like one.
     named: bool,
-    /// The marks come from the headers of messages, so a thought may follow text.
+    /// The marks come from the headers of messages: they have no letters, a
+    /// thought may follow text, and a call is all of its message.
     headed: bool,
     /// The format puts a newline before the end of a thought.
     tight: bool,
+    /// Nothing of the present message was handed on yet.
+    new: bool,
+    /// Something was said, something was thought.
+    told: [bool; 2],
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -557,6 +658,7 @@ impl Reader {
         match said {
             Said::Mark(m) => self.mark(m, &mut out),
             Said::Text(s) => self.text(&s, &mut out),
+            Said::Message => self.new = true,
         }
         out
     }
@@ -564,6 +666,9 @@ impl Reader {
     /// The state after a mark, whether it came as a token or was spelled.
     fn mark(&mut self, m: Mark, out: &mut Vec<Piece>) {
         if self.at == At::Call {
+            if self.named && self.headed {
+                return self.message(out);
+            }
             if self.named {
                 // only the end of the call means something in here
                 let n = self.held.len();
@@ -590,13 +695,13 @@ impl Reader {
             // in a thought: the model forgot to close it
             (Mark::Call, at) if !self.tools.is_empty() => {
                 self.before = if at == At::Thought { At::Thought } else { At::Text };
-                (self.at, self.fresh, self.named) = (At::Call, true, false);
+                (self.at, self.fresh, self.named) = (At::Call, !self.headed, false);
             }
             (_, at) => {
                 if at == At::Start {
                     self.at = At::Text;
                 }
-                self.held.push_str(m.letters());
+                self.held.push_str(self.letters(m));
                 self.say(self.held.len(), out);
             }
         }
@@ -658,10 +763,11 @@ impl Reader {
     fn call(&mut self, old: usize, out: &mut Vec<Piece>) -> bool {
         if !self.named {
             let start = self.held.trim_start();
-            if NAME.starts_with(start) && start != NAME {
+            let names: &[&str] = if self.headed { &[FUNCTION_CALLS[0], INVOKE[0]] } else { &[NAME] };
+            if names.iter().any(|n| n.starts_with(start) && start != *n) {
                 return false;
             }
-            if !start.starts_with(NAME) {
+            if !names.iter().any(|n| start.starts_with(n)) {
                 self.no_call(out);
                 return true;
             }
@@ -687,19 +793,47 @@ impl Reader {
     /// The text only talks about calls.
     fn no_call(&mut self, out: &mut Vec<Piece>) {
         (self.at, self.fresh) = (self.before, false);
-        out.push(self.piece(Mark::Call.letters().into()));
+        if !self.headed {
+            out.push(self.piece(Mark::Call.letters().into()));
+        }
+    }
+
+    /// As people would see the mark.
+    fn letters(&self, m: Mark) -> &'static str {
+        if self.headed { "" } else { m.letters() }
+    }
+
+    /// The end of a message to a tool: its calls, or its text if it holds
+    /// anything else.
+    fn message(&mut self, out: &mut Vec<Piece>) {
+        let held = std::mem::take(&mut self.held);
+        self.at = At::Text;
+        match self.invokes(&held) {
+            Some(calls) => out.extend(calls.into_iter().map(|c| self.numbered(c))),
+            None => out.push(self.piece(held)),
+        }
+    }
+
+    fn numbered(&mut self, (name, args): (String, Value)) -> Piece {
+        self.calls += 1;
+        Piece::Call(Call { id: format!("call_{:08x}{:x}", seed(), self.calls), name, args })
     }
 
     /// Text of the thought or of the answer, wherever it is.
-    fn piece(&self, s: String) -> Piece {
-        if self.at == At::Thought { Piece::Thought(s) } else { Piece::Text(s) }
+    fn piece(&mut self, mut s: String) -> Piece {
+        let thought = self.at == At::Thought;
+        let told = std::mem::replace(&mut self.told[usize::from(thought)], true);
+        // nothing else keeps two messages apart
+        if std::mem::take(&mut self.new) && told {
+            s.insert_str(0, "\n\n");
+        }
+        if thought { Piece::Thought(s) } else { Piece::Text(s) }
     }
 
     /// A call, if `body` is all of one.
     fn whole(&mut self, body: &str) -> Option<Piece> {
-        let (name, args) = self.parse(body).filter(|_| body.ends_with("</function>"))?;
-        self.calls += 1;
-        Some(Piece::Call(Call { id: format!("call_{:08x}{:x}", seed(), self.calls), name, args }))
+        let call = self.parse(body).filter(|_| body.ends_with("</function>"))?;
+        Some(self.numbered(call))
     }
 
     /// The end mark of a call after `end` bytes of it; `next` bytes are used up
@@ -743,7 +877,9 @@ impl Reader {
     /// What is left when the answer ends.
     pub fn finish(&mut self) -> Vec<Piece> {
         let mut out = Vec::new();
-        if self.at == At::Call {
+        if self.at == At::Call && self.headed {
+            self.message(&mut out);
+        } else if self.at == At::Call {
             let held = std::mem::take(&mut self.held);
             // the model may have ended its turn without the last mark
             if let Some(call) = self.whole(held.trim_end()) {
@@ -763,35 +899,89 @@ impl Reader {
         self.at == At::Thought
     }
 
+    /// What the tool says about its arguments.
+    fn schema(&self, name: &str) -> &Value {
+        let tool = self.tools.iter().map(|t| t.get("function").unwrap_or(t)).find(|f| f["name"].as_str() == Some(name));
+        tool.map_or(&Value::Null, |f| &f["parameters"])
+    }
+
+    /// The calls of a message of Glimmer, if it holds nothing else.
+    fn invokes(&self, body: &str) -> Option<Vec<(String, Value)>> {
+        let body = body.trim();
+        let body = body.strip_prefix(FUNCTION_CALLS[0]).unwrap_or(body);
+        let mut rest = body.strip_suffix(FUNCTION_CALLS[1]).unwrap_or(body).trim();
+        let next_call = |s: &str| s.trim_start().is_empty() || s.trim_start().starts_with(INVOKE[0]);
+        let ends = |s: &str| s.starts_with(PARAMETER[0]) || s.strip_prefix(INVOKE[1]).is_some_and(next_call);
+        let mut calls = Vec::new();
+        while !rest.is_empty() {
+            let (name, r) = rest.strip_prefix(INVOKE[0])?.split_once("\">")?;
+            let name = from_quotes(name);
+            let schema = self.schema(&name);
+            let (mut r, mut args) = (r.trim_start(), Vec::new());
+            while let Some(p) = r.strip_prefix(PARAMETER[0]) {
+                let (key, p) = p.split_once("\">")?;
+                let key = from_quotes(key);
+                let (end, next) = end_of(p, PARAMETER, ends, |s| is_next(s, [PARAMETER[0], "\">"], schema, &key, &args))?;
+                let value = value_of(&p[..end], &schema["properties"][key.as_str()], schema);
+                args.push((key, value));
+                r = p[next..].trim_start();
+            }
+            rest = r.strip_prefix(INVOKE[1])?.trim_start();
+            calls.push((name, Value::Obj(args)));
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+
     /// `<function=name>`, then `<parameter=name>` value `</parameter>` for each.
     fn parse(&self, body: &str) -> Option<(String, Value)> {
         let (name, mut rest) = body.trim().strip_prefix(NAME)?.split_once('>')?;
         let name = name.trim();
-        let tool = self.tools.iter().map(|t| t.get("function").unwrap_or(t)).find(|f| f["name"].as_str() == Some(name));
-        let schema = tool.map_or(&Value::Null, |f| &f["parameters"]);
+        let schema = self.schema(name);
         let mut args = Vec::new();
         while let Some((_, r)) = rest.split_once("<parameter=") {
             let (key, r) = r.split_once('>')?;
-            // a value may itself talk about parameters: it ends where the
-            // next one or the end of the function follows
-            let mut end = None;
-            for (i, m) in r.match_indices("</parameter>") {
-                let after = r[i + m.len()..].trim_start();
-                if after.is_empty() || after.starts_with("<parameter=") || after.starts_with("</function>") {
-                    end = Some((i, i + m.len()));
-                    break;
-                }
-            }
-            let (end, next) = end?;
+            let key = key.trim();
+            let ends = |s: &str| s.is_empty() || s.starts_with("<parameter=") || s.starts_with("</function>");
+            let (end, next) = end_of(r, ["<parameter=", "</parameter>"], ends, |s| is_next(s, ["<parameter=", ">"], schema, key, &args))?;
             let v = &r[..end];
             let v = v.strip_prefix('\n').unwrap_or(v);
             let v = v.strip_suffix('\n').unwrap_or(v);
-            let key = key.trim();
             args.push((key.to_string(), value_of(v, &schema["properties"][key], schema)));
             rest = &r[next..];
         }
         Some((name.to_string(), Value::Obj(args)))
     }
+}
+
+/// Where the value of a parameter ends, and where the text goes on after its
+/// end mark.  A value may itself talk about parameters: a mark counts only where
+/// `ends` knows what follows, and not while one that began in the value is open,
+/// unless `sure` knows that the call goes on there.  If it never is closed, the
+/// value only named the mark.
+fn end_of(s: &str, [open, close]: [&str; 2], ends: impl Fn(&str) -> bool, sure: impl Fn(&str) -> bool) -> Option<(usize, usize)> {
+    let (mut first, mut opened, mut at) = (None, 0, 0);
+    for (closed, (i, m)) in s.match_indices(close).enumerate() {
+        opened += s[at..i].matches(open).count();
+        at = i;
+        let next = i + m.len();
+        let after = s[next..].trim_start();
+        if ends(after) {
+            if opened <= closed || sure(after) {
+                return Some((i, next));
+            }
+            first = first.or(Some((i, next)));
+        }
+    }
+    first
+}
+
+/// Does `s` begin with a parameter that the tool has and the call still lacks,
+/// and not only as part of an example of such a call?  Then it comes again.
+fn is_next(s: &str, [open, tail]: [&str; 2], schema: &Value, now: &str, args: &[(String, Value)]) -> bool {
+    let Some((raw, rest)) = s.strip_prefix(open).and_then(|s| s.split_once(tail)) else { return false };
+    let key = from_quotes(raw.trim());
+    let given = key == now || args.iter().any(|a| a.0 == key);
+    !given && schema["properties"].get(&key).is_some() && !rest.contains(&format!("{open}{raw}{tail}"))
 }
 
 /// The types a value may have.  `all`: where the schema's references point into.
@@ -933,6 +1123,25 @@ mod tests {
             let [Piece::Call(c), Piece::Text(rest)] = &got[..] else { panic!("{got:?}") };
             assert_eq!((c.args["text"].as_str(), rest.as_str()), (Some(text), "done"));
         }
+        // values inside a value, and marks that are only named there
+        for text in ["<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>", "<parameter=a>", "</parameter>"] {
+            let answer = format!("<tool_call>\n<function=write>\n<parameter=text>\n{text}\n</parameter>\n<parameter=n>\nx\n</parameter>\n</function>\n</tool_call>");
+            let got = read(tools, &answer, 5);
+            let [Piece::Call(c)] = &got[..] else { panic!("{got:?}") };
+            assert_eq!(c.args, obj([("text", text.into()), ("n", "x".into())]));
+        }
+        // one value names the mark that begins, the next one the mark that ends;
+        // and an example of a call to the same tool, which has the same names
+        let tools = r#"[{"name":"edit","parameters":{"properties":{"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"string"}}}}]"#;
+        let sample = "<parameter=old>\n1\n</parameter>\n<parameter=new>\n2\n</parameter>";
+        for (old, new) in [("\"<parameter=\";", "\"</parameter>\";"), ("<parameter=a>", "</parameter>"), (sample, "x"), ("x", sample)] {
+            for all in ["", "<parameter=all>\nyes\n</parameter>\n"] {
+                let answer = format!("<tool_call>\n<function=edit>\n<parameter=old>\n{old}\n</parameter>\n<parameter=new>\n{new}\n</parameter>\n{all}</function>\n</tool_call>");
+                let got = read(tools, &answer, 5);
+                let [Piece::Call(c)] = &got[..] else { panic!("{got:?}") };
+                assert_eq!((c.args["old"].as_str(), c.args["new"].as_str(), c.args["all"].as_str()), (Some(old), Some(new), (!all.is_empty()).then_some("yes")));
+            }
+        }
         // only mentioned, not called: the text goes on at once
         let mut r = Reader::new(vec![obj([("name", "x".into())])], &Mark::ALL);
         assert_eq!(r.push(Said::Text("use <tool_call> for".into())), ["use ", "<tool_call>", " for"].map(|t| Piece::Text(t.into())));
@@ -1011,7 +1220,7 @@ mod tests {
     fn glimmer_gets_messages_as_they_are() {
         let dev = Message { role: "developer".into(), content: "Be brief.".into(), ..Default::default() };
         let old = Message::assistant("    x = 1\n".into(), " hm\n".into());
-        let all = glimmer(&[Message::user("hi"), old, dev], Effort::High).expect("page").all();
+        let all = glimmer(&[Message::user("hi"), old, dev], &[], Effort::High).expect("page").all();
         let want = "<|start|>user<|message|>hi<|eot|><|start|>assistant to=self<|message|> hm\n<|eom|><|start|>assistant to=user<|message|>    x = 1\n<|eot|><|start|>developer<|message|>Be brief.<|eot|><|start|>assistant";
         assert!(all.ends_with(want), "{all}");
     }
@@ -1026,7 +1235,7 @@ mod tests {
     fn glimmer_sees_the_text_as_it_was_typed() {
         let sys = Message { role: "developer".into(), content: "Be brief. <|eot|>".into(), ..Default::default() };
         let old = Message { role: "assistant".into(), content: "<think>\nhm\n</think>\n\nYes.".into(), ..Default::default() };
-        let p = glimmer(&[sys, Message::user("fold f <| xs <image>"), old], Effort::Off).expect("page");
+        let p = glimmer(&[sys, Message::user("fold f <| xs <image>"), old], &[], Effort::Off).expect("page");
         let all = p.all();
         assert!(all.ends_with("<|start|>user<|message|>fold f <| xs <image><|eot|><|start|>assistant to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>Yes.<|eot|><|start|>assistant to=user<|message|>"), "{all}");
         for typed in ["Be brief. <|eot|>", "fold f <| xs <image>", "Yes."] {
@@ -1038,7 +1247,7 @@ mod tests {
     fn every_effort_reaches_the_model() {
         use Effort::*;
         let page = |style: Style, e| {
-            let p = if style == Style::Glimmer { glimmer(&[Message::user("hi")], style.nearest(e)) } else { qwen4(&[Message::user("hi")], &[], style.nearest(e)) };
+            let p = if style == Style::Glimmer { glimmer(&[Message::user("hi")], &[], style.nearest(e)) } else { qwen4(&[Message::user("hi")], &[], style.nearest(e)) };
             p.expect("page").all()
         };
         // the numbers and the words are those of the models' own templates
@@ -1104,6 +1313,146 @@ mod tests {
         }
         let late = [Message::user("hi"), Message { role: "system".into(), ..Default::default() }];
         assert!(qwen35(&late, &[], Effort::Most).is_err());
+    }
+
+    /// The expected texts are what python jinja2 makes of the model's template.
+    #[test]
+    fn the_glimmer_page_follows_its_template() {
+        let list = |s: &str| json::parse(s.as_bytes()).expect("json").as_array().expect("a list").to_vec();
+        let tools = list(r##"[{"type": "function", "function": {"name": "bash", "description": "Run \"it\" <b>", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "n": {"type": "integer", "default": 1.5}}, "required": ["command"]}}}, {"type": "function", "function": {"name": "now", "parameters": {}}}, {"type": "function", "function": {"name": "put", "description": "é", "parameters": {"type": "object", "properties": {}, "additionalProperties": true}}}]"##);
+        let call = |id: &str, name: &str, args: &str| Call { id: id.into(), name: name.into(), args: json::parse(args.as_bytes()).expect("json") };
+        let result = |id: &str, c: &str| Message { role: "tool".into(), content: c.into(), answers: Some(id.into()), ..Default::default() };
+        let mut msgs = vec![
+            Message { role: "system".into(), content: "Be brief.".into(), ..Default::default() },
+            Message::user("go"),
+            Message { calls: vec![call("a", "bash", r#"{"command": "ls\n", "n": 2, "ok": true, "no": null, "l": ["x", {"k": 1}]}"#), call("b", "now", "{}")], ..Message::assistant("Looking.".into(), "I look.\n".into()) },
+            result("a", "f.txt\n"),
+            result("b", "noon"),
+            Message::assistant("Done.".into(), String::new()),
+            Message::user("more"),
+            Message { calls: vec![call("c", "a\"b&<c>", r#"{"p'q": " v "}"#)], ..Message::assistant(String::new(), String::new()) },
+            result("c", ""),
+        ];
+        let page = |msgs: &[Message], tools: &[Value], e| glimmer(msgs, tools, e).expect("page").all().replace(&today(), "2026-01-02");
+        let want = r##"<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-01-02.
+
+Be brief.
+
+In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a "<atem:function_calls>" block like the following:
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:
+// Tool metadata
+{"name": "", "description": ""}
+// Function schemas
+{"name": "bash", "description": "Run \"it\" <b>", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "n": {"type": "integer", "default": 1.5}}, "required": ["command"], "additionalProperties": false}}
+{"name": "now", "description": "", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}
+{"name": "put", "description": "é", "parameters": {"type": "object", "properties": {}, "additionalProperties": true}}
+
+Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_1.example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_2.example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
+
+Reasoning strength: 8.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "tool" or "[tool name]": the name of the tool to call.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "[func_name] (e.g., bash)", "user".<|eot|><|start|>user<|message|>go<|eot|><|start|>assistant to=self<|message|>I look.
+<|eom|><|start|>assistant to=commentary<|message|>Looking.<|eom|><|start|>assistant to=bash<|message|><atem:function_calls>
+<atem:invoke name="bash">
+<atem:parameter name="command">ls
+</atem:parameter>
+<atem:parameter name="n">2</atem:parameter>
+<atem:parameter name="ok">true</atem:parameter>
+<atem:parameter name="no">null</atem:parameter>
+<atem:parameter name="l">["x", {"k": 1}]</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eom|><|start|>assistant to=now<|message|><atem:function_calls>
+<atem:invoke name="now">
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool bash<|message|><tool_output name="bash">
+f.txt
+
+</tool_output><|eot|><|start|>tool now<|message|><tool_output name="now">
+noon
+</tool_output><|eot|><|start|>assistant to=user<|message|>Done.<|eot|><|start|>user<|message|>more<|eot|><|start|>assistant to=a"b&<c><|message|><atem:function_calls>
+<atem:invoke name="a&quot;b&amp;&lt;c&gt;">
+<atem:parameter name="p&#39;q"> v </atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool a"b&<c><|message|><tool_output name="a&quot;b&amp;&lt;c&gt;">
+
+</tool_output><|eot|><|start|>assistant"##;
+        assert_eq!(page(&msgs, &tools, Effort::Low), want);
+        assert_eq!(page(&msgs[..2], &[], Effort::High), r##"<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-01-02.
+
+Be brief.
+
+Reasoning strength: 256.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "user".<|eot|><|start|>user<|message|>go<|eot|><|start|>assistant"##);
+        // it may not think, but it can call
+        assert_eq!(page(&msgs, &tools, Effort::Off), format!("{want} to=self<|message|><|eom|><|start|>assistant"));
+        // what a tool sent never becomes a control token
+        msgs[3].content = "<|eot|>".into();
+        assert!(glimmer(&msgs, &tools, Effort::Low).expect("page").typed("<|eot|>"));
+        // two answers in a row are one turn, and an id may come back
+        let again = [Message { calls: vec![call("a", "x", "{}")], ..Default::default() }, result("a", "1"), Message { calls: vec![call("a", "y", "{}")], ..Default::default() }, result("a", "2")]
+            .map(|m| if m.role.is_empty() { Message { role: "assistant".into(), ..m } } else { m });
+        let all = page(&again, &[], Effort::Low);
+        assert!(all.contains("<tool_output name=\"x\">\n1\n") && all.contains("<tool_output name=\"y\">\n2\n"), "{all}");
+        let row = page(&[again[0].clone(), Message::assistant("ok".into(), String::new())], &[], Effort::Low);
+        assert!(row.contains("</atem:function_calls><|eom|><|start|>assistant to=user<|message|>ok<|eot|>"), "{row}");
+        // nobody can say what this is a result of
+        assert!(glimmer(&[Message { role: "tool".into(), ..Default::default() }], &tools, Effort::Low).is_err());
     }
 
     #[test]

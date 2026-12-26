@@ -391,7 +391,9 @@ The equation is in `RESEARCH.md`, "The two walls of the CPU": active GB per toke
   - A long prompt that nobody waits for any more frees the GPU after 0.2 s instead of 22-24
   - 200 requests in a row, 63 of them given up: memory 4851 to 4856 MB, handles 519 to 529
 - [ ] Send the arguments of a tool call while they are written; now the call comes as a whole
-- [ ] Tools for Glimmer and Qwen3: `chat.rs` writes and reads them for Qwen4 only
+- [x] Tools for Glimmer (2026-12-26), each call a message of its own. The prompt is that of the model's template, letter for letter. *Measured*: the coding job passes, results of tools read 49 to 195 tokens anew, two calls at once and `parallel_tool_calls: false` work. Without a thought the model ends a value that holds `"</tool_call>"` at the quote; llama.cpp writes the same letters for the same prompt
+- [ ] A call of Qwen4 or `qwen35` that writes a file with a whole call in it ends at the end of the inner one, if that has two parameters. Its marks are the same, so the reader would have to wait for what follows
+- [ ] Tools for Qwen3: `chat.rs` writes and reads them for Qwen4, `qwen35` and Glimmer
 - [ ] `response_format`: JSON that is sure to fit a schema has to mask tokens where the GPU samples. Refused with 400 until then
 - [ ] `tool_choice` that forces a call, `/v1/responses`
 - [ ] Chat templates from the GGUF file. Today `chat.rs` knows three

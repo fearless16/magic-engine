@@ -20,18 +20,18 @@ pub struct Voice {
     /// A mark that stands before the first token.
     begun: Option<Mark>,
     header: bool,
+    /// The request has tools, so a message may be a call.
+    tools: bool,
+    calling: bool,
     tight: bool,
     to: String,
     thinking: bool,
-    /// Nothing of the present message was heard yet.
-    new: bool,
-    /// Something was said, something was thought.
-    before: [bool; 2],
 }
 
 impl Voice {
-    /// For an answer to a chat or to plain text, with or without thoughts.
-    pub fn new(tok: &Gpt2BpeTokenizer, style: Style, chat: bool, think: bool) -> Voice {
+    /// For an answer to a chat or to plain text, with or without thoughts and
+    /// tools.
+    pub fn new(tok: &Gpt2BpeTokenizer, style: Style, chat: bool, think: bool, tools: bool) -> Voice {
         let ctl = |s: &str| tok.encode_part(s).ok().filter(|v| v.len() == 1).map(|v| v[0] as u32);
         let heads = match (style, ctl("<|start|>"), ctl("<|message|>"), ctl("<|eom|>")) {
             (Style::Glimmer, Some(a), Some(b), Some(c)) if chat => Some([a, b, c]),
@@ -45,7 +45,8 @@ impl Voice {
         }
         // a thought that the prompt already began
         let begun = (matches!(style, Style::Qwen4 | Style::Qwen35) && chat && think).then_some(Mark::Think);
-        Voice { header: heads.is_some() && think, tight: style == Style::Qwen35, heads, marks, spelled, begun, ..Default::default() }
+        // with neither, the prompt has already addressed the answer
+        Voice { header: heads.is_some() && (think || tools), tools, tight: style == Style::Qwen35, heads, marks, spelled, begun, ..Default::default() }
     }
 
     /// The reader for what this voice says.
@@ -61,19 +62,25 @@ impl Voice {
         }
         match self.heads {
             Some([start, _, _]) if t == start => {
-                self.flush(out);
+                self.end(out);
                 self.header = true;
                 self.to.clear();
             }
             Some([_, message, _]) if t == message => {
                 self.to += &self.utf.finish();
-                (self.header, self.new) = (false, true);
-                let was = std::mem::replace(&mut self.thinking, self.to.contains("to=self"));
+                self.header = false;
+                let to = self.to.split_once("to=").map_or("user", |t| t.1.trim());
+                let was = std::mem::replace(&mut self.thinking, to == "self");
                 if was != self.thinking {
                     out(Said::Mark(if was { Mark::Thought } else { Mark::Think }));
                 }
+                self.calling = self.tools && !["self", "commentary", "user"].contains(&to);
+                out(Said::Message);
+                if self.calling {
+                    out(Said::Mark(Mark::Call));
+                }
             }
-            Some([_, _, end]) if t == end => self.flush(out),
+            Some([_, _, end]) if t == end => self.end(out),
             _ => {
                 let s = self.utf.push(tok, t);
                 self.hear(s, out);
@@ -92,6 +99,14 @@ impl Voice {
         }
     }
 
+    /// A message is over.
+    fn end(&mut self, out: &mut impl FnMut(Said)) {
+        self.flush(out);
+        if std::mem::take(&mut self.calling) {
+            out(Said::Mark(Mark::Called));
+        }
+    }
+
     /// The bytes that still wait for the rest of their character.
     fn flush(&mut self, out: &mut impl FnMut(Said)) {
         let s = self.utf.finish();
@@ -103,11 +118,6 @@ impl Voice {
         if self.header {
             self.to += &s;
         } else if !s.is_empty() {
-            let before = std::mem::replace(&mut self.before[usize::from(self.thinking)], true);
-            // nothing else keeps two messages apart
-            if std::mem::take(&mut self.new) && before {
-                out(Said::Text("\n\n".into()));
-            }
             out(Said::Text(s));
         }
     }
@@ -171,8 +181,9 @@ mod tests {
     }
 
     fn hear_as(style: Style, tok: &Gpt2BpeTokenizer, answer: &[u32], think: bool) -> Vec<Piece> {
-        let mut voice = Voice::new(tok, style, true, think);
-        let mut reader = voice.reader(vec![obj([("name", "w".into())])]);
+        let mut voice = Voice::new(tok, style, true, think, true);
+        let edit = obj([("properties", obj([("old", obj([])), ("new", obj([]))]))]);
+        let mut reader = voice.reader(vec![obj([("name", "w".into())]), obj([("name", "e".into()), ("parameters", edit)])]);
         let mut all = Vec::new();
         for &t in answer {
             voice.push(tok, t, &mut |s| all.extend(reader.push(s)));
@@ -234,7 +245,7 @@ mod tests {
         assert_eq!(got, [text(&format!("<tool_call>{HEAD}x"))]);
         // the answer ends at once, and the thought has still begun
         let mut said = Vec::new();
-        Voice::new(&tok, Style::Qwen4, true, true).finish(&mut |s| said.push(s));
+        Voice::new(&tok, Style::Qwen4, true, true, false).finish(&mut |s| said.push(s));
         assert_eq!(said, [Said::Mark(Mark::Think)]);
     }
 
@@ -250,7 +261,7 @@ mod tests {
     fn every_addressed_thought_is_a_thought() {
         let tok = Gpt2BpeTokenizer::of_bytes(&["<|start|>", "<|message|>", "<|eom|>"]);
         let answer = " to=self<|message|>one<|eom|><|start|>assistant to=user<|message|>A <think><|eom|><|start|>assistant to=self<|message|>two<|eom|><|start|>assistant to=user<|message|>B";
-        let mut voice = Voice::new(&tok, Style::Glimmer, true, true);
+        let mut voice = Voice::new(&tok, Style::Glimmer, true, true, false);
         let mut reader = voice.reader(Vec::new());
         let mut got = Vec::new();
         for t in tok.encode_part(answer).expect("tokens") {
@@ -307,6 +318,91 @@ mod tests {
             let got = prompt(&[Message::user("hi"), m]);
             assert!(got.starts_with(&want), "{:?}\n{:?}", tok.decode(&got.iter().map(|&t| t as usize).collect::<Vec<_>>()), tok.decode(&want.iter().map(|&t| t as usize).collect::<Vec<_>>()));
         }
+    }
+
+    /// Glimmer sends every call to its tool, and each is a message.
+    #[test]
+    fn a_message_to_a_tool_is_a_call() {
+        let tok = Gpt2BpeTokenizer::of_bytes(&["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]);
+        let block = |s: &str| format!("<atem:function_calls>\n<atem:invoke name=\"w\">\n<atem:parameter name=\"text\">{s}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+        let next = "<|eom|><|start|>assistant";
+        let say = |s: &str, think| hear_as(Style::Glimmer, &tok, &tokens(&tok, &[(false, s)]), think);
+        let got = say(&format!(" to=self<|message|>hm{next} to=commentary<|message|>I look.{next} to=w<|message|>{}{next} to=w<|message|>{}", block("\na\n"), block("b")), true);
+        assert_eq!(got, [thought("hm"), text("I look."), wrote("\na\n"), wrote("b")]);
+        // without a thought, and with something said after the call
+        let got = say(&format!(" to=w<|message|>{}{next} to=user<|message|>ok", block("a")), false);
+        assert_eq!(got, [wrote("a"), text("ok")]);
+        // a file about the format, and control tokens that are only named in it
+        let inner = format!("{} and </atem:parameter> </atem:invoke> <tool_call> x", block("z"));
+        let got = say(&format!(" to=w<|message|>{}", block(&inner)), false);
+        assert_eq!(got, [wrote(&inner)]);
+        // two values of a call inside a value, and a start without an end
+        let two = "<atem:parameter name=\"a\">1</atem:parameter>\n<atem:parameter name=\"b\">2</atem:parameter>";
+        for inner in [two, "<atem:parameter name=\"a\">", "</atem:parameter>"] {
+            let got = say(&format!(" to=w<|message|>{}", block(inner)), false);
+            assert_eq!(got, [wrote(inner)]);
+            let more = block(inner).replace("\n</atem:invoke>", "\n<atem:parameter name=\"n\">x</atem:parameter>\n</atem:invoke>");
+            let args = obj([("text", inner.into()), ("n", "x".into())]);
+            let got = say(&format!(" to=w<|message|>{more}"), false);
+            assert_eq!(got, [Piece::Call(Call { id: String::new(), name: "w".into(), args })], "{inner}");
+        }
+        // one value names the mark that begins, the next one the mark that ends
+        let (old, new) = ("x = '<atem:parameter name=\"a\">'", "x = '</atem:parameter>'");
+        let call = block("#").replace("\"w\"", "\"e\"").replace("\"text\"", "\"old\"").replace("#</atem:parameter>", &format!("{old}</atem:parameter>\n<atem:parameter name=\"new\">{new}</atem:parameter>"));
+        let args = obj([("old", old.into()), ("new", new.into())]);
+        assert_eq!(say(&format!(" to=e<|message|>{call}"), false), [Piece::Call(Call { id: String::new(), name: "e".into(), args })]);
+        // two calls in one message, and one without the frame around it
+        let body = block("a").replace("</atem:invoke>", "</atem:invoke>\n<atem:invoke name=\"w\">\n</atem:invoke>");
+        let got = say(&format!(" to=w<|message|>{body}"), false);
+        assert_eq!(got, [wrote("a"), Piece::Call(Call { id: String::new(), name: "w".into(), args: obj([]) })]);
+        let bare = block("a").replace("<atem:function_calls>\n", "").replace("\n</atem:function_calls>", "");
+        assert_eq!(say(&format!(" to=w<|message|>{bare}"), false), [wrote("a")]);
+        // a tool whose name begins like a recipient
+        assert_eq!(say(&format!(" to=selfie<|message|>{}", block("a")), true), [wrote("a")]);
+        // what is no whole call is text, and all of it, wherever it stops
+        let whole = block("a");
+        let last = whole.find("</atem:invoke>").expect("an end") + "</atem:invoke>".len();
+        for cut in 1..whole.len() {
+            let got = say(&format!(" to=w<|message|>{}", &whole[..cut]), false);
+            match cut >= last && ["", "\n"].contains(&&whole[last..cut]) {
+                true => assert_eq!(got, [wrote("a")], "{cut}"),
+                false => assert_eq!(got, [text(&whole[..cut])], "{cut}"),
+            }
+        }
+        for other in ["ls -l", "<atem:invoke>", &format!("{whole} more"), &whole.replace(" name=", " nam=")] {
+            assert_eq!(say(&format!(" to=w<|message|>{other}{next} to=user<|message|>ok"), false), [text(&format!("{other}\n\nok"))], "{other}");
+            assert_eq!(say(&format!(" to=commentary<|message|>I look.{next} to=w<|message|>{other}"), false), [text(&format!("I look.\n\n{other}"))], "{other}");
+        }
+        // without tools there is nothing to call
+        let mut voice = Voice::new(&tok, Style::Glimmer, true, true, false);
+        let (mut reader, mut got) = (voice.reader(Vec::new()), String::new());
+        for t in tokens(&tok, &[(false, &format!(" to=w<|message|>{whole}{next}"))]) {
+            voice.push(&tok, t, &mut |s| {
+                assert_ne!(s, Said::Mark(Mark::Call));
+                got.extend(reader.push(s).into_iter().map(|p| if let Piece::Text(s) = p { s } else { "?".into() }));
+            });
+        }
+        assert_eq!(got, whole);
+    }
+
+    /// What Glimmer wrote and the client sends back is read from the store.
+    #[test]
+    fn calls_of_glimmer_sent_back_are_the_same_tokens() {
+        let tok = Gpt2BpeTokenizer::of_bytes(&["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]);
+        let call = |s: &str| format!("<atem:function_calls>\n<atem:invoke name=\"w\">\n<atem:parameter name=\"text\">{s}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+        let answer = tokens(&tok, &[(false, &format!(" to=self<|message|>hm\n<|eom|><|start|>assistant to=commentary<|message|>I look.\n<|eom|><|start|>assistant to=w<|message|>{}<|eom|><|start|>assistant to=w<|message|>{}", call("\n a\n\n"), call("</b>")))]);
+        let mut m = Message::assistant(String::new(), String::new());
+        for p in hear_as(Style::Glimmer, &tok, &answer, true) {
+            match p {
+                Piece::Thought(s) => m.thought += &s,
+                Piece::Text(s) => m.content += &s,
+                Piece::Call(c) => m.calls.push(c),
+            }
+        }
+        let tools = [obj([("name", "w".into())])];
+        let prompt = |msgs: &[Message]| Style::Glimmer.prompt(&tok, msgs, &tools, Effort::High).expect("prompt").tokens;
+        let want = [prompt(&[Message::user("hi")]), answer].concat();
+        assert!(m.calls.len() == 2 && prompt(&[Message::user("hi"), m]).starts_with(&want));
     }
 
     #[test]

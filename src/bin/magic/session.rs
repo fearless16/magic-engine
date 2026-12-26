@@ -165,7 +165,7 @@ impl Words {
     }
 
     /// Turns the tokens of an answer into the text people see.
-    pub fn voice(&self, chat: bool, think: bool) -> Voice {
-        Voice::new(&self.tok, self.style, chat, think)
+    pub fn voice(&self, chat: bool, think: bool, tools: bool) -> Voice {
+        Voice::new(&self.tok, self.style, chat, think, tools)
     }
 }

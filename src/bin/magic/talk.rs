@@ -24,7 +24,7 @@ fn answer(s: &mut Session, msgs: &[Message], go_on: impl Fn() -> bool) -> io::Re
     let usual = s.usual;
     let prompt = s.words.chat(msgs, &[], usual.effort)?;
     let tok = s.words.tok.clone();
-    let mut voice = s.words.voice(true, usual.effort != Effort::Off);
+    let mut voice = s.words.voice(true, usual.effort != Effort::Off, false);
     let mut reader = voice.reader(Vec::new());
     let (mut out, mut said, mut thought) = (io::stdout(), String::new(), String::new());
     let mut keep = |pieces: Vec<Piece>| {
@@ -39,6 +39,12 @@ fn answer(s: &mut Session, msgs: &[Message], go_on: impl Fn() -> bool) -> io::Re
     // a mark stands on a line of its own, also when the model has no line ends there
     let (mut fresh, mut marked) = (true, false);
     let mut show = |s: Said| {
+        if s == Said::Message {
+            let gap = if fresh || marked { "" } else { "\n\n" };
+            fresh |= !gap.is_empty();
+            keep(reader.push(s));
+            return write!(out, "{gap}").is_ok();
+        }
         let (t, mark) = (s.letters(), matches!(s, Said::Mark(_)));
         let gap = if (mark || marked) && !fresh && !t.starts_with('\n') { "\n" } else { "" };
         (fresh, marked) = (t.ends_with('\n'), mark);

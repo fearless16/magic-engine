@@ -67,7 +67,7 @@ Give your editor or agent an "OpenAI compatible" provider with:
 | Model | any name; the loaded model answers |
 | Context | 200000 tokens, or what the model knows if that is less. What does not fit on the GPU stays in system RAM: 1.4 GB with Qwen4, 3.3 GB with RVN. A larger number, e.g. `--ctx 262144`, works too. `--ctx max` takes only what fits on the GPU, which is less for these two. Text quality was compared up to 27000 tokens with Qwen4 and 12000 with RVN |
 
-Tools (function calling), streaming and thoughts work with Qwen4 and with `qwen35` models such as RVN. The other models answer 400 to a request with tools, so an agent cannot use them yet; name the model as above. Leave the temperature alone: the server uses what the model's makers wrote into the file.
+Tools (function calling), streaming and thoughts work with Qwen4, Glimmer and `qwen35` models such as RVN. Qwen3 answers 400 to a request with tools, so an agent cannot use it yet; name the model as above. Leave the temperature alone: the server uses what the model's makers wrote into the file.
 
 ### opencode
 
