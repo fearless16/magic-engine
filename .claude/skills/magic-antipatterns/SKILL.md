@@ -101,6 +101,7 @@ The GPU does not report these writes. Tests passed with the first two bugs in pl
 | A new kernel gave garbage; an hour went into the kernel. The test's own `f32_to_f16` turned every negative number into 65504 | Print inputs, parts and result next to the reference before you touch the kernel. A helper with a "only used for ..." comment gets fixed before it gets a second user |
 | The new `magic bench` said 105 tok/s for Glimmer where 80 was known. The engine was the same; its new free-chat prompts (maths, a program, thinking on) are easier to guess | A speed belongs to its text. When the prompts change, run the old ones on the same day too, and keep the goal on the old ones |
 | A correction of the drafter lowered its loss on unseen chats by 7% and gave fewer tokens per pass (3.29 for 3.37) | Loss is a hint only. Judge a guesser by tokens per pass in a replay, next to the best case its offers allow |
+| A new research script was written over an old one of the same name that `RESEARCH.md` cites. `target/` is not in git; only the session log still had the text | Look whether the name is free before you write a file under `target/research/` |
 
 ## Code
 

@@ -1,4 +1,4 @@
-# CPU / SSD research log (E1–E66)
+# CPU / SSD research log (E1–E67)
 
 **Status: paused on 2026-12-23, taken up again on 2026-12-24** for models larger than GPU memory or RAM (E38–E49, on recorded data and in plain arithmetic; nothing of it is in the engine). This file records what was tried, what was measured, what is still open, and how to pick it up again.
 
@@ -297,6 +297,7 @@ What limits it:
 | E64 | A guesser that learns on the CPU while chatting: small corrections to what the DFlash 2 drafter of Glimmer offers, learned from the text the model writes. Tested offline, the exact model unchanged | See "A guesser that learns from the chat (E64)" in section 7. *Measured* on the later turns of 6 chats, tokens per pass: today 3.37, best learner 3.38, copy alone 1.41. Picking the true token whenever it is among the drafter's first 16 gives 4.32, among its first 64 gives 5.59 | **Closed** on Glimmer for corrections of its offers (the bar was 4.5). Not tested: training the whole drafter, other models |
 | E65 | Best case of all free sources together on Glimmer: the drafter's 64 offers, the copy guesser and the model's own second choices of the pass before, with perfect choosing | See "All free sources together (E65)" in section 7. Tokens per pass, best case: drafter 5.59, with the copy guesser 6.24, with the first 4 choices of every row of the last pass 6.98 (204 tok/s calculated), with all 64 choices 9.85 (286). The same number of extra names from the drafter's own longer list gives nearly as much | Naming is **not** the limit, choosing is. Open: a chooser that gets part of this without knowing the truth |
 | E66 | A better chooser on Glimmer: a small scorer over what the drafter, the copy guesser and the model's own last pass say about each candidate, fitted on 6 chats and run live on 6 others. The same without the drafter, and a budget of ways to 5x besides the drafter | See "Choosing better (E66)" in section 7. *Measured* live: 3.55 tokens per pass against 3.37, 101 tok/s calculated against 92 (goal 190). Without the drafter 1.93 and about 64 tok/s (1 ms of guessing assumed) | **Open** as a small gain (+10%), **closed** as the way to 5x in this form |
+| E67 | Choosing by meaning on Glimmer, without a drafter: the scorer of E66 also gets the exact model's last state, through linear maps solved in closed form | See "Choosing by meaning, without a drafter (E67)" in section 7. *Counted* offline on recorded live rows, no live run: 2.02 tokens per pass against 1.93, 68 tok/s calculated against 64 (goal 190); about 66 with the *projected* cost of the maps | **Closed** as the way to 5x: a real gain, but 5% where 180% is missing |
 | E32b | Guess several future positions at once | E 1.49 at 25 rows, 1.61 at 98 rows | Closed |
 
 ### Streaming
@@ -662,6 +663,29 @@ No line reaches 190. All three together with the new chooser come to 165 and wou
 
 What blocks now is the assumption that counts (who named it, where, how often) are enough to choose. They know nothing about what the text means. With the drafter this is not a new door: it reads the exact model's states already, and corrections fitted on its state gave nothing (E64). Without the drafter it is open: the exact model's own last state exists after every pass. E9 to E11 used it on the 0.6B to invent the next tokens (2.33 per pass on new prompts, 9 rows), not to choose among names the model has already given, and not on a 30B. The cheapest test: add that state as one more number per candidate, fitted on chats 1 to 6, and count tokens per pass on these texts. The bar is 64 tok/s; a way to 5x needs about 5.4 tokens per pass. Such a fit belongs to one model, as did the drafter of E11, so a win counts under rule 3 only if the engine can make the fit by itself while loading or chatting.
 
+### Choosing by meaning, without a drafter (E67)
+
+The same scorer without the drafter, on the same Glimmer texts, now also gets the exact model's last state. After a pass the final state of the newest exact row is known (6,656 numbers). A linear map, one per depth (1, 2, 3, 4, 6, 10), turns that state and the last two tokens of the path into a guess of the state further on; the output head then gives each candidate a score. The maps are solved in closed form (ridge) on 71,000 tokens of docs and 12,500 tokens of the model's own chats. Each fit text gets maps that never saw its own chat; the test chats are in no fit.
+
+**Counted, not live.** The test program does not hand out states during a tree check, so every number below is a count on recorded live rows, with 1 ms of guessing *assumed*. The control passes: the scorer of E66 counted on its own rows gives its live number.
+
+| Scorer without the drafter | Tokens per pass | tok/s |
+|---|---|---|
+| E66, no state (control: live 1.927 and 64.0) | 1.927 | 64.0 |
+| With the state, linear | 2.001 | 66.9 |
+| With the state, small net | **2.022** | **68.0** |
+| Control: a state from another place in the text, linear | 1.921 | 64.0 |
+| Control: the same, small net | 1.953 | 65.3 |
+
+- **The state helps, a little.** +5% tokens per pass, of which about 3.5% comes from the state itself; the rest is the token part of the map and the new fit. The goal needs 5.4 tokens per pass.
+- **It is not free.** The six maps hold 266 million weights: about 0.53 GB of GPU memory and 0.85 to 1 ms per pass, *projected* from the reading speed. That leaves about 66 of the 68 tok/s. Scoring itself is cheap: 1,660 candidates per pass, *measured*.
+- **Why so little.** The map names the right token first in 15% of the cases one step ahead and in 10% from the second step on. From the sixth step the right state finds the missing tokens hardly better than the wrong one.
+- **As a source of new names** it is better than as a judge: perfect choosing goes from 3.48 tokens per pass to 4.17 with its 16 best and 4.89 with its 64 best (up to 12 steps deep, on these rows; the wrong state gives 3.95 and 4.44). Below 5.4 even with perfect choosing.
+- **What text the map learns from matters more than how much.** 12,500 tokens of the model's own chats are worth about as much as 71,000 tokens of docs (right token among the first 16, one step ahead: 38% and 36%; both together 48%).
+- **More text does not lift it.** Maps with twice as much chat text (12,000 more tokens, from the five other test chats) and the same scorer weights give 2.030 instead of 2.022 tokens per pass, 68.3 tok/s; the linear scorer stays at 2.00. So an engine that collects states while chatting would not get further with this form.
+
+What blocks now is the assumption that something small can judge what the text means. Counts cannot (E66), a linear look at the model's state cannot, and the trained drafter, which reads the same states, gets 3.4 to 3.6. The names are there (5.78), so what is missing is a judge that knows language about as well as the model.
+
 ---
 
 ## 8. Running it again
@@ -720,6 +744,7 @@ E11_SAVE=target/research-cache/new_drafter.bin \
 | E64 | `target/research/e64/`: `engine/` (copy with `magic record` and `magic replay`), `base.py`, `few.py`, `fit.py`, `learn2.py` | `rec/raw.bin` (6.6 GB, the drafter's 64 offers and states), `rec/*.log`, `rec/r1` to `r7` |
 | E65 | `target/research/e64/`: `joint.py`, `engine/src/bin/magic/e65.rs` (`magic joint`), `pools.py`, `names.py` | `live2.txt`, `live3.txt`, `rec/joint.off`, `rec/pools-63live-d64-copy.bin` |
 | E66 | `target/research/e64/`: `choose.py`, `fitc.py`, `live.py` with `engine/src/bin/magic/e66.rs` (`magic pipe`), `honest.py`, `keep.py`, `refit.py`, `refit_count.py`, `stale.py`, `ceil.py`, `budget.py` | `rec/live1.log`, `rec/live2.log`, `rec/own-*.pkl`, `rec/w-*.pkl` |
+| E67 | `target/research/e64/`: `maps.py`, `mapx.py`, `mean.py`, `ctl.py`, `more.py`, `newnames.py`, `curve.py`, `cost.py` | `mean.log`, `names.log` (state from another place), `names2.log`, `curve1.log`, `curve3.log`, `mapx.log`, `more.log` |
 | E37 | `src/bin/magic/guess/price.rs`; the other rules were not kept | `target/framework-logs/g_*.log`, `r06_*.log` |
 | E36 | `target/research/e36/fair.py` (texts from `mk.py`) | `target/research/e36/f*.log` |
 | E34 | `target/research/e34/coarse.patch` (against `src/bin/magic`) | `target/research/e34/*.txt` |
